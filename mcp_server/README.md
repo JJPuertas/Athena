@@ -61,8 +61,9 @@ context_workspace_read_agent_session(provider, session_id, max_bytes?, tail?)
 ```
 
 Use `context_workspace_summarize_agent_sessions` when native
-Codex/OpenCode/Claude/Hermes session history would help answer a
-question, and `context_workspace_read_agent_session` to read one transcript.
+Codex/OpenCode/Claude/Gemini/Hermes session history would help answer a
+question, and `context_workspace_read_agent_session` to read one transcript
+(Gemini sessions have none: Athena does not read agy's conversation databases).
 
 Direct Hermes request/response tool:
 
@@ -90,7 +91,8 @@ context_workspace_inject_terminal_input(target, text)
 ```
 
 Use `context_workspace_spawn_agent` when Hermes should start Codex, OpenCode,
-Claude, or Grok for a user task. It opens a visible Command Room PTY
+Claude, Grok, or Gemini for a user task. Gemini runs Google's Antigravity CLI
+(`agy`); `agent_type="agy"` and `"antigravity"` also select it. It opens a visible Command Room PTY
 through Electron control and injects only a compact task prompt; it does not
 inject Hermes memory automatically. Set `open_workspace=true` when the target
 project is not already open in Athena, or call
@@ -108,7 +110,7 @@ Context modes:
 
 Use `context_workspace_spawn_terminal` only when Hermes needs lower-level
 terminal control, such as opening a shell, Hermes pane, grid, or explicit resume.
-Its `kind` accepts `shell`, `hermes`, `codex`, `opencode`, `claude`, and `grok`.
+Its `kind` accepts `shell`, `hermes`, `codex`, `opencode`, `claude`, `grok`, and `gemini`.
 
 Use `context_workspace_list_live_terminals` before messaging a running agent.
 Pick the returned `id`, `providerSessionId`, or `<kind>#<n>` handle, then call
