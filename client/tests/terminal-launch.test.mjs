@@ -324,6 +324,14 @@ test("PowerShell builders keep Codex TOML values intact until native argument se
   }
 });
 
+test("PowerShell OpenCode and Grok builders put the task on one line, like their bash builders", () => {
+  const flatten = "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim()";
+  const opencode = launchPowerShellCommand("opencode", "C:\\ws", "C:\\tmp\\p.md", null);
+  assert.ok(opencode.includes(`${flatten}; $agentArgs = $modelArgs + @('--prompt', $agentPrompt, $workspace)`));
+  const grok = launchPowerShellCommand("grok", "C:\\ws", "C:\\tmp\\p.md", null);
+  assert.ok(grok.includes(`${flatten}; $agentArgs = $modelArgs + @('--cwd', $workspace, $agentPrompt)`));
+});
+
 test("PowerShell resume builder quotes the session id", () => {
   const command = launchResumePowerShellCommand("claude", "C:\\ws", "sess'9", null);
   // quotePowerShell doubles single quotes: ' -> ''

@@ -112,14 +112,16 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
     });
     await t.test("shared agent builders and PowerShell forwarding shim", () => {
       const text = cases.map(([, value]) => value).join("\n");
+      // OpenCode and Grok take the task on one line, as their bash builders do.
+      const flat = text.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
       const override = 'mcp_servers.example.args=["a b"]';
       fs.writeFileSync(prompt, text);
       const launches = ["claude", "opencode", "grok", "codex"].map(kind =>
         launchPowerShellCommand(kind, folder, prompt, { codexConfigArgs: [override] }, null, "stable", builderShell));
       launches.push(launchHermesPowerShellCommand(folder, text, builderShell));
       assert.deepEqual(receive(launches), [
-        ["--model", "stable", text], ["--model", "stable", "--prompt", text, folder],
-        ["--model", "stable", "--cwd", folder, text],
+        ["--model", "stable", text], ["--model", "stable", "--prompt", flat, folder],
+        ["--model", "stable", "--cwd", folder, flat],
         ["-c", "shell_environment_policy.inherit=all", "-c", override, "--model", "stable", "--cd", folder, "--", text],
         ["--resume", text],
       ]);
@@ -134,11 +136,33 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         [["-c", "shell_environment_policy.inherit=all", "resume", "--cd", folder, id]]);
     });
     await t.test("a custom PowerShell launcher beside an npm installation is honored", () => {
+      // Shaped like the shims of pnpm or a hand-written wrapper: a script
+      // outside npm's layout that forwards its arguments to a native process.
+      // Not covered: on that hop Windows PowerShell 5.1 still splits an
+      // argument whose only whitespace sits between quotes, such as a TOML
+      // list holding a path with spaces.
       const wrapper = path.join(folder, "custom.ps1");
-      fs.writeFileSync(wrapper, '[IO.File]::AppendAllText($env:ATHENA_TEST_ARGV, (ConvertTo-Json -Compress -InputObject (@("custom") + $args)) + [Environment]::NewLine)\n');
-      const id = 'a "quoted id"';
-      assert.deepEqual(receive([`Set-Alias codex ${quotePowerShell(wrapper)}; ${launchResumePowerShellCommand("codex", folder, id, null, builderShell)}`]),
-        [["custom", "-c", "shell_environment_policy.inherit=all", "resume", "--cd", folder, id]]);
+      fs.writeFileSync(wrapper, `& "$PSScriptRoot/${path.basename(sink)}" custom $args\n`);
+      const text = cases.map(([, value]) => value).join("\n");
+      const override = 'mcp_servers.example.command="python3"';
+      const id = "C:\\Mis proyectos\\";
+      fs.writeFileSync(prompt, text);
+      const alias = `Set-Alias codex ${quotePowerShell(wrapper)}`;
+      assert.deepEqual(receive([
+        `${alias}; ${launchPowerShellCommand("codex", folder, prompt, { codexConfigArgs: [override] }, null, null, builderShell)}`,
+        `${alias}; ${launchResumePowerShellCommand("codex", folder, id, null, builderShell)}`,
+      ]), [
+        ["custom", "-c", "shell_environment_policy.inherit=all", "-c", override, "--cd", folder, "--", text],
+        ["custom", "-c", "shell_environment_policy.inherit=all", "resume", "--cd", folder, id],
+      ]);
+    });
+    await t.test("Constrained Language mode, which cannot create .NET objects, still launches the agent", () => {
+      const file = path.join(folder, "restricted.md");
+      const value = 'lee "dos palabras" del año';
+      fs.writeFileSync(file, value, "utf8");
+      const restrict = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'";
+      assert.deepEqual(receive([`${restrict}; ${launchPowerShellCommand("gemini", folder, file, null, null, null, builderShell)}`]),
+        [["--prompt-interactive", value]]);
     });
     await t.test("standalone batch wrapper with an ordinary multiword argument", { skip: !windows }, () => {
       const wrapper = path.join(folder, "forward.cmd");

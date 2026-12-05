@@ -57,7 +57,7 @@ function resolveNpmBinary(kind: EmbeddedTerminalKind): string {
   if (kind === "shell") return "";
   const pkg = AGENT_CLIS[kind].npmPackage;
   if (!pkg) return "";
-  return String.raw`if ($target.Path -match '\.(?:ps1|cmd|bat)$') {
+  return String.raw`if ($direct -and $target.Path -match '\.(?:ps1|cmd|bat)$') {
     $prefix = Split-Path -LiteralPath $target.Path
     $modules = if ((Split-Path -Leaf $prefix) -eq '.bin') { Split-Path -Parent $prefix } else { Join-Path $prefix 'node_modules' }
     $manifestPath = Join-Path $modules ${quotePowerShell(`${pkg}/package.json`)}
@@ -91,16 +91,31 @@ function invokePowerShellAgent(kind: EmbeddedTerminalKind, shell: WindowsPowerSh
     '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1') + '"'
   }
   $start.Arguments = $quoted -join ' '`;
+  // The direct start needs .NET objects, which Constrained Language mode
+  // forbids, and a native application. Otherwise PowerShell makes the call: a
+  // launcher that is not native (a shim outside npm's layout, a wrapper
+  // function) forwards its arguments to one. On that hop Windows PowerShell 5.1
+  // quotes an argument that has whitespace, but neither escapes its quotes nor
+  // doubles its trailing backslashes.
+  const forwarded = shell === "powershell.exe" ? String.raw`$agentArgs = @(foreach ($arg in $agentArgs) {
+        $arg = $arg -replace '(\\*)"', '$1$1\"'
+        if ($arg -match '\s') { $arg -replace '(\\+)\z', '$1$1' } else { $arg }
+      })
+      ` : "";
   return String.raw`& {
     $target = Get-Command $agentCommand -ErrorAction Stop
     if ($target -is [Management.Automation.AliasInfo]) { $target = $target.ResolvedCommand }
+    $direct = $ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage'
     ${resolveNpmBinary(kind)}
-    if ($target.CommandType -ne 'Application') { & $target @agentArgs; return }
     if ($target.Path -match '\.(cmd|bat)$') {
       if (@($agentArgs -match '^$|[\x00-\x1f"&|<>^()%!]|\s.*\\\z').Count) {
         throw 'This batch launcher cannot pass these arguments literally. Use the native agent or its npm installation.'
       }
       & $target @agentArgs
+      return
+    }
+    if (-not $direct -or $target.CommandType -ne 'Application') {
+      ${forwarded}& $target @agentArgs
       return
     }
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -337,7 +352,7 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "Grok",
       executable: "grok",
-      powerShellCommand: "$agentArgs = $modelArgs + @('--cwd', $workspace, $prompt)",
+      powerShellCommand: "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim(); $agentArgs = $modelArgs + @('--cwd', $workspace, $agentPrompt)",
       powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @('--cwd', $workspace)",
       resumePowerShellCommand: "$agentArgs = @('--cwd', $workspace, '-r', $sessionId)",
       args: (cwd, promptPath, _shell, _mcp, _newSessionId, model) => {
@@ -353,7 +368,7 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "OpenCode",
       executable: "opencode",
-      powerShellCommand: "$agentArgs = $modelArgs + @('--prompt', $prompt, $workspace)",
+      powerShellCommand: "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim(); $agentArgs = $modelArgs + @('--prompt', $agentPrompt, $workspace)",
       powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @($workspace)",
       resumePowerShellCommand: "$agentArgs = @('--session', $sessionId, $workspace)",
       args: (cwd, promptPath, _shell, _mcp, _newSessionId, model) => {
