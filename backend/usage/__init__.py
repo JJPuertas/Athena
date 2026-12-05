@@ -1,4 +1,4 @@
-"""Subscription usage monitoring for the CLIs Athena launches (Claude, Codex)."""
+"""Subscription usage monitoring for the CLIs Athena launches (Claude, Codex, Gemini)."""
 
 from .base import AccountIdentity, ProbeResult, ProviderHome, UsageAdapter, UsageWindow
 from .service import UsageService, create_default_usage_service
