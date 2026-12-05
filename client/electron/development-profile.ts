@@ -21,7 +21,7 @@ export type DevelopmentProfile = {
 };
 
 // What a pane of the installed app hands its children. A source copy started from such a pane must not pass them on:
-// its own panes would reach the installed app instead of the copy they run in (server-main.ts does the same).
+// its own panes would reach the installed app instead of the copy they run in.
 const INHERITED_DESKTOP_ENV = [
   "CONTEXT_WORKSPACE_BACKEND_URL",
   "CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL",

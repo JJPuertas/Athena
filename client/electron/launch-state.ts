@@ -24,10 +24,10 @@ export function launchStateFilePath(): string {
   return hostStatePath("athena-launch.json");
 }
 
-export function beginAthenaLaunch(options: { restoreAttemptPending?: boolean; cleanupStaleProcesses?: boolean } = {}): AthenaLaunchState {
+export function beginAthenaLaunch(options: { restoreAttemptPending?: boolean } = {}): AthenaLaunchState {
   const previous = readAthenaLaunchState();
   currentState = nextAthenaLaunchState(previous, process.pid, new Date().toISOString(), Boolean(options.restoreAttemptPending));
-  if (previous && !previous.cleanExit && options.cleanupStaleProcesses !== false) cleanupStaleAthenaProcesses();
+  if (previous && !previous.cleanExit) cleanupStaleAthenaProcesses();
   writeAthenaLaunchState(currentState);
   return currentState;
 }

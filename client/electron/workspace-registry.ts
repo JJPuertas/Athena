@@ -1,6 +1,4 @@
 import { toWorkspacePath, type WorkspacePath } from "./platform.js";
-import fs from "node:fs";
-import path from "node:path";
 
 // The workspace tabs the renderer has open, as it last reported them. The
 // control server serves them to remote Athenas (GET /workspaces, /events) so
@@ -16,19 +14,6 @@ const MAX_PATH_LENGTH = 4096;
 
 let current: ReportedWorkspaces = { workspaces: [], active: null };
 const listeners = new Set<(state: ReportedWorkspaces) => void>();
-let persistencePath: string | null = null;
-
-/** Services own tabs without a renderer. Desktop reporting remains compatible. */
-export function initializeWorkspaceRegistry(filePath: string): void {
-  let saved: { workspaces?: unknown; active?: unknown } = {};
-  try {
-    saved = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  reportWorkspaces(saved.workspaces, saved.active);
-  persistencePath = filePath;
-}
 
 export function openHostWorkspace(workspace: string, select: boolean): void {
   const paths = current.workspaces.map((item) => item.nativePath);
@@ -70,12 +55,6 @@ export function reportWorkspaces(paths: unknown, active: unknown): ReportedWorks
   const selected = workspaceFrom(active);
   const next = { workspaces, active: workspaces.find((item) => item.nativePath === selected?.nativePath) ?? workspaces[0] ?? null };
   if (JSON.stringify(next) === JSON.stringify(current)) return current;
-  if (persistencePath) {
-    fs.mkdirSync(path.dirname(persistencePath), { recursive: true, mode: 0o700 });
-    const temporary = `${persistencePath}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify({ workspaces: workspaces.map((item) => item.nativePath), active: next.active?.nativePath ?? null }), { mode: 0o600 });
-    fs.renameSync(temporary, persistencePath);
-  }
   current = next;
   for (const listener of listeners) {
     try {
