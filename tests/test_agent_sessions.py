@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1009,6 +1010,78 @@ def test_lists_grok_sessions_from_session_dirs(tmp_path: Path) -> None:
     assert "Add Grok as a coding agent" in transcript
     assert "Wired the Grok provider." in transcript
     assert "ignored reminder" not in transcript
+
+
+def _write_gemini_history(home: Path, entries: list[dict[str, object]], *, padding: list[str] | None = None) -> Path:
+    cli_home = home / ".gemini" / "antigravity-cli"
+    cli_home.mkdir(parents=True, exist_ok=True)
+    lines = [*(padding or []), *(json.dumps(entry) for entry in entries)]
+    (cli_home / "history.jsonl").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return cli_home
+
+
+def _gemini_prompt(conversation_id: str | None, workspace: Path, offset_ms: int, display: str, **extra: object) -> dict[str, object]:
+    entry: dict[str, object] = {"display": display, "timestamp": 1_796_000_000_000 + offset_ms, "workspace": str(workspace)}
+    if conversation_id:
+        entry["conversationId"] = conversation_id
+    return {**entry, **extra}
+
+
+def test_lists_gemini_conversations_from_agy_history(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "project"
+    cli_home = _write_gemini_history(
+        home,
+        [
+            _gemini_prompt(None, workspace, 1_000, "/model", type="slash_command"),
+            _gemini_prompt("conv-a", workspace, 2_000, "/model", type="slash_command"),
+            _gemini_prompt("conv-a", workspace, 3_000, "Fix the flaky upload test\nand keep the retries"),
+            _gemini_prompt("conv-other", tmp_path / "other", 3_500, "Somewhere else"),
+            _gemini_prompt("conv-b", workspace / "client", 4_000, "Review the client"),
+            _gemini_prompt("conv-a", workspace, 5_000, "And the docs"),
+            _gemini_prompt("conv-gone", workspace, 6_000, "Removed later with agy conversations clean"),
+        ],
+    )
+    (cli_home / "conversations").mkdir()
+    for conversation_id in ("conv-a", "conv-b", "conv-other"):
+        (cli_home / "conversations" / f"{conversation_id}.db").write_bytes(b"")
+
+    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="gemini")
+    every_workspace = list_native_agent_sessions(None, home_dir=home, provider="gemini")
+
+    assert [session.id for session in sessions] == ["conv-a", "conv-b"]
+    first, second = sessions
+    assert first.provider == "gemini"
+    assert first.title == "Fix the flaky upload test"
+    assert first.workspace == str(workspace)
+    assert first.created_at == "2026-11-30T00:53:22Z"
+    assert first.updated_at == "2026-11-30T00:53:25Z"
+    assert first.resume_command == 'agy --conversation "conv-a"'
+    assert second.title == "Review the client"
+    assert second.workspace == str(workspace / "client")
+    assert sorted(session.id for session in every_workspace) == ["conv-a", "conv-b", "conv-other"]
+    # agy's conversation databases are not read, so there is no transcript to offer.
+    with pytest.raises(ValueError, match="Unsupported session provider"):
+        read_agent_session_transcript("gemini", "conv-a", home_dir=home)
+
+
+def test_gemini_history_is_read_from_its_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "project"
+    monkeypatch.setattr(agent_sessions, "GEMINI_HISTORY_TAIL_BYTES", 4096)
+    padding = [json.dumps(_gemini_prompt("conv-old", workspace, index, "x" * 200)) for index in range(100)]
+    cli_home = _write_gemini_history(home, [_gemini_prompt("conv-new", workspace, 10_000, "Recent prompt")], padding=padding)
+    (cli_home / "conversations").mkdir()
+    for conversation_id in ("conv-old", "conv-new"):
+        (cli_home / "conversations" / f"{conversation_id}.db").write_bytes(b"")
+
+    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="gemini")
+
+    by_id = {session.id: session for session in sessions}
+    assert set(by_id) == {"conv-old", "conv-new"}
+    # Only the last lines of conv-old fit in the tail, so its first prompts are not seen.
+    first_seen = datetime.fromisoformat(by_id["conv-old"].created_at.replace("Z", "+00:00"))
+    assert first_seen > datetime.fromtimestamp(1_796_000_000.050, timezone.utc)
 
 
 def test_grok_session_directory_discovery_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -18,7 +18,8 @@ def test_adapter_statuses_reports_installed_and_missing_clis(monkeypatch: pytest
 
     statuses = adapter_statuses({"codex": "fake-codex"})
 
-    assert set(statuses) == {"codex", "opencode", "claude", "grok"}
+    assert set(statuses) == {"codex", "opencode", "claude", "grok", "gemini"}
+    assert statuses["gemini"]["executable"] == "agy"
     assert statuses["codex"]["executable"] == "fake-codex"
     assert statuses["codex"]["installed"] is True
     assert statuses["codex"]["command_path"] == "C:/fake/codex.exe"

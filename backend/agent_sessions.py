@@ -1,4 +1,4 @@
-"""Native agent session discovery for Codex, OpenCode, Claude Code, Hermes, and Grok."""
+"""Native agent session discovery for Codex, OpenCode, Claude Code, Hermes, Grok, and Gemini."""
 
 from __future__ import annotations
 
@@ -19,13 +19,15 @@ from typing import Any, Generator, Literal
 from urllib.parse import quote, unquote
 
 
-AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok"]
+AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok", "gemini"]
 AgentSessionStatus = Literal["historical"]
 MAX_PROVIDER_ROWS = 1000
 MAX_FILE_SCAN_DIRS = 160
 MAX_FILE_SCAN_ENTRIES = 1200
 CLAUDE_METADATA_MAX_LINES = 200
 GROK_METADATA_MAX_LINES = 200
+# agy's prompt history grows without bound; only its tail is read.
+GEMINI_HISTORY_TAIL_BYTES = 1024 * 1024
 HERMES_WORKSPACE_HINT_MAX_BYTES = 8192
 HERMES_WORKSPACE_HINT_MAX_MESSAGES = 8
 MAX_HERMES_ROWS_INSPECTED = MAX_FILE_SCAN_ENTRIES
@@ -142,7 +144,7 @@ def list_native_agent_sessions(
     """
     workspace = Path(project_dir).expanduser().resolve() if project_dir is not None else None
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
-    providers = [provider] if provider else ["codex", "opencode", "claude", "hermes", "grok"]
+    providers = [provider] if provider else ["codex", "opencode", "claude", "hermes", "grok", "gemini"]
 
     sessions: list[AgentSession] = []
     if "codex" in providers:
@@ -155,6 +157,8 @@ def list_native_agent_sessions(
         sessions.extend(_read_hermes_sessions(workspace, home))
     if "grok" in providers:
         sessions.extend(_read_grok_sessions(workspace, home))
+    if "gemini" in providers:
+        sessions.extend(_read_gemini_sessions(workspace, home))
 
     matches = [_session for _session in _merge_sessions(sessions) if _matches_query(_session, query)]
     return matches[: max(1, min(limit, 500))]
@@ -876,6 +880,83 @@ def _grok_message_text(content: Any) -> str:
             _string_value(block.get("text")) for block in content if isinstance(block, dict) and block.get("text")
         )
     return ""
+
+
+def _read_gemini_sessions(workspace: Path | None, home: Path) -> list[AgentSession]:
+    """Gemini conversations from the Antigravity CLI's (agy) prompt history.
+
+    agy appends one line per prompt to ~/.gemini/antigravity-cli/history.jsonl
+    with its folder and conversation id. One session per conversation seen in
+    the tail of that log, titled by its first prompt, and only while agy keeps
+    the conversation's database (conversations/<id>.db). Those databases are
+    never read, so Gemini sessions have no transcript.
+    """
+    cli_home = home / ".gemini" / "antigravity-cli"
+    conversations: dict[str, dict[str, Any]] = {}
+    for entry in _tail_jsonl(cli_home / "history.jsonl", max_bytes=GEMINI_HISTORY_TAIL_BYTES):
+        conversation_id = _nullable_string(entry.get("conversationId"))
+        entry_workspace = _nullable_string(entry.get("workspace"))
+        timestamp = entry.get("timestamp")
+        if not conversation_id or not entry_workspace or isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+            continue
+        if workspace is not None and not _same_or_descendant_path(entry_workspace, workspace):
+            continue
+        display = entry.get("display")
+        prompt = display if isinstance(display, str) and entry.get("type") != "slash_command" else None
+        known = conversations.get(conversation_id)
+        if known is None:
+            conversations[conversation_id] = {"workspace": entry_workspace, "title": prompt, "created": timestamp, "updated": timestamp}
+            continue
+        if known["title"] is None:
+            known["title"] = prompt
+        known["updated"] = max(known["updated"], timestamp)
+    sessions: list[AgentSession] = []
+    for conversation_id, conversation in conversations.items():
+        if not _SAFE_SESSION_ID_RE.match(conversation_id) or not (cli_home / "conversations" / f"{conversation_id}.db").is_file():
+            continue
+        sessions.append(
+            AgentSession(
+                id=conversation_id,
+                provider="gemini",
+                title=_clean_session_title(conversation["title"]) or "Gemini session",
+                workspace=conversation["workspace"],
+                branch=None,
+                model=None,
+                agent=None,
+                created_at=_from_epoch(conversation["created"]),
+                updated_at=_from_epoch(conversation["updated"]),
+                status="historical",
+                terminal_id=None,
+                pid=None,
+                resume_command=f"agy --conversation {_quote_shell_arg(conversation_id)}",
+                metadata={},
+            )
+        )
+        if len(sessions) >= MAX_PROVIDER_ROWS:
+            break
+    return sessions
+
+
+def _tail_jsonl(path: Path, *, max_bytes: int) -> list[dict[str, Any]]:
+    """JSON objects on the complete lines in the last ``max_bytes`` of an append-only log."""
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            # One byte before the window tells whether it starts on a line boundary.
+            handle.seek(max(0, start - 1))
+            data = handle.read()
+    except OSError:
+        return []
+    if start > 0:
+        newline = data.find(b"\n")
+        data = data[newline + 1 :] if newline >= 0 else b""
+    entries: list[dict[str, Any]] = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        entry = _parse_json_object(line)
+        if entry is not None:
+            entries.append(entry)
+    return entries
 
 
 def _iter_jsonl(path: Path, *, max_lines: int | None = None) -> Generator[dict[str, Any], None, None]:
