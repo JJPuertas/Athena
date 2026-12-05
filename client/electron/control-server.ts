@@ -49,7 +49,6 @@ import type { AgentContextMode } from "./agent-context.js";
 import { sessionIndexClient } from "./session-index-client.js";
 import { RemoteSessionHistory, SessionHistoryError } from "./remote-session-history.js";
 import { terminalChatSnapshot } from "./host-chat.js";
-import { jarvisBridge, type JarvisAudioChunk, type JarvisState } from "./jarvis-companion.js";
 import { listRelayMachines, relayToMachine } from "./machine-relay.js";
 import { RemoteRequestError, requestJson } from "./remote-client.js";
 import { getBackendState } from "./backend.js";
@@ -364,10 +363,6 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
       streamControlEvents(request, response);
       return;
     }
-    if (url.pathname === "/jarvis" || url.pathname.startsWith("/jarvis/")) {
-      await handleJarvisRequest(request, response, url, listener.source);
-      return;
-    }
     if (request.method === "GET" && url.pathname === "/machines" && listener.source === "local") {
       const relayed = await listRelayMachines();
       sendJson(response, 200, {
@@ -391,7 +386,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
     }
     if (request.method === "POST" && url.pathname === "/hermes/ask") {
       // The backend is loopback-only and unauthenticated; this puts Hermes
-      // behind the control API's auth so other machines (and Jarvis) can ask.
+      // behind the control API's auth so other machines can ask.
       const backendUrl = getBackendState().baseUrl;
       if (!backendUrl) {
         sendJson(response, 503, { error: "Athena's backend isn't running, so Hermes can't be asked here." });
@@ -1028,149 +1023,15 @@ const EVENT_CHANNELS: Record<string, string> = {
   "embedded-terminal:exit": "exit",
 };
 
-/**
- * Server-Sent Events for a remote Athena watching this machine: a `hello`
- * with every terminal and the open workspace tabs, then `session`, `attention`,
- * `exit`, and `workspaces` as they happen. Payloads are JSON.
- */
-// Jarvis rides the same listeners as everything else, so a phone on the tailnet
-// reaches it with the remote token exactly like the desktop panel does locally.
-// Status is always readable (it says whether the license is there); acting on
-// Jarvis requires the license, which the bridge enforces. That includes the
-// audio of replies Jarvis spoke for the phone instead of on this computer.
-async function handleJarvisRequest(request: IncomingMessage, response: ServerResponse, url: URL, source: ControlListener["source"]): Promise<void> {
-  const bridge = jarvisBridge();
-  const act = async (run: () => Promise<Record<string, unknown>> | Record<string, unknown>): Promise<void> => {
-    try {
-      sendJson(response, 200, await run());
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      sendJson(response, bridge.getState().license.licensed ? 409 : 403, { error: message, jarvis: bridge.getState() });
-    }
-  };
-  if (request.method === "GET" && url.pathname === "/jarvis") {
-    sendJson(response, 200, { jarvis: bridge.getState() });
-    return;
-  }
-  if (request.method === "GET" && url.pathname === "/jarvis/events") {
-    streamJarvisEvents(request, response);
-    return;
-  }
-  if (request.method === "POST" && url.pathname === "/jarvis/mic") {
-    const body = await readJsonBody(request);
-    const state = isRecord(body) ? body.state : undefined;
-    if (state !== "on" && state !== "off" && state !== "toggle") {
-      sendJson(response, 400, { error: "state must be \"on\", \"off\" or \"toggle\"" });
-      return;
-    }
-    await act(async () => ({ jarvis: await bridge.setMic(state) }));
-    return;
-  }
-  if (request.method === "POST" && url.pathname === "/jarvis/ask") {
-    const body = await readJsonBody(request);
-    if (!isRecord(body) || typeof body.text !== "string") {
-      sendJson(response, 400, { error: "text is required" });
-      return;
-    }
-    const reply = body.reply ?? "local";
-    if (reply !== "local" && reply !== "companion") {
-      sendJson(response, 400, { error: "reply must be \"local\" or \"companion\"" });
-      return;
-    }
-    const text = body.text;
-    // { jarvis, turn }: the turn names the reply's tts.audio (null from an older Jarvis).
-    await act(() => bridge.ask(text, source === "remote" ? "remote" : "athena", reply));
-    return;
-  }
-  const audio = /^\/jarvis\/audio\/([^/]+)\/(\d{1,6})$/.exec(url.pathname);
-  if (request.method === "GET" && audio) {
-    let chunk: JarvisAudioChunk | null;
-    try {
-      chunk = bridge.audioChunk(decodeURIComponent(audio[1]), Number(audio[2]));
-    } catch (error) {
-      if (error instanceof URIError) chunk = null;
-      else {
-        sendJson(response, 403, { error: error instanceof Error ? error.message : String(error), jarvis: bridge.getState() });
-        return;
-      }
-    }
-    if (!chunk) {
-      sendJson(response, 404, { error: "That reply audio is gone or was never here." });
-      return;
-    }
-    response.writeHead(200, {
-      "Content-Type": "audio/wav",
-      "Content-Length": chunk.wav.length,
-      "Cache-Control": "no-store",
-      "X-Jarvis-Sample-Rate": String(chunk.sampleRate),
-    });
-    response.end(chunk.wav);
-    return;
-  }
-  if (request.method === "POST" && url.pathname === "/jarvis/launch") {
-    await act(() => ({ jarvis: bridge.launch() }));
-    return;
-  }
-  if (request.method === "POST" && url.pathname === "/jarvis/refresh") {
-    await act(async () => ({ jarvis: await bridge.refreshLicense() }));
-    return;
-  }
-  sendJson(response, 404, { error: `Unknown Jarvis endpoint: ${request.method} ${url.pathname}` });
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * `jarvis` with the whole state on every change, `jarvis-audio`
- * ({ turn, seq, final, interrupted }) as each sentence of a companion reply
- * arrives (the audio itself is fetched from /jarvis/audio/<turn>/<seq>), and
- * `jarvis-level` ({ out, mic }, 0..1) as Jarvis's voice and microphone levels
- * move, at most 15 times a second.
+ * Server-Sent Events for a remote Athena watching this machine: a `hello`
+ * with every terminal and the open workspace tabs, then `session`, `attention`,
+ * `exit`, and `workspaces` as they happen. Payloads are JSON.
  */
-function streamJarvisEvents(request: IncomingMessage, response: ServerResponse): void {
-  response.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-store, no-transform",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-  });
-  let closed = false;
-  const send = (event: string, payload: unknown): void => {
-    if (closed) return;
-    if (response.writableLength > SSE_MAX_BACKLOG_BYTES) {
-      cleanup();
-      response.destroy(new Error("Event stream backpressure exceeded."));
-      return;
-    }
-    try {
-      response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-    } catch {
-      cleanup();
-    }
-  };
-  const unsubscribe = jarvisBridge().subscribe((state: JarvisState) => send("jarvis", state));
-  const unsubscribeAudio = jarvisBridge().subscribeAudio((audio) => send("jarvis-audio", audio));
-  const unsubscribeLevels = jarvisBridge().subscribeLevels((levels) => send("jarvis-level", levels));
-  const heartbeat = setInterval(() => {
-    if (!closed) response.write(": keep-alive\n\n");
-  }, SSE_HEARTBEAT_INTERVAL_MS);
-  heartbeat.unref?.();
-  function cleanup(): void {
-    if (closed) return;
-    closed = true;
-    clearInterval(heartbeat);
-    unsubscribe();
-    unsubscribeAudio();
-    unsubscribeLevels();
-  }
-  send("jarvis", jarvisBridge().getState());
-  request.on("close", cleanup);
-  response.on("close", cleanup);
-  response.on("error", cleanup);
-}
-
 function streamControlEvents(request: IncomingMessage, response: ServerResponse): void {
   response.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
