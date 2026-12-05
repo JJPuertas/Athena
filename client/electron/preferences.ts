@@ -40,10 +40,3 @@ export function setPreference(key: string, value: string): Preferences {
   writePreferencesFile(preferences);
   return preferences;
 }
-
-export function removePreference(key: string): Preferences {
-  const preferences = readPreferencesFile();
-  delete preferences[key];
-  writePreferencesFile(preferences);
-  return preferences;
-}

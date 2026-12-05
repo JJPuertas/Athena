@@ -130,7 +130,6 @@ import {
   writeNotificationPreferences,
   writeProjectCatalog,
   writeStorageValue,
-  writeStoredWorkspace,
   writeUiTheme,
   writeWorkspaceList,
   type Density,
@@ -534,10 +533,6 @@ export function App() {
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, []);
-
-  useEffect(() => {
-    if (preferencesLoaded.current) writeStoredWorkspace(workspacePath);
-  }, [workspacePath]);
 
   useEffect(() => {
     if (preferencesLoaded.current) writeWorkspaceList(workspaceTabs);

@@ -108,7 +108,6 @@ const harness = (window as any).projectsTest = { calls: [] as Array<Record<strin
   getBackendState: async () => ({ baseUrl: window.location.origin, healthy: true }),
   getGraphicsStatus: async () => ({ mode: "safe" }),
   setPreference: async () => ({}),
-  removePreference: async () => ({}),
   writeEmbeddedTerminal: async () => data.sessions[0],
   attachEmbeddedTerminalStream: async (id: string) => {
     const session = data.sessions.find((item) => item.id === id);

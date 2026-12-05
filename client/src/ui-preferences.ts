@@ -13,7 +13,6 @@ export type InterfaceMode = "terminal" | "chat";
 export type UiTheme = ThemePreference;
 export type Density = "compact" | "default" | "comfortable";
 
-export const workspaceStorageKey = "context-workspace:lastWorkspace";
 export const workspaceListStorageKey = "context-workspace:workspaces";
 export const interfaceModeStorageKey = "context-workspace:interfaceMode";
 export const uiThemeStorageKey = "context-workspace:uiTheme";
@@ -38,20 +37,6 @@ export function writeStorageValue(key: string, value: string): void {
     // Ignore storage failures; Electron preferences remain authoritative.
   }
   void desktop.setPreference(key, value).catch(() => undefined);
-}
-
-function removeStorageValue(key: string): void {
-  try {
-    window.localStorage.removeItem(key);
-  } catch {
-    // Ignore storage failures; Electron preferences remain authoritative.
-  }
-  void desktop.removePreference(key).catch(() => undefined);
-}
-
-export function writeStoredWorkspace(workspacePath: WorkspacePath | null): void {
-  if (workspacePath?.nativePath.trim()) writeStorageValue(workspaceStorageKey, JSON.stringify(workspacePath));
-  else removeStorageValue(workspaceStorageKey);
 }
 
 export function readWorkspaceListValue(value: string | null): WorkspacePath[] {
