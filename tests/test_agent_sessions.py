@@ -5,7 +5,6 @@ import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1012,37 +1011,37 @@ def test_lists_grok_sessions_from_session_dirs(tmp_path: Path) -> None:
     assert "ignored reminder" not in transcript
 
 
-def _write_gemini_history(home: Path, entries: list[dict[str, object]], *, padding: list[str] | None = None) -> Path:
+def _gemini_index(home: Path, rows: list[tuple[str, str, list[str], str]]) -> Path:
+    """A conversation_summaries.db like agy's, with (id, title, workspace URIs, last_modified_time) rows."""
     cli_home = home / ".gemini" / "antigravity-cli"
-    cli_home.mkdir(parents=True, exist_ok=True)
-    lines = [*(padding or []), *(json.dumps(entry) for entry in entries)]
-    (cli_home / "history.jsonl").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    (cli_home / "conversations").mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(cli_home / "conversation_summaries.db") as connection:
+        connection.execute(
+            "create table conversation_summaries (conversation_id text primary key, title text not null default '',"
+            " last_modified_time datetime not null, workspace_uris text not null, last_user_input_time datetime not null)"
+        )
+        connection.executemany(
+            "insert into conversation_summaries values (?, ?, ?, ?, ?)",
+            [(row_id, title, modified, json.dumps(uris), modified) for row_id, title, uris, modified in rows],
+        )
+    connection.close()
     return cli_home
 
 
-def _gemini_prompt(conversation_id: str | None, workspace: Path, offset_ms: int, display: str, **extra: object) -> dict[str, object]:
-    entry: dict[str, object] = {"display": display, "timestamp": 1_796_000_000_000 + offset_ms, "workspace": str(workspace)}
-    if conversation_id:
-        entry["conversationId"] = conversation_id
-    return {**entry, **extra}
-
-
-def test_lists_gemini_conversations_from_agy_history(tmp_path: Path) -> None:
+def test_lists_gemini_conversations_from_agy_index(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "project"
-    cli_home = _write_gemini_history(
+    cli_home = _gemini_index(
         home,
         [
-            _gemini_prompt(None, workspace, 1_000, "/model", type="slash_command"),
-            _gemini_prompt("conv-a", workspace, 2_000, "/model", type="slash_command"),
-            _gemini_prompt("conv-a", workspace, 3_000, "Fix the flaky upload test\nand keep the retries"),
-            _gemini_prompt("conv-other", tmp_path / "other", 3_500, "Somewhere else"),
-            _gemini_prompt("conv-b", workspace / "client", 4_000, "Review the client"),
-            _gemini_prompt("conv-a", workspace, 5_000, "And the docs"),
-            _gemini_prompt("conv-gone", workspace, 6_000, "Removed later with agy conversations clean"),
+            # A one-message conversation: in agy's index although history.jsonl never names it.
+            ("conv-a", "Fix the flaky upload test\nand keep the retries", [workspace.as_uri()], "2026-12-03 19:45:10.6191908+00:00"),
+            ("conv-b", "", [(workspace / "client").as_uri()], "2026-12-03 18:00:00.5+00:00"),
+            ("conv-other", "Somewhere else", [(tmp_path / "other").as_uri()], "2026-12-03 20:00:00+00:00"),
+            ("conv-gone", "Removed with agy conversations clean", [workspace.as_uri()], "2026-12-03 21:00:00+00:00"),
+            ("../escape", "Not a conversation id", [workspace.as_uri()], "2026-12-03 22:00:00+00:00"),
         ],
     )
-    (cli_home / "conversations").mkdir()
     for conversation_id in ("conv-a", "conv-b", "conv-other"):
         (cli_home / "conversations" / f"{conversation_id}.db").write_bytes(b"")
 
@@ -1054,34 +1053,54 @@ def test_lists_gemini_conversations_from_agy_history(tmp_path: Path) -> None:
     assert first.provider == "gemini"
     assert first.title == "Fix the flaky upload test"
     assert first.workspace == str(workspace)
-    assert first.created_at == "2026-11-30T00:53:22Z"
-    assert first.updated_at == "2026-11-30T00:53:25Z"
+    assert first.updated_at == "2026-12-03T19:45:10.619190Z"
     assert first.resume_command == 'agy --conversation "conv-a"'
-    assert second.title == "Review the client"
+    assert second.title == "Gemini session"
     assert second.workspace == str(workspace / "client")
+    assert second.updated_at == "2026-12-03T18:00:00.500000Z"
     assert sorted(session.id for session in every_workspace) == ["conv-a", "conv-b", "conv-other"]
     # agy's conversation databases are not read, so there is no transcript to offer.
     with pytest.raises(ValueError, match="Unsupported session provider"):
         read_agent_session_transcript("gemini", "conv-a", home_dir=home)
 
 
-def test_gemini_history_is_read_from_its_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gemini_index_that_is_missing_locked_or_unexpected_lists_nothing(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "project"
-    monkeypatch.setattr(agent_sessions, "GEMINI_HISTORY_TAIL_BYTES", 4096)
-    padding = [json.dumps(_gemini_prompt("conv-old", workspace, index, "x" * 200)) for index in range(100)]
-    cli_home = _write_gemini_history(home, [_gemini_prompt("conv-new", workspace, 10_000, "Recent prompt")], padding=padding)
-    (cli_home / "conversations").mkdir()
-    for conversation_id in ("conv-old", "conv-new"):
-        (cli_home / "conversations" / f"{conversation_id}.db").write_bytes(b"")
+    assert list_native_agent_sessions(workspace, home_dir=home, provider="gemini") == []
 
-    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="gemini")
+    cli_home = home / ".gemini" / "antigravity-cli"
+    (cli_home / "conversations").mkdir(parents=True)
+    (cli_home / "conversations" / "conv-a.db").write_bytes(b"")
+    with sqlite3.connect(cli_home / "conversation_summaries.db") as connection:
+        connection.execute("create table something_else (id text)")
+    connection.close()
+    assert list_native_agent_sessions(workspace, home_dir=home, provider="gemini") == []
 
-    by_id = {session.id: session for session in sessions}
-    assert set(by_id) == {"conv-old", "conv-new"}
-    # Only the last lines of conv-old fit in the tail, so its first prompts are not seen.
-    first_seen = datetime.fromisoformat(by_id["conv-old"].created_at.replace("Z", "+00:00"))
-    assert first_seen > datetime.fromtimestamp(1_796_000_000.050, timezone.utc)
+    (cli_home / "conversation_summaries.db").unlink()
+    _gemini_index(home, [("conv-a", "Locked", [workspace.as_uri()], "2026-12-03 19:45:10+00:00")])
+    locker = sqlite3.connect(cli_home / "conversation_summaries.db", isolation_level=None)
+    try:
+        locker.execute("begin exclusive")
+        assert list_native_agent_sessions(workspace, home_dir=home, provider="gemini") == []
+    finally:
+        locker.execute("rollback")
+        locker.close()
+    assert [session.id for session in list_native_agent_sessions(workspace, home_dir=home, provider="gemini")] == ["conv-a"]
+
+
+def test_gemini_workspace_uris_match_whatever_the_drive_case_or_trailing_slash() -> None:
+    [same] = agent_sessions._gemini_workspace_paths('["file:///c:/users/dev/project/"]')
+    [other_drive] = agent_sessions._gemini_workspace_paths('["file:///D:/Users/Dev/Project"]')
+    [spaced] = agent_sessions._gemini_workspace_paths('["file:///C:/My%20Projects/app"]')
+
+    assert agent_sessions._same_or_descendant_path(same, "C:\\Users\\Dev\\Project")
+    assert not agent_sessions._same_or_descendant_path(other_drive, "C:\\Users\\Dev\\Project")
+    assert spaced.replace("\\", "/") == "C:/My Projects/app"
+    assert agent_sessions._gemini_workspace_paths("not json") == []
+    assert agent_sessions._gemini_workspace_paths('["https://example.com/x", 3]') == []
+    assert agent_sessions._gemini_time("2026-12-03 21:30:27.5+02:00") == "2026-12-03T19:30:27.500000Z"
+    assert agent_sessions._gemini_time("yesterday") is None
 
 
 def test_grok_session_directory_discovery_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

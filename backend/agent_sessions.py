@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Any, Generator, Literal
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 
 AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok", "gemini"]
@@ -26,8 +26,6 @@ MAX_FILE_SCAN_DIRS = 160
 MAX_FILE_SCAN_ENTRIES = 1200
 CLAUDE_METADATA_MAX_LINES = 200
 GROK_METADATA_MAX_LINES = 200
-# agy's prompt history grows without bound; only its tail is read.
-GEMINI_HISTORY_TAIL_BYTES = 1024 * 1024
 HERMES_WORKSPACE_HINT_MAX_BYTES = 8192
 HERMES_WORKSPACE_HINT_MAX_MESSAGES = 8
 MAX_HERMES_ROWS_INSPECTED = MAX_FILE_SCAN_ENTRIES
@@ -883,48 +881,56 @@ def _grok_message_text(content: Any) -> str:
 
 
 def _read_gemini_sessions(workspace: Path | None, home: Path) -> list[AgentSession]:
-    """Gemini conversations from the Antigravity CLI's (agy) prompt history.
+    """Gemini conversations from the Antigravity CLI's (agy) own index.
 
-    agy appends one line per prompt to ~/.gemini/antigravity-cli/history.jsonl
-    with its folder and conversation id. One session per conversation seen in
-    the tail of that log, titled by its first prompt, and only while agy keeps
-    the conversation's database (conversations/<id>.db). Those databases are
-    never read, so Gemini sessions have no transcript.
+    ~/.gemini/antigravity-cli/conversation_summaries.db has one row per
+    conversation with its title, folders (workspace_uris, a JSON array of file
+    URIs) and times, including conversations of a single message that
+    history.jsonl never names. A conversation is listed while agy keeps its
+    database, conversations/<id>.db, whose creation dates it. Those databases
+    are never read, so Gemini sessions have no transcript.
     """
     cli_home = home / ".gemini" / "antigravity-cli"
-    conversations: dict[str, dict[str, Any]] = {}
-    for entry in _tail_jsonl(cli_home / "history.jsonl", max_bytes=GEMINI_HISTORY_TAIL_BYTES):
-        conversation_id = _nullable_string(entry.get("conversationId"))
-        entry_workspace = _nullable_string(entry.get("workspace"))
-        timestamp = entry.get("timestamp")
-        if not conversation_id or not entry_workspace or isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
-            continue
-        if workspace is not None and not _same_or_descendant_path(entry_workspace, workspace):
-            continue
-        display = entry.get("display")
-        prompt = display if isinstance(display, str) and entry.get("type") != "slash_command" else None
-        known = conversations.get(conversation_id)
-        if known is None:
-            conversations[conversation_id] = {"workspace": entry_workspace, "title": prompt, "created": timestamp, "updated": timestamp}
-            continue
-        if known["title"] is None:
-            known["title"] = prompt
-        known["updated"] = max(known["updated"], timestamp)
+    db_path = cli_home / "conversation_summaries.db"
+    if not db_path.is_file():
+        return []
+    rows = _query_sqlite(
+        db_path,
+        "select conversation_id, title, workspace_uris, last_modified_time, last_user_input_time"
+        " from conversation_summaries order by last_modified_time desc limit ?",
+        (MAX_PROVIDER_ROWS,),
+    )
     sessions: list[AgentSession] = []
-    for conversation_id, conversation in conversations.items():
-        if not _SAFE_SESSION_ID_RE.match(conversation_id) or not (cli_home / "conversations" / f"{conversation_id}.db").is_file():
+    for raw_id, title, workspace_uris, last_modified, last_user_input in rows:
+        conversation_id = _nullable_string(raw_id)
+        if not conversation_id or not _SAFE_SESSION_ID_RE.match(conversation_id):
             continue
+        folder = next(
+            (
+                candidate
+                for candidate in _gemini_workspace_paths(workspace_uris)
+                if workspace is None or _same_or_descendant_path(candidate, workspace)
+            ),
+            None,
+        )
+        if folder is None:
+            continue
+        try:
+            stat = (cli_home / "conversations" / f"{conversation_id}.db").stat()
+        except OSError:
+            continue
+        created_at = _from_epoch(min(getattr(stat, "st_birthtime", stat.st_mtime), stat.st_mtime))
         sessions.append(
             AgentSession(
                 id=conversation_id,
                 provider="gemini",
-                title=_clean_session_title(conversation["title"]) or "Gemini session",
-                workspace=conversation["workspace"],
+                title=_clean_session_title(_nullable_string(title)) or "Gemini session",
+                workspace=folder,
                 branch=None,
                 model=None,
                 agent=None,
-                created_at=_from_epoch(conversation["created"]),
-                updated_at=_from_epoch(conversation["updated"]),
+                created_at=created_at,
+                updated_at=_gemini_time(last_modified) or _gemini_time(last_user_input) or created_at,
                 status="historical",
                 terminal_id=None,
                 pid=None,
@@ -932,31 +938,51 @@ def _read_gemini_sessions(workspace: Path | None, home: Path) -> list[AgentSessi
                 metadata={},
             )
         )
-        if len(sessions) >= MAX_PROVIDER_ROWS:
-            break
     return sessions
 
 
-def _tail_jsonl(path: Path, *, max_bytes: int) -> list[dict[str, Any]]:
-    """JSON objects on the complete lines in the last ``max_bytes`` of an append-only log."""
+def _gemini_workspace_paths(workspace_uris: Any) -> list[str]:
+    """The folders in agy's workspace_uris value, a JSON array of file URIs."""
     try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            start = max(0, size - max_bytes)
-            # One byte before the window tells whether it starts on a line boundary.
-            handle.seek(max(0, start - 1))
-            data = handle.read()
-    except OSError:
+        uris = json.loads(workspace_uris) if isinstance(workspace_uris, str) else None
+    except json.JSONDecodeError:
         return []
-    if start > 0:
-        newline = data.find(b"\n")
-        data = data[newline + 1 :] if newline >= 0 else b""
-    entries: list[dict[str, Any]] = []
-    for line in data.decode("utf-8", errors="replace").splitlines():
-        entry = _parse_json_object(line)
-        if entry is not None:
-            entries.append(entry)
-    return entries
+    if not isinstance(uris, list):
+        return []
+    paths: list[str] = []
+    for uri in uris:
+        if not isinstance(uri, str):
+            continue
+        parsed = urlparse(uri)
+        if parsed.scheme != "file":
+            continue
+        path = unquote(parsed.path)
+        if re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
+        if parsed.netloc:
+            path = f"//{parsed.netloc}{path}"
+        paths.append(path.replace("/", "\\") if os.name == "nt" else path)
+    return paths
+
+
+_GEMINI_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _gemini_time(value: Any) -> str | None:
+    """agy's times are text such as "2026-12-03 19:30:27.5386686+00:00"."""
+    if not isinstance(value, str):
+        return None
+    match = _GEMINI_TIME_RE.match(value.strip())
+    if not match:
+        return None
+    fraction = (match.group(3) or "").ljust(6, "0")[:6]
+    zone = match.group(4) or "Z"
+    zone = "+00:00" if zone == "Z" else zone if ":" in zone else f"{zone[:3]}:{zone[3:]}"
+    try:
+        parsed = datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}.{fraction}{zone}")
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _iter_jsonl(path: Path, *, max_lines: int | None = None) -> Generator[dict[str, Any], None, None]:
