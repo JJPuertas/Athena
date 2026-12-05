@@ -96,6 +96,7 @@ def create_app(
     # schedule due probes in the background; credentials never leave the service.
     app.state.usage = usage or create_default_usage_service(
         codex_executable=(agent_executables or {}).get("codex"),
+        gemini_executable=(agent_executables or {}).get("gemini"),
     )
 
     @app.get("/health")
