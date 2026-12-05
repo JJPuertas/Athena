@@ -8,12 +8,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import { flushAgentMessages } from "./agent-messages.js";
+import { createClosedSessionsRecorder } from "./closed-sessions.js";
 import { installAttentionWindowHandlers } from "./attention-notifications.js";
 import { flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
 import {
   confirmEmbeddedTerminalRestoreShutdown,
   hasPendingEmbeddedTerminalRestoreAttempts,
   prepareEmbeddedTerminalRestoreForQuit,
+  snapshotEmbeddedTerminalClosure,
 } from "./embedded-terminal.js";
 import { startBackend, stopBackend } from "./backend.js";
 import { startControlServer, stopControlServer } from "./control-server.js";
@@ -57,6 +59,7 @@ let mainWindow: BrowserWindow | null = null;
 let viteProc: ChildProcess | null = null;
 let shutdownStarted = false;
 let shutdownComplete = false;
+const recordClosedSessions = createClosedSessionsRecorder(snapshotEmbeddedTerminalClosure);
 
 // Resolve the ATHENA app icon for the live window/taskbar/dock. The
 // electron-builder `icon` config only brands the *packaged* bundle, so without
@@ -251,6 +254,7 @@ async function createWindow(): Promise<void> {
 // launch as orderly: an OS-initiated end is not a GPU crash.
 function persistStateForSessionEnd(reason: string): void {
   if (!singleInstanceLock) return;
+  recordClosedSessions();
   markGraphicsLaunchClean();
   flushAgentMessages();
   flushIpcBreadcrumbs(reason);
@@ -435,6 +439,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   if (shutdownStarted) return;
   shutdownStarted = true;
+  recordClosedSessions();
   if (viteProc) {
     viteProc.kill();
     viteProc = null;

@@ -95,7 +95,8 @@ import {
   type TerminalStreamDelivery,
 } from "./terminal-output-stream.js";
 import { agentConfig, terminalLaunch } from "./terminal-launch.js";
-import { isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
+import { AGENT_CLIS, isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
+import { buildSessionClosure } from "./closed-sessions.js";
 import {
   defaultPythonExecutable,
   resolveOpenCodeBaselineBinary,
@@ -302,6 +303,10 @@ export function listEmbeddedTerminals(): EmbeddedTerminalSession[] {
   return Array.from(terminals.values())
     .filter((entry) => entry.session.status === "running")
     .map((entry) => ({ ...entry.session }));
+}
+
+export function snapshotEmbeddedTerminalClosure() {
+  return buildSessionClosure(terminals.values(), new Date().toISOString(), AGENT_CLIS);
 }
 
 export function listEmbeddedAgentMessages(workspace?: string | null, limit?: number): AgentMessage[] {
