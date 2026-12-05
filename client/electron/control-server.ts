@@ -14,6 +14,7 @@ import {
   renameEmbeddedTerminal,
   resizeEmbeddedTerminal,
   sendAgentMessage,
+  setEmbeddedTerminalOrchestrator,
   spawnEmbeddedTerminal,
   submitEmbeddedTerminalInput,
   writeEmbeddedTerminalInputRaw,
@@ -424,6 +425,12 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
       sendJson(response, 200, { renamed: true, terminal: renameEmbeddedTerminal(terminal.id, payload.title) });
       return;
     }
+    if (request.method === "POST" && url.pathname === "/terminals/orchestrator") {
+      const payload = parseOrchestratorTerminalRequest(await readJsonBody(request));
+      const terminal = requireResolvedTerminal(payload.target);
+      sendJson(response, 200, { terminal: await setEmbeddedTerminalOrchestrator(terminal.id, payload.enabled) });
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/terminals/kill") {
       const payload = parseKillTerminalRequest(await readJsonBody(request));
       const terminal = requireResolvedTerminal(payload.target);
@@ -595,6 +602,14 @@ function parseRenameTerminalRequest(body: unknown): { target: string; title: str
   if (!title) throw new Error("title is required.");
   if (title.length > MAX_TERMINAL_TITLE_LENGTH) throw new Error(`title must be at most ${MAX_TERMINAL_TITLE_LENGTH} characters.`);
   return { target, title };
+}
+
+function parseOrchestratorTerminalRequest(body: unknown): { target: string; enabled: boolean } {
+  const target = targetFromBody(body);
+  if (!target) throw new Error("terminal_id, session_id, or target is required.");
+  const enabled = (body as { enabled?: unknown }).enabled;
+  if (typeof enabled !== "boolean") throw new Error("enabled must be true or false.");
+  return { target, enabled };
 }
 
 function parseKillTerminalRequest(body: unknown): { target: string } {

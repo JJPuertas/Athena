@@ -141,6 +141,7 @@ export type WorkspaceApi = {
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
+  setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
   resizeEmbeddedTerminal: (id: string, cols: number, rows: number) => Promise<EmbeddedTerminalSession>;
   attachEmbeddedTerminalStream: (id: string) => Promise<EmbeddedTerminalStreamSnapshot>;
   ackEmbeddedTerminalData: (id: string, epoch: string, sequence: number) => void;
@@ -298,6 +299,7 @@ const api: WorkspaceApi = {
   spawnEmbeddedTerminals: (workspace, options) => ipcRenderer.invoke("embeddedTerminal:spawnBatch", workspace, options),
   writeEmbeddedTerminal: (id, data) => ipcRenderer.invoke("embeddedTerminal:write", id, data),
   renameEmbeddedTerminal: (id, title) => ipcRenderer.invoke("embeddedTerminal:rename", id, title),
+  setEmbeddedTerminalOrchestrator: (id, enabled) => ipcRenderer.invoke("embeddedTerminal:setOrchestrator", id, enabled),
   resizeEmbeddedTerminal: (id, cols, rows) => ipcRenderer.invoke("embeddedTerminal:resize", id, cols, rows),
   attachEmbeddedTerminalStream: (id) => ipcRenderer.invoke("embeddedTerminal:attachStream", id),
   ackEmbeddedTerminalData: acknowledgeEmbeddedTerminalData,
