@@ -151,11 +151,9 @@ function Harness() {
   function close(workspace: Folder) {
     log("close", workspace);
     setSessions((current) => current.filter((session) => !sameWorkspacePath(session.workspace, workspace.nativePath)));
-    setOpen((current) => {
-      const next = current.filter((item) => workspaceKey(item) !== workspaceKey(workspace));
-      if (active && workspaceKey(active) === workspaceKey(workspace)) setActive(next[0] ?? null);
-      return next;
-    });
+    // As in App: closing the active workspace leaves none active.
+    if (active && workspaceKey(active) === workspaceKey(workspace)) setActive(null);
+    setOpen((current) => current.filter((item) => workspaceKey(item) !== workspaceKey(workspace)));
   }
   const activeSessions = sessions.filter((session) => active && sameWorkspacePath(session.workspace, active.nativePath));
   return (

@@ -86,3 +86,38 @@ test("Add, the palette and renames all go through the catalog", async ({ page })
   await page.getByRole("button", { name: "Add folder" }).click();
   await expect(row(page, "Preview")).toHaveAttribute("aria-current", "true");
 });
+
+test("closing the active workspace shows the projects screen; closing another one changes nothing", async ({ page }) => {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await expect(row(page, "client-portal")).toHaveAttribute("aria-current", "true");
+  await sidebar(page).getByRole("button", { name: "Close athena-fork" }).click();
+  await expect(row(page, "athena-fork")).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /Terminals/ })).toBeVisible();
+  await expect(row(page, "client-portal")).toHaveAttribute("aria-current", "true");
+
+  await sidebar(page).getByRole("button", { name: "Add", exact: true }).click();
+  await expect(row(page, "context-workspace")).toHaveAttribute("aria-current", "true");
+  // The active one goes: nothing is active, and no other workspace is switched to (it would come up without its panes).
+  await sidebar(page).getByRole("button", { name: "Close context-workspace" }).click();
+  await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
+  await expect(sidebar(page).getByRole("button", { name: "Projects" })).toHaveAttribute("aria-current", "page");
+  await expect(sidebar(page).locator("[aria-current=true]")).toHaveCount(0);
+  await expect(row(page, "client-portal")).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: /Terminals/ })).toHaveCount(0);
+});
+
+test("an agent closing a workspace over the API: the active one leads to the projects screen", async ({ page }) => {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await page.evaluate(() => (window as any).appTest.closeWorkspace("/srv/work/athena-fork"));
+  await expect(row(page, "athena-fork")).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /Terminals/ })).toBeVisible();
+  await expect(row(page, "client-portal")).toHaveAttribute("aria-current", "true");
+
+  await page.getByRole("button", { name: "Projects" }).click();
+  await page.getByRole("button", { name: "Open athena-fork" }).click();
+  await expect(row(page, "athena-fork")).toHaveAttribute("aria-current", "true");
+  await page.evaluate(() => (window as any).appTest.closeWorkspace("/srv/work/athena-fork"));
+  await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
+  await expect(sidebar(page).locator("[aria-current=true]")).toHaveCount(0);
+  await expect(row(page, "client-portal")).toHaveCount(1);
+});

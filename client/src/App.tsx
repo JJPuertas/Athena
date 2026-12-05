@@ -839,11 +839,10 @@ export function App() {
       delete next[key];
       return next;
     });
-    setWorkspaceTabs((current) => {
-      const next = current.filter((item) => workspaceKey(item) !== key);
-      if (normalizeWorkspaceKey(activeWorkspaceRef.current) === key) setWorkspacePath(next[0] ?? null);
-      return next;
-    });
+    // Closing the active workspace leaves none active, so the projects screen shows. Switching to
+    // another one here would skip activateWorkspace and show it without its saved panes.
+    if (normalizeWorkspaceKey(activeWorkspaceRef.current) === key) setWorkspacePath(null);
+    setWorkspaceTabs((current) => current.filter((item) => workspaceKey(item) !== key));
   }
 
   // Closing from the UI (sidebar button, middle-click, menu, palette) confirms first
