@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Menu, dialog, nativeTheme, powerMonitor, shell, nativeImage, type MenuItemConstructorOptions, type NativeImage } from "electron";
 import isDev from "electron-is-dev";
-import { configureHostRuntime } from "./host-runtime.js";
+import { configureHostRuntime, hostStatePath } from "./host-runtime.js";
+import { applyDevelopmentProfile } from "./development-profile.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -43,6 +44,10 @@ import type { IncomingMessage } from "node:http";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const appRoot = path.resolve(__dirname, "..");
+
+// A copy run from source keeps its state and Electron profile apart from the installed app. This must stay ahead of
+// everything that reads either, and of the `ready` event.
+const developmentProfile = applyDevelopmentProfile(app);
 
 configureHostRuntime({
   version: () => app.getVersion(),
@@ -90,7 +95,7 @@ const CHROMIUM_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
 function enableChromiumLogging(): void {
   try {
-    const logPath = path.join(os.homedir(), ".context-workspace", "athena-chromium.log");
+    const logPath = hostStatePath("athena-chromium.log");
     rotateChromiumLog(logPath);
     app.commandLine.appendSwitch("enable-logging", "file");
     app.commandLine.appendSwitch("log-file", logPath);
@@ -336,20 +341,24 @@ if (singleInstanceLock) {
     // npm's documented default is used.
     void resolveNpmGlobalPrefix();
     await runDiskPreflight();
-    try {
-      installManagedAgentSkills();
-    } catch (error) {
-      console.error("Failed to install managed agent skills:", error);
-    }
-    try {
-      const cliResult = installAthenaCli();
-      if (cliResult.status === "installed" || cliResult.status === "updated") {
-        console.log(`Athena CLI shim ${cliResult.status} at ${cliResult.targetPath}`);
-      } else if (cliResult.status === "skipped" || cliResult.status === "error" || cliResult.status === "missing-source") {
-        console.warn(`Athena CLI shim ${cliResult.status}: ${cliResult.message ?? ""}`);
+    // The agent skill and the `athena` launcher are machine-wide and belong to the installed app; a copy run from
+    // source must not replace them with its own.
+    if (!developmentProfile) {
+      try {
+        installManagedAgentSkills();
+      } catch (error) {
+        console.error("Failed to install managed agent skills:", error);
       }
-    } catch (error) {
-      console.error("Failed to install Athena CLI shim:", error);
+      try {
+        const cliResult = installAthenaCli();
+        if (cliResult.status === "installed" || cliResult.status === "updated") {
+          console.log(`Athena CLI shim ${cliResult.status} at ${cliResult.targetPath}`);
+        } else if (cliResult.status === "skipped" || cliResult.status === "error" || cliResult.status === "missing-source") {
+          console.warn(`Athena CLI shim ${cliResult.status}: ${cliResult.message ?? ""}`);
+        }
+      } catch (error) {
+        console.error("Failed to install Athena CLI shim:", error);
+      }
     }
     installApplicationMenu();
     // Linux/macOS system shutdown; Windows uses the window's session-end.

@@ -22,6 +22,7 @@ import {
   type ControlState,
 } from "./control-server.js";
 import { normalizeExternalUrl } from "./external-links.js";
+import { hostStatePath } from "./host-runtime.js";
 import { jarvisBridge, type JarvisState } from "./jarvis-companion.js";
 import { relayRemoteAttentionToJarvis } from "./jarvis-host.js";
 import { setMachineRelaySource } from "./machine-relay.js";
@@ -615,7 +616,7 @@ function installIpcBreadcrumbCrashFlush(): void {
 }
 
 function ipcBreadcrumbPath(): string {
-  return path.join(os.homedir(), ".context-workspace", "ipc-breadcrumb.json");
+  return hostStatePath("ipc-breadcrumb.json");
 }
 
 function serializeIpcBreadcrumbs(reason: string): string {

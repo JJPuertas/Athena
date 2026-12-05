@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { hostStatePath } from "./host-runtime.js";
 
 export const GRAPHICS_PREFERENCE_KEY = "athena.graphicsMode";
 
@@ -79,7 +79,7 @@ let runtimeMarkedClean = false;
 const GPU_FAILURE_REASONS = new Set(["abnormal-exit", "crashed", "oom", "launch-failed", "integrity-failure"]);
 
 export function graphicsStateFilePath(): string {
-  return path.join(os.homedir(), ".context-workspace", "athena-graphics.json");
+  return hostStatePath("athena-graphics.json");
 }
 
 export function parseGraphicsPreference(value: string | null | undefined): GraphicsPreference {
