@@ -44,6 +44,10 @@ const HERMES = installer(
   "curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash",
 );
 const GROK = installer("irm https://x.ai/cli/install.ps1 | iex", "curl -fsSL https://x.ai/cli/install.sh | bash");
+// Google's Antigravity CLI (agy): WinGet on Windows, Google's install script on macOS and Linux. It updates itself
+// whichever way it was installed.
+const GEMINI = installer("winget install --id Google.AntigravityCLI -e", "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+const GEMINI_UPDATE = installer("agy update", "agy update");
 
 export const AGENT_CLIS: Record<AgentCliKind, AgentCliSpec> = {
   claude: {
@@ -70,6 +74,11 @@ export const AGENT_CLIS: Record<AgentCliKind, AgentCliSpec> = {
     kind: "grok", label: "Grok", executable: "grok", npmPackage: null,
     install: GROK, update: GROK,
     docsUrl: "https://docs.x.ai/build/overview",
+  },
+  gemini: {
+    kind: "gemini", label: "Gemini", executable: "agy", npmPackage: null,
+    install: GEMINI, update: GEMINI_UPDATE, selfUpdate: "agy update",
+    docsUrl: "https://antigravity.google/docs/cli/overview",
   },
 };
 
@@ -285,7 +294,7 @@ export function setupScriptLaunch(
   };
 }
 
-// Installers (Grok, Hermes) add their folder to the user's PATH in the registry, but a running app keeps
+// Installers (Grok, Hermes, WinGet for Gemini) add their folder to the user's PATH in the registry, but a running app keeps
 // the PATH it started with. Pick up new entries so a freshly installed agent launches without restarting Athena.
 export async function refreshPathFromSystem(): Promise<boolean> {
   if (!isWindows) return false;

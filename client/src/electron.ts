@@ -1,8 +1,8 @@
 import type { BackendStatus, ElectronControlStatus } from "./api";
 import type { TerminalAttentionEvent } from "./workspace-attention";
 
-export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
-export type AgentSessionProvider = "codex" | "opencode" | "claude" | "hermes" | "grok";
+export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
+export type AgentSessionProvider = "codex" | "opencode" | "claude" | "hermes" | "grok" | "gemini";
 export type WorkspacePath = {
   nativePath: string;
   wslPath: string | null;
@@ -404,7 +404,7 @@ const browserFallback: WorkspaceApi = {
   },
   // The browser preview cannot look at the machine: report every agent as installed.
   async getAgentClis() {
-    const kinds: AgentCliKind[] = ["claude", "codex", "opencode", "hermes", "grok"];
+    const kinds: AgentCliKind[] = ["claude", "codex", "opencode", "hermes", "grok", "gemini"];
     return { agents: await Promise.all(kinds.map((kind) => this.checkAgentCli(kind))), privateCopies: null };
   },
   async checkAgentCli(kind: AgentCliKind) {
@@ -476,5 +476,6 @@ function fallbackTerminalTitle(kind: EmbeddedTerminalKind): string {
   if (kind === "opencode") return "OpenCode";
   if (kind === "claude") return "Claude";
   if (kind === "grok") return "Grok";
+  if (kind === "gemini") return "Gemini";
   return "Shell";
 }

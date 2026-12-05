@@ -14,6 +14,7 @@ import {
   codexSessionIdForWorkspace,
   encodeResolvedClaudeProjectPath,
   readLeadingLines,
+  readTrailingLines,
   effectiveCreationMs,
   hasMissingSavedRestoreIdentity,
   openCodeDatabaseCandidates,
@@ -449,6 +450,33 @@ test("readLeadingLines stops reading once the needed lines are available", async
     enough: (lines) => lines.some((line) => line.includes("\"index\":3")),
   });
   assert.equal(found.bytesRead, 1024);
+});
+
+test("readTrailingLines returns the complete lines at the end of a file, intact", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "athena-trailing-lines-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lines = Array.from({ length: 50 }, (_unused, index) => `línea ${index} 😀 ${"é".repeat(index)}`);
+  for (const ending of ["\n", "\r\n"]) {
+    const text = lines.join(ending) + ending;
+    const filePath = path.join(root, `file-${ending.length}.jsonl`);
+    await fs.writeFile(filePath, text);
+    const size = Buffer.byteLength(text);
+    assert.deepEqual(await readTrailingLines(filePath, size), { lines, fromStart: true, bytesRead: size });
+    assert.deepEqual((await readTrailingLines(filePath, size * 2)).lines, lines);
+    for (let maxBytes = 1; maxBytes < size; maxBytes += 37) {
+      const tail = await readTrailingLines(filePath, maxBytes);
+      assert.equal(tail.fromStart, false);
+      const kept = tail.lines.length;
+      assert.deepEqual(tail.lines, lines.slice(lines.length - kept), `maxBytes ${maxBytes}`);
+      // Every line that fits whole in the window is returned, and nothing more.
+      const fits = (count) => count === 0 || Buffer.byteLength(lines.slice(lines.length - count).join(ending) + ending) <= maxBytes;
+      assert.equal(fits(kept), true, `maxBytes ${maxBytes}`);
+      assert.equal(kept === lines.length || !fits(kept + 1), true, `maxBytes ${maxBytes}`);
+    }
+  }
+  const unterminated = path.join(root, "unterminated.jsonl");
+  await fs.writeFile(unterminated, "first\nsecond\nhalf-writ");
+  assert.deepEqual((await readTrailingLines(unterminated, 1024)).lines, ["first", "second", "half-writ"]);
 });
 
 async function hasPython() {
