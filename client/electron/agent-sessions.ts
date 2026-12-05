@@ -6,15 +6,12 @@ import { normalizeComparablePath } from "./platform.js";
 import { querySqlite, type SqliteValue } from "./sqlite.js";
 import { mapWithConcurrency } from "./file-prefix.js";
 import { memoizeAsyncWithTtl } from "./ttl-cache.js";
+import { geminiCliHome, geminiConversationStat, readGeminiSummaries } from "./gemini-sessions.js";
 import {
   boundedRecentJsonlFiles,
   claudeProjectPathCandidates,
-  GEMINI_HISTORY_TAIL_BYTES,
-  geminiCliHome,
-  geminiConversationExists,
-  parseGeminiHistoryLines,
+  effectiveCreationMs,
   readLeadingLines,
-  readTrailingLines,
   type RecentJsonlFile,
 } from "./terminal-restore-policy.js";
 import { sessionIndexClient } from "./session-index-client.js";
@@ -475,49 +472,36 @@ export class AgentSessionScanner {
     return sessions;
   }
 
-  // The Antigravity CLI (agy) behind Gemini logs every prompt to
-  // ~/.gemini/antigravity-cli/history.jsonl with its folder and conversation
-  // id. One session per conversation seen from this workspace (or a folder
-  // inside it) in the tail of that log, titled by its first prompt, and only
-  // while agy still keeps the conversation's database. The databases
-  // themselves are never read.
+  // Gemini conversations come from the Antigravity CLI's (agy) own index,
+  // ~/.gemini/antigravity-cli/conversation_summaries.db: one row per
+  // conversation with its title, folders and times, listed while agy still
+  // keeps the conversation's database (whose creation dates the session). The
+  // conversation databases themselves are never read. A conversation agy has
+  // not indexed yet (its session is still running) shows up as its live pane.
   private async readGeminiSessions(workspace: string): Promise<AgentSession[]> {
     const cliHome = geminiCliHome(this.home());
-    let lines: string[];
-    try {
-      ({ lines } = await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES));
-    } catch {
-      return [];
-    }
-    const conversations = new Map<string, { workspace: string; title: string | null; createdMs: number; updatedMs: number }>();
-    for (const entry of parseGeminiHistoryLines(lines)) {
-      if (!entry.conversationId || !entry.workspace || !sameOrDescendantPath(entry.workspace, workspace)) continue;
-      const prompt = entry.slashCommand ? null : entry.display;
-      const known = conversations.get(entry.conversationId);
-      if (!known) {
-        conversations.set(entry.conversationId, { workspace: entry.workspace, title: prompt, createdMs: entry.timestampMs, updatedMs: entry.timestampMs });
-        continue;
-      }
-      known.title ??= prompt;
-      known.updatedMs = Math.max(known.updatedMs, entry.timestampMs);
-    }
     const sessions: AgentSession[] = [];
-    for (const [id, conversation] of conversations) {
-      if (!await geminiConversationExists(cliHome, id)) continue;
+    for (const summary of (await readGeminiSummaries(cliHome, undefined, this.queryDatabase)).values()) {
+      const folder = summary.workspaces.find((candidate) => sameOrDescendantPath(candidate, workspace));
+      if (!folder) continue;
+      const stat = await geminiConversationStat(cliHome, summary.id);
+      if (!stat) continue;
+      const createdAt = new Date(effectiveCreationMs(stat)).toISOString();
+      const updatedMs = summary.lastModifiedMs ?? summary.lastUserInputMs;
       sessions.push({
-        id,
+        id: summary.id,
         provider: "gemini",
-        title: cleanSessionTitle(conversation.title) || "Gemini session",
-        workspace: conversation.workspace,
+        title: cleanSessionTitle(summary.title) || "Gemini session",
+        workspace: folder,
         branch: null,
         model: null,
         agent: null,
-        createdAt: new Date(conversation.createdMs).toISOString(),
-        updatedAt: new Date(conversation.updatedMs).toISOString(),
+        createdAt,
+        updatedAt: updatedMs === null ? createdAt : new Date(updatedMs).toISOString(),
         status: "historical",
         terminalId: null,
         pid: null,
-        resumeCommand: `agy --conversation ${quoteShellArg(id)}`,
+        resumeCommand: `agy --conversation ${quoteShellArg(summary.id)}`,
         metadata: {},
       });
       if (sessions.length >= MAX_PROVIDER_ROWS) break;

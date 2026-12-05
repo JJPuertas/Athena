@@ -2,7 +2,6 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
-import { normalizeComparablePath } from "./platform.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -273,87 +272,6 @@ export async function openCodeSessionExists(dbPaths: string[], sessionId: string
   // there": resuming optimistically degrades to an error plus a shell, while
   // launching fresh silently discards the conversation.
   return sawQueryFailure;
-}
-
-// The Antigravity CLI (agy) behind Gemini keeps its state in
-// ~/.gemini/antigravity-cli: one database per conversation in conversations/
-// (format undocumented, never read here) and history.jsonl, one line per
-// prompt sent: {display, timestamp (ms), workspace, conversationId?, type?}.
-// agy cannot be told a conversation id up front, so a new pane finds its own
-// in that history. The file grows without bound; only its tail is read.
-export const GEMINI_HISTORY_TAIL_BYTES = 1024 * 1024;
-
-export function geminiCliHome(homeDir = os.homedir()): string {
-  return path.join(homeDir, ".gemini", "antigravity-cli");
-}
-
-export type GeminiHistoryEntry = {
-  conversationId: string | null;
-  workspace: string | null;
-  timestampMs: number;
-  display: string | null;
-  slashCommand: boolean;
-};
-
-export function parseGeminiHistoryLines(lines: readonly string[]): GeminiHistoryEntry[] {
-  const entries: GeminiHistoryEntry[] = [];
-  for (const line of lines) {
-    const entry = parseJsonObject(line);
-    const timestampMs = entry?.timestamp;
-    if (!entry || typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) continue;
-    entries.push({
-      conversationId: stringProperty(entry, "conversationId"),
-      workspace: stringProperty(entry, "workspace"),
-      timestampMs,
-      display: typeof entry.display === "string" ? entry.display : null,
-      slashCommand: entry.type === "slash_command",
-    });
-  }
-  return entries;
-}
-
-/**
- * A pane's conversation is the one whose first prompt from the pane's folder
- * came after the pane started. Prompts agy logged without a conversation id
- * (it sometimes leaves it off the first one) cannot be attributed and are
- * skipped. Returns null while no such conversation exists, and also when the
- * tail read does not reach back past the spawn: a conversation's first line in
- * the tail is then not necessarily its first line.
- */
-export async function geminiConversationIdForWorkspace(
-  cliHome: string,
-  workspace: string,
-  spawnedAtMs: number,
-  excludeSessionIds?: ReadonlySet<string>,
-): Promise<string | null> {
-  let tail: TrailingLines;
-  try {
-    tail = await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES);
-  } catch {
-    return null;
-  }
-  const entries = parseGeminiHistoryLines(tail.lines);
-  const sinceMs = spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
-  if (!tail.fromStart && !entries.some((entry) => entry.timestampMs < sinceMs)) return null;
-  const target = normalizeComparablePath(workspace);
-  const firstPromptMs = new Map<string, number>();
-  for (const entry of entries) {
-    if (!entry.conversationId || !entry.workspace || normalizeComparablePath(entry.workspace) !== target) continue;
-    const known = firstPromptMs.get(entry.conversationId);
-    if (known === undefined || entry.timestampMs < known) firstPromptMs.set(entry.conversationId, entry.timestampMs);
-  }
-  const candidates = Array.from(firstPromptMs, ([id, createdMs]): SessionFileCandidate => ({ id, createdMs }));
-  return selectDiscoveredSessionId(candidates, spawnedAtMs, excludeSessionIds);
-}
-
-/** agy deletes a conversation's database when the conversation is cleaned up; resuming it would then fail. */
-export async function geminiConversationExists(cliHome: string, conversationId: string): Promise<boolean> {
-  if (!conversationId || path.basename(conversationId) !== conversationId || conversationId.includes("..")) return false;
-  try {
-    return (await fs.promises.stat(path.join(cliHome, "conversations", `${conversationId}.db`))).isFile();
-  } catch {
-    return false;
-  }
 }
 
 // Mirror Claude Code's own cwd -> ~/.claude/projects/<dir> encoding exactly:

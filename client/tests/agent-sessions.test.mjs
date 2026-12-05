@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 
 import {
@@ -13,6 +14,8 @@ import {
   sameOrDescendantPath,
   workspaceSqlFilter,
 } from "../dist-electron/agent-sessions.js";
+import { querySqlite } from "../dist-electron/sqlite.js";
+import { effectiveCreationMs } from "../dist-electron/terminal-restore-policy.js";
 
 test("agent-session cache evicts expired and least-recently-used workspaces", async () => {
   const cache = new BoundedTtlPromiseCache(2, 10);
@@ -147,36 +150,39 @@ test("agent session scanner leaves an Athena Code index alone", async (t) => {
   assert.deepEqual(queried.filter((dbPath) => dbPath.includes(".athena-code")), []);
 });
 
-test("agent session scanner lists Gemini conversations from agy's history while their databases exist", async (t) => {
+test("agent session scanner lists Gemini conversations from agy's index while their databases exist", async (t) => {
+  const sqlite = process.getBuiltinModule?.("node:sqlite");
+  if (!sqlite) return t.skip("node:sqlite is not available");
   const home = await scannerHome(t);
   const workspace = path.join(home, "work", "project");
   const cliHome = path.join(home, ".gemini", "antigravity-cli");
-  const at = (offset) => 1_796_000_000_000 + offset;
-  const prompt = (conversationId, folder, offset, display, extra = {}) => ({
-    display, timestamp: at(offset), workspace: folder, ...(conversationId ? { conversationId } : {}), ...extra,
-  });
-  await writeFile(path.join(cliHome, "history.jsonl"), jsonl([
-    prompt(null, workspace, 1_000, "/model", { type: "slash_command" }),
-    prompt("conv-a", workspace, 2_000, "/model", { type: "slash_command" }),
-    prompt("conv-a", workspace, 3_000, "Fix the flaky upload test\nand keep the retries"),
-    prompt("conv-other", path.join(home, "work", "other"), 3_500, "Somewhere else"),
-    prompt("conv-b", path.join(workspace, "client"), 4_000, "Review the client"),
-    prompt("conv-a", workspace, 5_000, "And the docs"),
-    prompt("conv-gone", workspace, 6_000, "Removed later with agy conversations clean"),
-  ]));
+  await fsp.mkdir(cliHome, { recursive: true });
+  const database = new sqlite.DatabaseSync(path.join(cliHome, "conversation_summaries.db"));
+  database.exec(`create table conversation_summaries (conversation_id text primary key, title text not null default '',
+    last_modified_time datetime not null, workspace_uris text not null, last_user_input_time datetime not null)`);
+  const insert = database.prepare("insert into conversation_summaries values (?, ?, ?, ?, ?)");
+  const uris = (...folders) => JSON.stringify(folders.map((folder) => pathToFileURL(folder).href));
+  // A one-message conversation is in agy's index even though history.jsonl never names it.
+  insert.run("conv-a", "Fix the flaky upload test\nand keep the retries", "2026-12-03 19:45:10.6191908+00:00", uris(workspace), "2026-12-03 19:38:01.8862644+00:00");
+  insert.run("conv-b", "", "2026-12-03 18:00:00.5+00:00", uris(path.join(workspace, "client")), "2026-12-03 17:59:00+00:00");
+  insert.run("conv-other", "Somewhere else", "2026-12-03 20:00:00+00:00", uris(path.join(home, "work", "other")), "2026-12-03 20:00:00+00:00");
+  insert.run("conv-gone", "Removed with agy conversations clean", "2026-12-03 21:00:00+00:00", uris(workspace), "2026-12-03 21:00:00+00:00");
+  database.close();
   for (const id of ["conv-a", "conv-b", "conv-other"]) await writeFile(path.join(cliHome, "conversations", `${id}.db`), "");
+  const createdA = effectiveCreationMs(await fsp.stat(path.join(cliHome, "conversations", "conv-a.db")));
 
-  const gemini = (await scannerFor(home).list(workspace)).filter((session) => session.provider === "gemini");
+  const gemini = (await scannerFor(home, { queryDatabase: querySqlite }).list(workspace)).filter((session) => session.provider === "gemini");
   assert.deepEqual(gemini.map((session) => session.id), ["conv-a", "conv-b"]);
   const [first, second] = gemini;
   assert.equal(first.title, "Fix the flaky upload test");
   assert.equal(first.workspace, workspace);
-  assert.equal(first.createdAt, new Date(at(2_000)).toISOString());
-  assert.equal(first.updatedAt, new Date(at(5_000)).toISOString());
+  assert.equal(first.createdAt, new Date(createdA).toISOString());
+  assert.equal(first.updatedAt, "2026-12-03T19:45:10.619Z");
   assert.equal(first.status, "historical");
   assert.equal(first.resumeCommand, `agy --conversation "conv-a"`);
-  assert.equal(second.title, "Review the client");
+  assert.equal(second.title, "Gemini session");
   assert.equal(second.workspace, path.join(workspace, "client"));
+  assert.equal(second.updatedAt, "2026-12-03T18:00:00.500Z");
 });
 
 test("live Gemini panes show up among the workspace's agent sessions", () => {

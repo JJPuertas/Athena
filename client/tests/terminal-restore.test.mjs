@@ -13,10 +13,6 @@ import {
   codexDiscoveryFiles,
   codexSessionIdForWorkspace,
   encodeResolvedClaudeProjectPath,
-  GEMINI_HISTORY_TAIL_BYTES,
-  geminiConversationExists,
-  geminiConversationIdForWorkspace,
-  parseGeminiHistoryLines,
   readLeadingLines,
   readTrailingLines,
   effectiveCreationMs,
@@ -456,84 +452,6 @@ test("readLeadingLines stops reading once the needed lines are available", async
   assert.equal(found.bytesRead, 1024);
 });
 
-// One line of agy's ~/.gemini/antigravity-cli/history.jsonl, as agy 1.5 writes it.
-function geminiLine(conversationId, workspace, timestamp, display = "a prompt", extra = {}) {
-  return JSON.stringify({ display, timestamp, workspace, ...(conversationId ? { conversationId } : {}), ...extra });
-}
-
-async function geminiCliHome(t, lines) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "athena-gemini-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await fs.writeFile(path.join(root, "history.jsonl"), lines.map((line) => `${line}\n`).join(""));
-  return root;
-}
-
-// Lines from another folder, enough to push everything written before them out of the history tail.
-function geminiFiller(startMs, bytes) {
-  const lines = [];
-  for (let size = 0, index = 0; size < bytes; index += 1) {
-    const line = geminiLine(`filler-${index}`, path.join(path.sep, "elsewhere"), startMs + index, "x".repeat(400));
-    lines.push(line);
-    size += line.length + 1;
-  }
-  return lines;
-}
-
-test("gemini discovery picks the conversation whose first prompt from the pane's folder follows the spawn", async (t) => {
-  const workspace = path.join(path.sep, "work", "project");
-  const spawnedAtMs = 1_800_000_000_000;
-  const home = await geminiCliHome(t, [
-    geminiLine("old-here", workspace, spawnedAtMs - 60_000),
-    geminiLine("other-folder", path.join(path.sep, "work", "other"), spawnedAtMs + 1_000),
-    geminiLine(null, workspace, spawnedAtMs + 1_500, "agy does not always name the conversation on its first prompt"),
-    geminiLine("old-here", workspace, spawnedAtMs + 2_000, "an older conversation going on after the spawn"),
-    geminiLine(null, workspace, spawnedAtMs + 2_500, "/model", { type: "slash_command" }),
-    "not json",
-    geminiLine("new-here", workspace, spawnedAtMs + 3_000),
-    geminiLine("new-here", workspace, spawnedAtMs + 9_000),
-  ]);
-
-  assert.equal(await geminiConversationIdForWorkspace(home, workspace, spawnedAtMs), "new-here");
-  // An id bound to another live pane is never claimed again.
-  assert.equal(await geminiConversationIdForWorkspace(home, workspace, spawnedAtMs, new Set(["new-here"])), null);
-  // Nothing new yet, or no history at all: keep polling.
-  assert.equal(await geminiConversationIdForWorkspace(home, workspace, spawnedAtMs + 60_000), null);
-  assert.equal(await geminiConversationIdForWorkspace(path.join(home, "missing"), workspace, spawnedAtMs), null);
-});
-
-test("gemini discovery compares folders ignoring drive-letter case and slash direction", async (t) => {
-  const spawnedAtMs = 1_800_000_000_000;
-  const home = await geminiCliHome(t, [geminiLine("win-conversation", "C:\\Users\\Dev\\Project", spawnedAtMs + 500)]);
-  assert.equal(await geminiConversationIdForWorkspace(home, "c:/users/dev/project/", spawnedAtMs), "win-conversation");
-  assert.equal(await geminiConversationIdForWorkspace(home, "C:\\Users\\Dev\\Project\\sub", spawnedAtMs), null);
-});
-
-test("gemini discovery reads only the tail of the history", async (t) => {
-  const workspace = path.join(path.sep, "work", "project");
-  const spawnedAtMs = 1_800_000_000_000;
-  const home = await geminiCliHome(t, [
-    ...geminiFiller(spawnedAtMs - 3_600_000, 2 * GEMINI_HISTORY_TAIL_BYTES),
-    geminiLine("new-here", workspace, spawnedAtMs + 3_000),
-  ]);
-  const tail = await readTrailingLines(path.join(home, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES);
-  assert.equal(tail.fromStart, false);
-  assert.ok(tail.bytesRead <= GEMINI_HISTORY_TAIL_BYTES + 1, `read ${tail.bytesRead} bytes`);
-  assert.equal(await geminiConversationIdForWorkspace(home, workspace, spawnedAtMs), "new-here");
-});
-
-test("gemini discovery gives up when the history tail does not reach back to the spawn", async (t) => {
-  const workspace = path.join(path.sep, "work", "project");
-  const spawnedAtMs = 1_800_000_000_000;
-  // "resumed" started long before the spawn; once its early prompts fall out of the tail, its next prompt would look
-  // like a new conversation. Without history from before the spawn, discovery cannot tell, so it claims nothing.
-  const home = await geminiCliHome(t, [
-    geminiLine("resumed", workspace, spawnedAtMs - 60_000),
-    ...geminiFiller(spawnedAtMs + 1_000, 2 * GEMINI_HISTORY_TAIL_BYTES),
-    geminiLine("resumed", workspace, spawnedAtMs + 3_600_000),
-  ]);
-  assert.equal(await geminiConversationIdForWorkspace(home, workspace, spawnedAtMs), null);
-});
-
 test("readTrailingLines returns the complete lines at the end of a file, intact", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "athena-trailing-lines-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -559,30 +477,6 @@ test("readTrailingLines returns the complete lines at the end of a file, intact"
   const unterminated = path.join(root, "unterminated.jsonl");
   await fs.writeFile(unterminated, "first\nsecond\nhalf-writ");
   assert.deepEqual((await readTrailingLines(unterminated, 1024)).lines, ["first", "second", "half-writ"]);
-});
-
-test("parseGeminiHistoryLines keeps prompts with a timestamp and marks slash commands", () => {
-  const entries = parseGeminiHistoryLines([
-    geminiLine("c1", "/w", 1_000, "hello"),
-    geminiLine(null, "/w", 2_000, "/model", { type: "slash_command" }),
-    JSON.stringify({ display: "no timestamp", workspace: "/w", conversationId: "c2" }),
-    "[1, 2]",
-    "",
-  ]);
-  assert.deepEqual(entries, [
-    { conversationId: "c1", workspace: "/w", timestampMs: 1_000, display: "hello", slashCommand: false },
-    { conversationId: null, workspace: "/w", timestampMs: 2_000, display: "/model", slashCommand: true },
-  ]);
-});
-
-test("gemini conversations exist while agy keeps their database", async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "athena-gemini-db-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await fs.mkdir(path.join(root, "conversations"));
-  await fs.writeFile(path.join(root, "conversations", "78975f09-2398-4f17-b7de-af739a55c4c3.db"), "");
-  assert.equal(await geminiConversationExists(root, "78975f09-2398-4f17-b7de-af739a55c4c3"), true);
-  assert.equal(await geminiConversationExists(root, "deleted-conversation"), false);
-  assert.equal(await geminiConversationExists(root, `..${path.sep}conversations${path.sep}78975f09-2398-4f17-b7de-af739a55c4c3`), false);
 });
 
 async function hasPython() {
