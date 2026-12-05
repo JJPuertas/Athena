@@ -4,7 +4,9 @@ import test from "node:test";
 import {
   attentionDelivery,
   attentionHeadline,
+  clearSessionAttention,
   defaultNotificationPreferences,
+  markSessionAttention,
   mergeWorkspaceAttention,
   parseNotificationPreferences,
   serializeNotificationPreferences,
@@ -82,4 +84,28 @@ test("headlines say what the terminal needs", () => {
   assert.equal(attentionHeadline("Shell", { kind: "update", reason: "exit", message: "Exited with code 1" }), "Shell exited (code 1)");
   assert.equal(attentionHeadline("Shell", { kind: "update", reason: "exit", message: null }), "Shell exited");
   assert.equal(attentionHeadline("Claude", { kind: "action", reason: "notification", message: "Claude needs your permission" }), "Claude needs you");
+});
+
+test("pane attention remembers which pane asked, and needing input outranks finishing", () => {
+  const one = markSessionAttention({}, "pane-1", "d:/work/athena", "update");
+  assert.deepEqual(one, { "pane-1": { kind: "update", workspaceKey: "d:/work/athena" } });
+  const two = markSessionAttention(one, "pane-2", "c:/work/website", "action");
+  assert.deepEqual(markSessionAttention(two, "pane-1", "d:/work/athena", "action")["pane-1"].kind, "action");
+  const kept = markSessionAttention(two, "pane-2", "c:/work/website", "update");
+  assert.equal(kept["pane-2"].kind, "action");
+  assert.equal(markSessionAttention(two, "pane-2", "c:/work/website", "action"), two);
+  assert.deepEqual(one, { "pane-1": { kind: "update", workspaceKey: "d:/work/athena" } });
+});
+
+test("clearing a workspace clears its panes only, and is free when there is nothing to clear", () => {
+  const marked = markSessionAttention(
+    markSessionAttention({}, "pane-1", "d:/work/athena", "update"),
+    "pane-2",
+    "c:/work/website",
+    "action",
+  );
+  assert.deepEqual(clearSessionAttention(marked, "d:/work/athena"), { "pane-2": { kind: "action", workspaceKey: "c:/work/website" } });
+  assert.equal(clearSessionAttention(marked, "/elsewhere"), marked);
+  const empty = {};
+  assert.equal(clearSessionAttention(empty, "d:/work/athena"), empty);
 });

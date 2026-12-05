@@ -6,6 +6,7 @@ import {
   type NotificationPreferences,
 } from "./workspace-attention";
 import { parseThemePreference, type ThemePreference } from "./themes";
+import { parseProjectCatalog, serializeProjectCatalog, type ProjectEntry } from "./projects";
 import { workspaceKey } from "./workspace-utils";
 
 export type InterfaceMode = "terminal" | "chat";
@@ -18,6 +19,7 @@ export const interfaceModeStorageKey = "context-workspace:interfaceMode";
 export const uiThemeStorageKey = "context-workspace:uiTheme";
 export const notificationsStorageKey = "context-workspace:notifications";
 export const densityStorageKey = "context-workspace:density";
+export const projectCatalogStorageKey = "context-workspace:projects";
 
 const maxWorkspaceTabs = 12;
 
@@ -82,6 +84,19 @@ export function readWorkspaceList(): WorkspacePath[] {
 
 export function writeWorkspaceList(workspaces: WorkspacePath[]): void {
   writeStorageValue(workspaceListStorageKey, JSON.stringify(workspaces));
+}
+
+// Null when no catalog is stored yet: the caller seeds one from the open workspaces.
+export function readProjectCatalogValue(value: string | null): ProjectEntry[] | null {
+  return parseProjectCatalog(value);
+}
+
+export function readProjectCatalog(): ProjectEntry[] | null {
+  return readProjectCatalogValue(storedValue(projectCatalogStorageKey));
+}
+
+export function writeProjectCatalog(projects: ProjectEntry[]): void {
+  writeStorageValue(projectCatalogStorageKey, serializeProjectCatalog(projects));
 }
 
 export function upsertWorkspace(workspaces: WorkspacePath[], workspace: WorkspacePath): WorkspacePath[] {

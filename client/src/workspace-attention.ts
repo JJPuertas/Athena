@@ -34,6 +34,27 @@ export function mergeWorkspaceAttention(
   };
 }
 
+// Which panes raised a workspace's badge, by terminal id, so the sidebar can point at them.
+export type SessionAttention = Record<string, { kind: WorkspaceAttentionKind; workspaceKey: string }>;
+
+export function markSessionAttention(
+  current: SessionAttention,
+  sessionId: string,
+  workspaceKey: string,
+  kind: WorkspaceAttentionKind,
+): SessionAttention {
+  const existing = current[sessionId];
+  const nextKind = existing?.kind === "action" ? "action" : kind;
+  if (existing && existing.kind === nextKind && existing.workspaceKey === workspaceKey) return current;
+  return { ...current, [sessionId]: { kind: nextKind, workspaceKey } };
+}
+
+/** Clears the panes of one workspace, at the same moment its badge clears. */
+export function clearSessionAttention(current: SessionAttention, workspaceKey: string): SessionAttention {
+  const remaining = Object.entries(current).filter(([, attention]) => attention.workspaceKey !== workspaceKey);
+  return remaining.length === Object.keys(current).length ? current : Object.fromEntries(remaining);
+}
+
 // "all": needs input and finished; "action": needs input only; "off": workspace tab badges only.
 export type NotificationLevel = "all" | "action" | "off";
 export type AttentionSoundStyle = "chime" | "soft" | "digital" | "none";
