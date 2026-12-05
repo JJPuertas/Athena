@@ -13,6 +13,7 @@ import {
   agentUpdateCommand,
   isAgentCliKind,
   missingAgentMessage,
+  parseAgentModelList,
   privateAgentCopies,
   resolveExecutable,
   setupScriptLaunch,
@@ -191,4 +192,10 @@ test("a setup pane's bash exits with the command's status", { skip: isWindows &&
   };
   assert.equal(run("sh -c 'exit 3'"), 3);
   assert.equal(run("true"), 0);
+});
+
+test("the Gemini model list keeps agy's id and label lines and drops everything else", () => {
+  const stdout = "gemini-4-neon-high\tGemini 4 Neon (High)\r\n\r\nFetching available models...\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n  \n";
+  assert.deepEqual(parseAgentModelList(stdout), ["gemini-4-neon-high\tGemini 4 Neon (High)", "claude-opus-5-5-low\tClaude Opus 5.5 (Low)"]);
+  assert.deepEqual(parseAgentModelList("error: not signed in\n"), []);
 });

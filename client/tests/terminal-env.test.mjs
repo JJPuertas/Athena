@@ -89,6 +89,32 @@ test("terminal env removes an inherited Python virtual environment", () => {
   assert.equal(env.PATH?.split(path.delimiter).includes(virtualEnvBin), false);
 });
 
+test("terminal env drops the session of a Claude Code that started Athena, and keeps the user's Claude settings", () => {
+  const session = {
+    CLAUDECODE: "1",
+    CLAUDE_CODE_ENTRYPOINT: "cli",
+    CLAUDE_CODE_SESSION_ID: "parent-session",
+    CLAUDE_CODE_CHILD_SESSION: "1",
+    CLAUDE_CODE_CHILD_NOTES_DIR: "/tmp/notes",
+    CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/socket",
+    CLAUDE_CODE_MESSAGING_TOKEN: "token",
+    CLAUDE_CODE_SESSION_ATTENDED: "1",
+    CLAUDE_CODE_EXECPATH: "/opt/claude",
+    CLAUDE_EFFORT: "max",
+    CLAUDE_PID: "4242",
+  };
+  const settings = {
+    CLAUDE_CONFIG_DIR: "/home/dev/.claude-work",
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    CLAUDE_CODE_GIT_BASH_PATH: "C:\\tools\\bash.exe",
+    ANTHROPIC_MODEL: "sonnet",
+  };
+  const env = sanitizedTerminalEnv({ PATH: "/bin", ...session, ...settings }, null);
+
+  for (const name of Object.keys(session)) assert.equal(name in env, false, name);
+  for (const [name, value] of Object.entries(settings)) assert.equal(env[name], value, name);
+});
+
 test("terminal env puts the configured Athena Python first on PATH", () => {
   const python = path.resolve("selected-python", process.platform === "win32" ? "python.exe" : "python");
   const env = sanitizedTerminalEnv({

@@ -22,6 +22,7 @@ import {
   openCodeSessionCandidates,
   openCodeSessionExists,
   openCodeSessionIdForWorkspace,
+  restorableTerminalFromJson,
   restoreResumeSessionId,
   savedResumeSessionId,
   selectDiscoveredSessionId,
@@ -44,6 +45,57 @@ function entry(id, kind, workspace = "/home/dev/project", extras = {}) {
     ...extras,
   };
 }
+
+test("a restore entry keeps its orchestrator mailbox through a save and load", () => {
+  const saved = entry("claude-1", "claude", "/home/dev/project", {
+    providerSessionId: "claude-session",
+    orchestrator: { id: "0a1b2c3d", enabled: true },
+  });
+  const loaded = restorableTerminalFromJson(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(loaded, saved);
+  const off = restorableTerminalFromJson(JSON.parse(JSON.stringify({ ...saved, orchestrator: { id: "0a1b2c3d", enabled: false } })));
+  assert.deepEqual(off.orchestrator, { id: "0a1b2c3d", enabled: false });
+});
+
+test("a restore entry saved without the orchestrator field still loads, unchanged", () => {
+  const saved = entry("codex-1", "codex", "/home/dev/project", { resumeSessionId: "codex-session" });
+  const loaded = restorableTerminalFromJson(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(loaded, saved);
+  assert.equal(Object.hasOwn(loaded, "orchestrator"), false);
+});
+
+test("a worker's model and effort come back with its restore entry; a malformed pair is dropped", () => {
+  const saved = entry("codex-2", "codex", "/home/dev/project", { launchSettings: { model: "gpt-x", effort: "xhigh" } });
+  assert.deepEqual(restorableTerminalFromJson(JSON.parse(JSON.stringify(saved))), saved);
+  const defaultModel = entry("gemini-2", "gemini", "/home/dev/project", { launchSettings: { model: null, effort: "low" } });
+  assert.deepEqual(restorableTerminalFromJson(JSON.parse(JSON.stringify(defaultModel))), defaultModel);
+  for (const launchSettings of [{ model: "gpt-x", effort: "extreme" }, { model: 7, effort: "low" }, { effort: "low" }, "high"]) {
+    const loaded = restorableTerminalFromJson({ ...entry("claude-2", "claude"), launchSettings });
+    assert.ok(loaded, JSON.stringify(launchSettings));
+    assert.equal(Object.hasOwn(loaded, "launchSettings"), false, JSON.stringify(launchSettings));
+  }
+});
+
+test("a Claude worker's replies folder comes back with its settings; anything else in its place is dropped", () => {
+  const replies = ".athena/orchestrator/0a1b2c3d/replies";
+  const saved = entry("claude-3", "claude", "/home/dev/project", { launchSettings: { model: "opus", effort: "high", repliesPath: replies } });
+  assert.deepEqual(restorableTerminalFromJson(JSON.parse(JSON.stringify(saved))), saved);
+  for (const invalid of ["**", "../replies", 7, null]) {
+    const loaded = restorableTerminalFromJson({ ...entry("claude-4", "claude"), launchSettings: { model: "opus", effort: "high", repliesPath: invalid } });
+    assert.deepEqual(loaded.launchSettings, { model: "opus", effort: "high" }, String(invalid));
+  }
+});
+
+test("a malformed orchestrator field is dropped without losing the pane", () => {
+  for (const orchestrator of [{ id: "../escape", enabled: true }, { id: "0a1b2c3d" }, "on", null]) {
+    const loaded = restorableTerminalFromJson({ ...entry("gemini-1", "gemini"), orchestrator });
+    assert.ok(loaded, JSON.stringify(orchestrator));
+    assert.equal(Object.hasOwn(loaded, "orchestrator"), false, JSON.stringify(orchestrator));
+  }
+  assert.equal(restorableTerminalFromJson({ ...entry("x", "codex"), id: 7 }), null);
+  assert.equal(restorableTerminalFromJson({ ...entry("x", "codex"), kind: "unknown" }), null);
+  assert.equal(restorableTerminalFromJson("codex"), null);
+});
 
 test("workspace restore restores every saved terminal for the selected workspace", () => {
   const plan = selectEmbeddedTerminalRestoreEntries([

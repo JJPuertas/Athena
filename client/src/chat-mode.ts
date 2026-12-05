@@ -70,13 +70,19 @@ export function promptWritesForKind(kind: EmbeddedTerminalKind, prompt: string):
   return terminalInputWritesForKind(kind, prompt).map((write) => write.data);
 }
 
+/** The platform the window runs on, in Node's naming, as far as the prompt writes tell platforms apart. */
+export function rendererPlatform(): string {
+  return /^win/i.test(navigator.platform) ? "win32" : "";
+}
+
 export async function writePromptSequence(
   kind: EmbeddedTerminalKind,
   prompt: string,
   write: (data: string) => Promise<unknown>,
   delay: (ms: number) => Promise<void>,
+  platform = "",
 ): Promise<void> {
-  for (const step of terminalInputWritesForKind(kind, prompt)) {
+  for (const step of terminalInputWritesForKind(kind, prompt, platform)) {
     await write(step.data);
     if (step.delayAfterMs) await delay(step.delayAfterMs);
   }

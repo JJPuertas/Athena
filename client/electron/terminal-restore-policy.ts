@@ -2,6 +2,8 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
+import { isOrchestratorId } from "./orchestrator.js";
+import { isAgentEffort, isOrchestratorRepliesPath, type AgentEffort } from "./terminal-launch.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -13,7 +15,63 @@ export type RestorableTerminal = {
   providerSessionId: string | null;
   resumeSessionId: string | null;
   createdAt: string;
+  // Present once the pane has used orchestrator mode: its mailbox id (kept while the mode is off, so turning it on
+  // again reuses the mailbox) and whether the mode was on.
+  orchestrator?: OrchestratorRestoreState;
+  // Present on panes launched with an effort (orchestrator workers): their model and effort, so a restart resumes
+  // them with the same settings. Panes launched without one keep restoring as before.
+  launchSettings?: LaunchSettings;
 };
+
+export type OrchestratorRestoreState = { id: string; enabled: boolean };
+// repliesPath: a Claude orchestrator worker's replies folder (terminal-launch's isOrchestratorRepliesPath).
+export type LaunchSettings = { model: string | null; effort: AgentEffort; repliesPath?: string };
+
+const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
+
+/**
+ * A saved restore entry read back from JSON, or null when it is not one. Entries written before orchestrator mode
+ * existed load unchanged; a malformed orchestrator field is dropped rather than losing the pane.
+ */
+export function restorableTerminalFromJson(value: unknown): RestorableTerminal | null {
+  if (!value || typeof value !== "object") return null;
+  const item = value as Partial<RestorableTerminal>;
+  const valid = typeof item.id === "string"
+    && typeof item.workspace === "string"
+    && typeof item.title === "string"
+    && typeof item.createdAt === "string"
+    && typeof item.kind === "string"
+    && RESTORABLE_KINDS.has(item.kind)
+    && (item.sessionLabel == null || typeof item.sessionLabel === "string")
+    && (item.providerSessionId == null || typeof item.providerSessionId === "string")
+    && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
+  if (!valid) return null;
+  if (!Object.hasOwn(item, "orchestrator") && !Object.hasOwn(item, "launchSettings")) return item as RestorableTerminal;
+  const { orchestrator, launchSettings, ...entry } = item as RestorableTerminal;
+  return {
+    ...entry,
+    ...(isOrchestratorRestoreState(orchestrator) ? { orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : {}),
+    ...(isLaunchSettings(launchSettings) ? {
+      launchSettings: {
+        model: launchSettings.model,
+        effort: launchSettings.effort,
+        ...(isOrchestratorRepliesPath(launchSettings.repliesPath) ? { repliesPath: launchSettings.repliesPath } : {}),
+      },
+    } : {}),
+  };
+}
+
+function isLaunchSettings(value: unknown): value is LaunchSettings {
+  if (!value || typeof value !== "object") return false;
+  const settings = value as Partial<LaunchSettings>;
+  return (settings.model === null || typeof settings.model === "string") && isAgentEffort(settings.effort);
+}
+
+function isOrchestratorRestoreState(value: unknown): value is OrchestratorRestoreState {
+  if (!value || typeof value !== "object") return false;
+  const state = value as Partial<OrchestratorRestoreState>;
+  return isOrchestratorId(state.id) && typeof state.enabled === "boolean";
+}
 
 export function selectEmbeddedTerminalRestoreEntries(
   entries: RestorableTerminal[],

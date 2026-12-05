@@ -25,6 +25,8 @@ export type AgentMessage = {
   hopCount: number;
   source: string;
   error: string | null;
+  // Set only on messages that must not time out while queued (see expireQueuedAgentMessages).
+  waitWhileTargetRuns?: true;
 };
 
 export type AgentMessageInput = {
@@ -41,9 +43,13 @@ export type AgentMessageInput = {
   source?: string;
   status?: AgentMessageStatus;
   error?: string | null;
+  waitWhileTargetRuns?: boolean;
 };
 
 const MAX_AGENT_MESSAGES = 500;
+// A queued message that finds no idle window in this long fails visibly, unless it waits while its target runs.
+export const QUEUED_MESSAGE_MAX_AGE_MS = 120_000;
+const QUEUED_MESSAGE_TIMEOUT_ERROR = "Timed out waiting for the target terminal to become idle.";
 /**
  * The store is rewritten whole, and a single routed message updates it two or
  * three times in quick succession (queued -> injecting -> written). Coalesce
@@ -104,9 +110,15 @@ export function createAgentMessage(input: AgentMessageInput): AgentMessage {
     hopCount: Math.max(0, Math.floor(input.hopCount ?? 0)),
     source: input.source ?? "electron-control",
     error: input.error ?? null,
+    ...(input.waitWhileTargetRuns ? { waitWhileTargetRuns: true as const } : {}),
   };
   writeAgentMessages([message, ...readAgentMessages()].slice(0, MAX_AGENT_MESSAGES));
   return message;
+}
+
+/** A message's current delivery status, or null once it is no longer in the store. */
+export function agentMessageStatus(id: string): AgentMessageStatus | null {
+  return readAgentMessages().find((message) => message.id === id)?.status ?? null;
 }
 
 export function updateAgentMessageStatus(id: string, status: AgentMessageStatus, error?: string | null): AgentMessage | null {
@@ -145,6 +157,19 @@ export function queuedAgentMessagesForTerminal(terminalId: string): AgentMessage
   return readAgentMessages()
     .filter((message) => message.toTerminalId === terminalId && message.status === "queued")
     .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+}
+
+/**
+ * Fail a terminal's queued messages that have waited longer than `maxAgeMs` for an idle window. Messages sent with
+ * `waitWhileTargetRuns` are kept: they wait as long as their target keeps running, and fail only when it stops.
+ */
+export function expireQueuedAgentMessages(terminalId: string, now = Date.now(), maxAgeMs = QUEUED_MESSAGE_MAX_AGE_MS): void {
+  for (const message of queuedAgentMessagesForTerminal(terminalId)) {
+    if (message.waitWhileTargetRuns) continue;
+    if (now - Date.parse(message.at) > maxAgeMs) {
+      updateAgentMessageStatus(message.id, "failed", QUEUED_MESSAGE_TIMEOUT_ERROR);
+    }
+  }
 }
 
 /** Fail every still-queued message for a terminal (e.g. it exited before delivery). */

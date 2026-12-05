@@ -23,6 +23,9 @@ export type EmbeddedTerminalSession = {
   status: "running" | "exited" | "failed";
   exitCode: number | null;
   error: string | null;
+  // Orchestrator mode: this pane's agent can open other agents and hand them tasks. A main process
+  // that predates the mode leaves it out, which counts as false (orchestratorModeOn).
+  orchestrator: boolean;
 };
 
 export type EmbeddedTerminalStreamSnapshot = {
@@ -236,6 +239,8 @@ type WorkspaceApi = {
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
+  // Resolves with the updated session, which embedded-terminal:session also carries; rejects for a kind without the mode.
+  setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
   resizeEmbeddedTerminal: (id: string, cols: number, rows: number) => Promise<EmbeddedTerminalSession>;
   attachEmbeddedTerminalStream: (id: string) => Promise<EmbeddedTerminalStreamSnapshot>;
   ackEmbeddedTerminalData: (id: string, epoch: string, sequence: number) => void;
@@ -328,6 +333,7 @@ const browserFallback: WorkspaceApi = {
       status: "running",
       exitCode: null,
       error: null,
+      orchestrator: false,
     };
   },
   async spawnEmbeddedTerminals(workspace: string, options: EmbeddedTerminalSpawnOptions[]) {
@@ -338,6 +344,12 @@ const browserFallback: WorkspaceApi = {
   async writeEmbeddedTerminal() { return this.spawnEmbeddedTerminal("/preview"); },
   async renameEmbeddedTerminal(id: string, title: string) {
     return { ...(await this.spawnEmbeddedTerminal("/preview")), id, title };
+  },
+  // Unlike a rename, this cannot be faked with a placeholder session: the App applies the session it gets
+  // back, and one from another workspace would make the pane disappear. The preview has no agents to hand
+  // tasks to anyway, so it says so.
+  async setEmbeddedTerminalOrchestrator() {
+    throw new Error("Orchestrator mode needs the desktop app.");
   },
   async resizeEmbeddedTerminal() { return this.spawnEmbeddedTerminal("/preview"); },
   async attachEmbeddedTerminalStream(id: string) {
