@@ -1,5 +1,8 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+// The fonts of the Classic and Daylight themes, so screenshots look like the app.
+import "@fontsource-variable/manrope/wght.css";
+import "@fontsource-variable/jetbrains-mono/wght.css";
 import "../../src/styles/tokens.css";
 import "../../src/styles/themes.css";
 import "../../src/styles.css";
@@ -17,14 +20,68 @@ if (localStorage.getItem("context-workspace:workspaces") === null) {
 }
 // What an agent does over the control API: close a workspace (desktop.onWorkspaceClose).
 const { desktop } = await import("../../src/electron");
+type Session = Awaited<ReturnType<typeof desktop.spawnEmbeddedTerminal>>;
 const closeListeners = new Set<(payload: { workspace: (typeof tabs)[number] }) => void>();
 desktop.onWorkspaceClose = (listener) => {
   closeListeners.add(listener);
   return () => closeListeners.delete(listener);
 };
+
+// A main process that remembers the panes it opened: it lists them, kills them, emits their
+// session events and answers Orchestrator mode requests with the updated session. A request does
+// not emit the event as well, so the tests see the App apply the session the call resolves with.
+const panes = new Map<string, Session>();
+const spawnPane = desktop.spawnEmbeddedTerminal.bind(desktop);
+desktop.spawnEmbeddedTerminal = async (workspace, options) => {
+  const session = await spawnPane(workspace, options);
+  panes.set(session.id, session);
+  return session;
+};
+desktop.listEmbeddedTerminals = async () => [...panes.values()];
+desktop.killEmbeddedTerminal = async (id) => {
+  const session = panes.get(id);
+  if (!session) throw new Error(`Embedded terminal not found: ${id}`);
+  panes.delete(id);
+  return { ...session, status: "exited" };
+};
+const sessionListeners = new Set<(session: Session) => void>();
+desktop.onEmbeddedTerminalSession = (listener) => {
+  sessionListeners.add(listener);
+  return () => sessionListeners.delete(listener);
+};
+const orchestrator = {
+  calls: [] as Array<{ id: string; enabled: boolean }>,
+  // A reason to reject the next requests with, as Electron reports a rejected IPC call.
+  failWith: null as string | null,
+  // While true, requests wait for release().
+  hold: false,
+  release: () => {},
+};
+desktop.setEmbeddedTerminalOrchestrator = async (id, enabled) => {
+  orchestrator.calls.push({ id, enabled });
+  if (orchestrator.hold) await new Promise<void>((resolve) => { orchestrator.release = resolve; });
+  if (orchestrator.failWith) {
+    throw new Error(`Error invoking remote method 'embeddedTerminal:setOrchestrator': Error: ${orchestrator.failWith}`);
+  }
+  const session = panes.get(id);
+  if (!session) throw new Error(`Embedded terminal not found: ${id}`);
+  const updated = { ...session, orchestrator: enabled };
+  panes.set(id, updated);
+  return updated;
+};
+
 (window as any).appTest = {
   closeWorkspace(nativePath: string) {
     for (const listener of closeListeners) listener({ workspace: { nativePath, wslPath: null, displayPath: nativePath } });
+  },
+  orchestrator,
+  // The main process changed a pane on its own (embedded-terminal:session).
+  emitSession(id: string, changes: Partial<Session>) {
+    const session = panes.get(id);
+    if (!session) throw new Error(`No pane ${id}`);
+    const updated = { ...session, ...changes };
+    panes.set(id, updated);
+    for (const listener of sessionListeners) listener(updated);
   },
 };
 const { App } = await import("../../src/App");

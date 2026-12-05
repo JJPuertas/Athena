@@ -33,6 +33,8 @@ import type { AgentSession, EmbeddedTerminalKind, EmbeddedTerminalSession } from
 import { AgentGlyph } from "../components/AgentGlyph";
 import { EmbeddedChatTerminal } from "../components/LazyEmbeddedChatTerminal";
 import { EmbeddedTerminal } from "../components/EmbeddedTerminal";
+import { OrchestratorMark } from "../components/OrchestratorMark";
+import { orchestratorModeOn, supportsOrchestratorMode } from "../orchestrator-mode";
 import { isMacPlatform, shortcutKeysFor, type ShortcutId } from "../shortcuts";
 import {
   agentSessionKey,
@@ -87,6 +89,9 @@ export type CommandRoomProps = {
   onResumeSession: (session: AgentSession) => Promise<void | boolean>;
   onFocusAgentSession?: (session: AgentSession) => void;
   onRenameEmbeddedSession: (session: EmbeddedTerminalSession) => void;
+  // Turns Orchestrator mode on or off; settles once the main process has answered (failures are App's to report).
+  // Without it, panes show no Orchestrator switch.
+  onSetOrchestrator?: (session: EmbeddedTerminalSession, enabled: boolean) => Promise<void>;
   onRenameAgentSession: (session: AgentSession) => void;
   onRefreshAgentSessions: (maxAgeMs?: number) => Promise<void>;
   onToast: (message: string) => void;
@@ -147,6 +152,7 @@ export function CommandRoom({
   onResumeSession,
   onFocusAgentSession,
   onRenameEmbeddedSession,
+  onSetOrchestrator,
   onRenameAgentSession,
   onRefreshAgentSessions,
   onToast,
@@ -171,6 +177,10 @@ export function CommandRoom({
   const [terminalViewIds, setTerminalViewIds] = useState<Set<string>>(new Set());
   const [armedCloseId, setArmedCloseId] = useState<string | null>(null);
   const [refreshingSessions, setRefreshingSessions] = useState(false);
+  // Panes whose Orchestrator request is still out. The ref answers at once, so the second click of a
+  // double-click cannot send a second request before the switch re-renders disabled.
+  const [orchestratorPendingIds, setOrchestratorPendingIds] = useState<ReadonlySet<string>>(new Set());
+  const orchestratorPendingRef = useRef(new Set<string>());
   const armedCloseTimerRef = useRef(0);
   const dragTargetRef = useRef<string | null>(null);
   const paneSetSignatureByWorkspaceRef = useRef(new Map<string, string>());
@@ -390,6 +400,19 @@ export function CommandRoom({
     armedCloseTimerRef.current = window.setTimeout(() => {
       setArmedCloseId((current) => current === session.id ? null : current);
     }, closeConfirmMs);
+  }
+
+  // The switch shows what the main process reports: it flips when the updated session arrives, not on click.
+  async function toggleOrchestrator(session: EmbeddedTerminalSession) {
+    if (!onSetOrchestrator || orchestratorPendingRef.current.has(session.id)) return;
+    orchestratorPendingRef.current.add(session.id);
+    setOrchestratorPendingIds(new Set(orchestratorPendingRef.current));
+    try {
+      await onSetOrchestrator(session, !orchestratorModeOn(session));
+    } finally {
+      orchestratorPendingRef.current.delete(session.id);
+      setOrchestratorPendingIds(new Set(orchestratorPendingRef.current));
+    }
   }
 
   function movePaneToSlot(sourceSessionId: string, targetSessionId: string) {
@@ -624,6 +647,8 @@ export function CommandRoom({
             const instance = instanceNumbers.get(session.id);
             const statusLabel = paneStatusLabel(session);
             const armed = armedCloseId === session.id;
+            const orchestrator = orchestratorModeOn(session);
+            const orchestratorPending = orchestratorPendingIds.has(session.id);
             return (
               <div
                 key={session.id}
@@ -636,6 +661,7 @@ export function CommandRoom({
                   collapsed ? "collapsed" : "",
                   maximized ? "maximized" : "",
                   activeTerminalPaneId === session.id ? "activeTerminalPane" : "",
+                  orchestrator ? "orchestratorPane" : "",
                 ].filter(Boolean).join(" ")}
                 aria-hidden={!displayed}
                 aria-label={`${session.title} terminal pane`}
@@ -651,12 +677,31 @@ export function CommandRoom({
                 >
                   <AgentGlyph kind={session.kind} size="small" />
                   <strong className="paneTitle" title={session.title}>{session.title}</strong>
+                  {orchestrator && <OrchestratorMark />}
                   {instance && instance.total > 1 && (
                     <span className="paneInstanceBadge" title={`${session.kind}#${instance.number}`}>#{instance.number}</span>
                   )}
                   <span className={`paneStatusDot ${session.status}`} role="img" aria-label={statusLabel} title={statusLabel} />
                   <em className="paneMeta">{terminalPaneMeta(session)}</em>
                   <div className="paneActions">
+                    {/* A <button>, like its neighbours: the title bar's drag and double-click skip buttons. */}
+                    {onSetOrchestrator && supportsOrchestratorMode(session.kind) && (
+                      <button
+                        type="button"
+                        role="switch"
+                        className="orchestratorSwitch"
+                        aria-checked={orchestrator}
+                        aria-busy={orchestratorPending || undefined}
+                        disabled={orchestratorPending || session.status !== "running"}
+                        onClick={() => void toggleOrchestrator(session)}
+                        title="Modo Orquestador"
+                        aria-label={`Modo Orquestador (${session.title})`}
+                      >
+                        <span className="orchestratorSwitchTrack" aria-hidden="true">
+                          <span className="orchestratorSwitchThumb" />
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="iconButton"

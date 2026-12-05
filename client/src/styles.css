@@ -518,6 +518,17 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   background: var(--info);
 }
 .sidebarSessionAttention.action { background: var(--warn); }
+/* A pane in Orchestrator mode: next to its title in the pane's title bar and in the sidebar. */
+.orchestratorMark {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 17px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--radius-xs);
+  background: var(--orchestrator-soft);
+  color: var(--orchestrator);
+}
 .sidebarEmpty {
   padding: var(--space-3);
   color: var(--text-faint);
