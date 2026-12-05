@@ -227,10 +227,8 @@ type WorkspaceApi = {
   clearTerminalRestorePause: () => Promise<AthenaLaunchState>;
   getPreferences: () => Promise<Record<string, string>>;
   setPreference: (key: string, value: string) => Promise<Record<string, string>>;
-  removePreference: (key: string) => Promise<Record<string, string>>;
   getGraphicsStatus: () => Promise<GraphicsRuntimeStatus>;
   setGraphicsPreference: (value: GraphicsPreference) => Promise<GraphicsRuntimeStatus>;
-  getDefaultWorkspace: () => Promise<WorkspacePath>;
   toWorkspacePath: (workspace: string) => Promise<WorkspacePath>;
   listEmbeddedTerminals: () => Promise<EmbeddedTerminalSession[]>;
   restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalSession[]>;
@@ -299,7 +297,6 @@ const browserFallback: WorkspaceApi = {
   },
   async getPreferences() { return {}; },
   async setPreference() { return {}; },
-  async removePreference() { return {}; },
   async getGraphicsStatus() {
     return {
       mode: "safe" as const,
@@ -313,7 +310,6 @@ const browserFallback: WorkspaceApi = {
     };
   },
   async setGraphicsPreference() { return this.getGraphicsStatus(); },
-  async getDefaultWorkspace() { return fallbackWorkspacePath(); },
   async toWorkspacePath(workspace: string) { return toFallbackWorkspacePath(workspace); },
   async listEmbeddedTerminals() { return []; },
   async restoreEmbeddedTerminals() { return []; },

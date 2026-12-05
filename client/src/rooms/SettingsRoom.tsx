@@ -1027,12 +1027,12 @@ function controlEventsSummary(performance: PerformanceDiagnostics): string {
 
 function notificationDescription(preferences: NotificationPreferences): string {
   if (preferences.level === "off") {
-    return "No sounds or desktop notifications. Workspace tabs still show a badge when an agent needs you or finishes.";
+    return "No sounds or desktop notifications. Workspaces in the sidebar still show a badge when an agent needs you or finishes.";
   }
   const what = preferences.level === "all"
     ? "when an agent is waiting for your approval or an answer, and when it finishes a turn"
-    : "only when an agent is waiting for your approval or an answer; finished turns just badge their workspace tab";
-  return `Alerts ${what}. Terminals you are looking at stay quiet; the rest alert with a tab badge, sound, and (while Athena is in the background) a desktop notification.`;
+    : "only when an agent is waiting for your approval or an answer; finished turns just badge their workspace in the sidebar";
+  return `Alerts ${what}. Terminals you are looking at stay quiet; the rest alert with a sidebar badge, sound, and (while Athena is in the background) a desktop notification.`;
 }
 
 function formatBytes(value: number): string {

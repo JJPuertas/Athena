@@ -6,18 +6,19 @@ import {
   type NotificationPreferences,
 } from "./workspace-attention";
 import { parseThemePreference, type ThemePreference } from "./themes";
+import { parseProjectCatalog, serializeProjectCatalog, type ProjectEntry } from "./projects";
 import { workspaceKey } from "./workspace-utils";
 
 export type InterfaceMode = "terminal" | "chat";
 export type UiTheme = ThemePreference;
 export type Density = "compact" | "default" | "comfortable";
 
-export const workspaceStorageKey = "context-workspace:lastWorkspace";
 export const workspaceListStorageKey = "context-workspace:workspaces";
 export const interfaceModeStorageKey = "context-workspace:interfaceMode";
 export const uiThemeStorageKey = "context-workspace:uiTheme";
 export const notificationsStorageKey = "context-workspace:notifications";
 export const densityStorageKey = "context-workspace:density";
+export const projectCatalogStorageKey = "context-workspace:projects";
 
 const maxWorkspaceTabs = 12;
 
@@ -36,30 +37,6 @@ export function writeStorageValue(key: string, value: string): void {
     // Ignore storage failures; Electron preferences remain authoritative.
   }
   void desktop.setPreference(key, value).catch(() => undefined);
-}
-
-function removeStorageValue(key: string): void {
-  try {
-    window.localStorage.removeItem(key);
-  } catch {
-    // Ignore storage failures; Electron preferences remain authoritative.
-  }
-  void desktop.removePreference(key).catch(() => undefined);
-}
-
-export function parseStoredWorkspace(value: string | null): string | null {
-  if (!value) return null;
-  try {
-    const parsed = JSON.parse(value) as Partial<WorkspacePath>;
-    return parsed.nativePath || null;
-  } catch {
-    return value;
-  }
-}
-
-export function writeStoredWorkspace(workspacePath: WorkspacePath | null): void {
-  if (workspacePath?.nativePath.trim()) writeStorageValue(workspaceStorageKey, JSON.stringify(workspacePath));
-  else removeStorageValue(workspaceStorageKey);
 }
 
 export function readWorkspaceListValue(value: string | null): WorkspacePath[] {
@@ -82,6 +59,19 @@ export function readWorkspaceList(): WorkspacePath[] {
 
 export function writeWorkspaceList(workspaces: WorkspacePath[]): void {
   writeStorageValue(workspaceListStorageKey, JSON.stringify(workspaces));
+}
+
+// Null when no catalog is stored yet: the caller seeds one from the open workspaces.
+export function readProjectCatalogValue(value: string | null): ProjectEntry[] | null {
+  return parseProjectCatalog(value);
+}
+
+export function readProjectCatalog(): ProjectEntry[] | null {
+  return readProjectCatalogValue(storedValue(projectCatalogStorageKey));
+}
+
+export function writeProjectCatalog(projects: ProjectEntry[]): void {
+  writeStorageValue(projectCatalogStorageKey, serializeProjectCatalog(projects));
 }
 
 export function upsertWorkspace(workspaces: WorkspacePath[], workspace: WorkspacePath): WorkspacePath[] {
