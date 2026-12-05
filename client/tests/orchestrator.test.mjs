@@ -409,6 +409,27 @@ test("a reply is announced once, with the worker title and the absolute reply pa
   assert.equal(readState(paths).tasks["01-codex-review.md"].state, "replied");
 });
 
+test("a worker that stops to ask the user something is announced once, as a question only the user can answer", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host);
+  const worker = host.panes.find((pane) => pane.title === "Codex · review");
+
+  engine.noteAttention({ id: worker.id, kind: "action", reason: "trust", message: "Asking to trust this folder" });
+  await scans(engine, host, 1);
+  const notices = messagesTo(host, "orch-1");
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes("Codex · review"), notices[0].text);
+  assert.match(notices[0].text, /asking the user/);
+  assert.match(notices[0].text, /01-codex-review\.md/);
+  assert.doesNotMatch(notices[0].text, /finished a turn/);
+
+  engine.noteAttention({ id: worker.id, kind: "action", reason: "approval", message: "Waiting for your approval" });
+  engine.noteAttention({ id: worker.id, kind: "update", reason: "turn-complete", message: null });
+  await scans(engine, host, 2);
+  assert.equal(messagesTo(host, "orch-1").length, 1, "one notice per task");
+});
+
 test("a worker turn that ends without a reply is announced once", async () => {
   const { engine, host, paths } = await setup();
   writeTask(paths, "01-codex-review.md");

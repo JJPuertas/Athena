@@ -12,6 +12,7 @@ process.env.HOME = home;
 process.env.USERPROFILE = home;
 
 const {
+  agentMessageHold,
   agentMessageStorePath,
   createAgentMessage,
   flushAgentMessages,
@@ -260,4 +261,14 @@ test("legacy pretty-printed stores remain readable", async () => {
   fs.writeFileSync(store, JSON.stringify(legacy, null, 2));
   const fresh = await import(`../dist-electron/agent-messages.js?legacy=${Date.now()}`);
   assert.deepEqual(fresh.listAgentMessages(WORKSPACE).map((message) => message.id), ["legacy-1"]);
+});
+
+test("a message is typed into its target only when the agent is idle and is not asking the user anything", () => {
+  assert.equal(agentMessageHold({ active: false, awaitsUser: null }), null);
+  assert.equal(agentMessageHold({ active: true, awaitsUser: null }), "busy");
+  // The Enter that submits a message would answer the question in the user's place.
+  for (const reason of ["trust", "approval", "question", "yes-no"]) {
+    assert.equal(agentMessageHold({ active: false, awaitsUser: reason }), "awaiting-user", reason);
+    assert.equal(agentMessageHold({ active: true, awaitsUser: reason }), "awaiting-user", reason);
+  }
 });

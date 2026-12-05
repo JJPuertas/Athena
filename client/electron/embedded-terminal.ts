@@ -16,10 +16,12 @@ import {
 } from "./agent-mcp.js";
 import {
   agentMessageEnvelope,
+  agentMessageHold,
   agentMessageStatus,
   createAgentMessage,
   expireInFlightAgentMessages,
   expireQueuedAgentMessages,
+  type AgentMessageHold,
   failQueuedAgentMessages,
   listAgentMessages,
   markTerminalOutputForMessages,
@@ -1115,6 +1117,10 @@ function orchestratorMessageState(status: AgentMessageStatus | null): Orchestrat
 export async function submitEmbeddedTerminalInput(target: string, text: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminalTarget(target);
   if (!text.trim()) throw new Error("Input text cannot be empty.");
+  // Text submitted to an agent ends in an Enter, and on a prompt that Enter is an answer.
+  if (isAgentKind(entry.session.kind) && terminalAttention.awaitsUser(entry.session.id)) {
+    throw new Error(`${entry.session.title} is asking the user a question in its pane; nothing was typed into it.`);
+  }
   const message = createAgentMessage({
     workspace: entry.session.workspace,
     from: "external",
@@ -1145,6 +1151,11 @@ export async function submitEmbeddedTerminalInput(target: string, text: string):
   return { ...entry.session };
 }
 
+// A message is typed into a pane only when its agent is idle and is not asking the user anything (agentMessageHold).
+function messageHold(terminalId: string): AgentMessageHold | null {
+  return agentMessageHold({ active: isTerminalActive(terminalId), awaitsUser: terminalAttention.awaitsUser(terminalId) });
+}
+
 export async function sendAgentMessage(request: SendAgentMessageRequest): Promise<SendAgentMessageResult> {
   const sessions = listEmbeddedTerminals();
   const fromSession = request.fromTerminalId ? findEmbeddedTerminal(request.fromTerminalId) : null;
@@ -1163,7 +1174,7 @@ export async function sendAgentMessage(request: SendAgentMessageRequest): Promis
     replyRequested: request.replyRequested,
     hopCount: request.hopCount,
     source: request.source ?? "athena",
-    status: isTerminalActive(target.session.id) ? "queued" : "injecting",
+    status: messageHold(target.session.id) ? "queued" : "injecting",
     waitWhileTargetRuns: request.waitWhileTargetRuns,
   });
   if (message.status === "queued") {
@@ -1261,7 +1272,7 @@ async function drainQueuedAgentMessages(terminalId: string): Promise<void> {
       terminalsWithQueuedMessages.delete(terminalId);
       return;
     }
-    if (isTerminalActive(terminalId)) {
+    if (messageHold(terminalId)) {
       scheduleQueueDrain(terminalId);
       return;
     }
