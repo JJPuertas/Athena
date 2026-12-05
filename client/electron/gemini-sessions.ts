@@ -17,7 +17,10 @@
 //     (`agy -p`) logs nothing here.
 //
 // agy cannot be told a conversation id at launch, so a new pane finds its own
-// from these files.
+// from these files. It takes one only with evidence that it started it (see
+// selectGeminiConversation): a wrong id misroutes messages between agents,
+// resumes someone else's conversation and falsifies the closed-sessions log,
+// so without evidence the id stays pending.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -28,7 +31,6 @@ import { querySqlite } from "./sqlite.js";
 import {
   effectiveCreationMs,
   readTrailingLines,
-  selectDiscoveredSessionId,
   SESSION_DISCOVERY_GRACE_MS,
   type SessionFileCandidate,
 } from "./terminal-restore-policy.js";
@@ -37,12 +39,16 @@ import {
 export const GEMINI_HISTORY_TAIL_BYTES = 1024 * 1024;
 /** After the first fast probes, a pane still without a conversation is checked this often while it runs. */
 export const GEMINI_DISCOVERY_POLL_MS = 15_000;
-/** How far a conversation-starting prompt in history.jsonl may be from the creation of its database (2-4 ms measured). */
-export const GEMINI_FIRST_PROMPT_MATCH_MS = 2_000;
-/** A conversation created this soon after an Enter typed into a pane belongs to that pane... */
-export const GEMINI_SUBMIT_MATCH_AFTER_MS = 10_000;
-/** ...or this soon before it (clock and write-order slack). */
-export const GEMINI_SUBMIT_MATCH_BEFORE_MS = 500;
+/** agy logs a conversation's first prompt this long at most before creating its database (2-4 ms measured). */
+export const GEMINI_FIRST_PROMPT_MATCH_MS = 250;
+/** A conversation created up to this long after an Enter sent to a pane may have been started by it. */
+export const GEMINI_SUBMIT_MATCH_AFTER_MS = 5_000;
+/** An Enter this close before the creation outweighs looser evidence from other panes. */
+export const GEMINI_SUBMIT_DECISIVE_MS = 250;
+/** Clock slack: Athena timestamps an Enter just before writing it, so agy acts after it. */
+export const GEMINI_SUBMIT_SLACK_MS = 20;
+/** A pane launched with a task prompt starts its conversation within this long of opening. */
+export const GEMINI_LAUNCH_WINDOW_MS = 60_000;
 
 const SUMMARY_COLUMNS = "conversation_id, title, workspace_uris, last_modified_time, last_user_input_time";
 const MAX_SUMMARY_ROWS = 1000;
@@ -187,110 +193,166 @@ export function parseGeminiHistoryLines(lines: readonly string[]): GeminiHistory
 }
 
 /**
- * The folder history.jsonl places a conversation in, for conversations agy has
- * not indexed yet: a prompt that carries its id, else the id-less prompt typed
- * within GEMINI_FIRST_PROMPT_MATCH_MS of the creation of its database (the
- * closest one, wherever it was typed). Null when history does not say.
+ * Folders history.jsonl gives conversations agy has not indexed yet: a prompt
+ * carrying the conversation's id, else the id-less first prompt logged just
+ * before its database was created. An id-less line places a database only
+ * when each is the other's only match, so one line never places two
+ * databases, and two first prompts a moment apart place neither.
  */
-export function geminiHistoryWorkspace(entries: readonly GeminiHistoryEntry[], conversation: GeminiConversationFile): string | null {
-  const tagged = entries.find((entry) => entry.conversationId === conversation.id && entry.workspace);
-  if (tagged) return tagged.workspace;
-  let closest: GeminiHistoryEntry | null = null;
+export function geminiHistoryFolders(entries: readonly GeminiHistoryEntry[], files: readonly GeminiConversationFile[]): Map<string, string> {
+  const folders = new Map<string, string>();
   for (const entry of entries) {
-    if (entry.conversationId || entry.slashCommand || !entry.workspace) continue;
-    const gap = Math.abs(entry.timestampMs - conversation.createdMs);
-    if (gap <= GEMINI_FIRST_PROMPT_MATCH_MS && (!closest || gap < Math.abs(closest.timestampMs - conversation.createdMs))) closest = entry;
+    if (entry.conversationId && entry.workspace && !folders.has(entry.conversationId)) folders.set(entry.conversationId, entry.workspace);
   }
-  return closest?.workspace ?? null;
+  const firstPrompts = entries.filter((entry) => !entry.conversationId && !entry.slashCommand && entry.workspace);
+  const startedBy = (entry: GeminiHistoryEntry, file: GeminiConversationFile): boolean => {
+    const lag = file.createdMs - entry.timestampMs;
+    return lag >= -GEMINI_SUBMIT_SLACK_MS && lag <= GEMINI_FIRST_PROMPT_MATCH_MS;
+  };
+  for (const file of files) {
+    if (folders.has(file.id)) continue;
+    const lines = firstPrompts.filter((entry) => startedBy(entry, file));
+    if (lines.length !== 1) continue;
+    if (files.filter((other) => startedBy(lines[0], other)).length !== 1) continue;
+    folders.set(file.id, lines[0].workspace as string);
+  }
+  const ids = new Set(files.map((file) => file.id));
+  for (const id of folders.keys()) if (!ids.has(id)) folders.delete(id);
+  return folders;
 }
 
-/** What Athena knows of a Gemini pane: when it started, and when Enter was sent to it. */
-export type GeminiPaneActivity = { spawnedAtMs: number; submitsMs: readonly number[] };
+/** What Athena knows of a Gemini pane while it looks for its conversation. */
+export type GeminiPane = {
+  id: string;
+  workspace: string;
+  running: boolean;
+  /** Already has a conversation. */
+  bound: boolean;
+  spawnedAtMs: number;
+  /** Started agy with a task or context prompt, which starts a conversation on its own. */
+  launchedWithPrompt: boolean;
+  /** When Enter was sent to it (see noteGeminiSubmit in embedded-terminal.ts). */
+  submitsMs: readonly number[];
+};
 
-export type GeminiCandidate = SessionFileCandidate & { inWorkspace: boolean };
+/** inWorkspace: whether the conversation is in the pane's folder, null while neither agy's index nor history says. */
+export type GeminiCandidate = SessionFileCandidate & { inWorkspace: boolean | null };
+
+/** unresolved: some conversation could still turn out to be the pane's, so the next probe must look again. */
+export type GeminiSelection = { sessionId: string | null; unresolved: boolean };
+
+/** The panes that could have started a conversation in `self`'s folder: running Gemini panes there still without one. */
+export function geminiCompetitors(panes: readonly GeminiPane[], self: GeminiPane): GeminiPane[] {
+  const folder = normalizeComparablePath(self.workspace);
+  return panes.filter((other) => other.id !== self.id
+    && other.running
+    && !other.bound
+    && normalizeComparablePath(other.workspace) === folder);
+}
+
+const AMBIGUOUS = Symbol("ambiguous");
 
 /**
- * Chooses a pane's conversation among conversations created since the pane
- * started (with the usual grace) in its folder, never one bound to another
- * pane. A conversation created right after an Enter sent to some pane belongs
- * to the pane with the closest such Enter, which keeps several Gemini panes in
- * one folder apart; the pane takes the first of its own. Conversations no
- * Enter explains (one started by a launch prompt) go to the pane that started
- * closest to them.
+ * The pane that started a conversation created at `createdMs`, judged only on
+ * evidence: an Enter sent to the pane shortly before, or the pane's launch
+ * prompt shortly after it opened. A pane with neither cannot have started it.
+ * One pane with evidence owns it; among several, an Enter right before the
+ * creation decides if only one pane has one; otherwise nobody can tell.
+ */
+function conversationOwner(createdMs: number, panes: readonly GeminiPane[]): GeminiPane | null | typeof AMBIGUOUS {
+  const claimants: GeminiPane[] = [];
+  const decisive: GeminiPane[] = [];
+  for (const candidatePane of panes) {
+    let closestLag = Number.POSITIVE_INFINITY;
+    for (const submittedMs of candidatePane.submitsMs) {
+      const lag = createdMs - submittedMs;
+      if (lag >= -GEMINI_SUBMIT_SLACK_MS && lag <= GEMINI_SUBMIT_MATCH_AFTER_MS) closestLag = Math.min(closestLag, Math.abs(lag));
+    }
+    const sinceLaunch = createdMs - candidatePane.spawnedAtMs;
+    const launched = candidatePane.launchedWithPrompt && sinceLaunch >= 0 && sinceLaunch <= GEMINI_LAUNCH_WINDOW_MS;
+    if (Number.isFinite(closestLag) || launched) claimants.push(candidatePane);
+    if (closestLag <= GEMINI_SUBMIT_DECISIVE_MS) decisive.push(candidatePane);
+  }
+  if (claimants.length === 0) return null;
+  if (claimants.length === 1) return claimants[0];
+  return decisive.length === 1 ? decisive[0] : AMBIGUOUS;
+}
+
+/**
+ * Chooses `self`'s conversation among `candidates`, judged against the other
+ * running, unbound Gemini panes of its folder (geminiCompetitors). A
+ * conversation is the pane's only when the pane is its owner
+ * (conversationOwner); with several, the first. Never one in
+ * `excludeSessionIds`, nor one created before the pane opened. When a
+ * conversation the pane could own is still undecided (its folder unknown, or
+ * several panes with evidence), the result is pending and unresolved.
  */
 export function selectGeminiConversation(
   candidates: readonly GeminiCandidate[],
-  pane: GeminiPaneActivity,
-  otherPanes: readonly GeminiPaneActivity[] = [],
+  self: GeminiPane,
+  competitors: readonly GeminiPane[] = [],
   excludeSessionIds?: ReadonlySet<string>,
-): string | null {
-  const sinceMs = pane.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
+): GeminiSelection {
+  const sinceMs = self.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
   const own: GeminiCandidate[] = [];
-  const unclaimed: GeminiCandidate[] = [];
+  let unresolved = false;
   for (const candidate of candidates) {
-    if (!candidate.inWorkspace || candidate.createdMs < sinceMs || excludeSessionIds?.has(candidate.id)) continue;
-    const owner = submitOwner(candidate.createdMs, [pane, ...otherPanes]);
-    if (owner === pane) own.push(candidate);
-    else if (owner === null) unclaimed.push(candidate);
-  }
-  if (own.length > 0) return own.reduce((first, candidate) => (candidate.createdMs < first.createdMs ? candidate : first)).id;
-  return selectDiscoveredSessionId(unclaimed, pane.spawnedAtMs);
-}
-
-function submitOwner(createdMs: number, panes: readonly GeminiPaneActivity[]): GeminiPaneActivity | null {
-  let owner: GeminiPaneActivity | null = null;
-  let ownerGap = Number.POSITIVE_INFINITY;
-  for (const candidatePane of panes) {
-    for (const submittedMs of candidatePane.submitsMs) {
-      const lag = createdMs - submittedMs;
-      if (lag < -GEMINI_SUBMIT_MATCH_BEFORE_MS || lag > GEMINI_SUBMIT_MATCH_AFTER_MS) continue;
-      if (Math.abs(lag) < ownerGap) {
-        owner = candidatePane;
-        ownerGap = Math.abs(lag);
-      }
+    if (candidate.inWorkspace === false || candidate.createdMs < sinceMs || excludeSessionIds?.has(candidate.id)) continue;
+    const selfHasEvidence = conversationOwner(candidate.createdMs, [self]) === self;
+    if (candidate.inWorkspace === null) {
+      if (selfHasEvidence) unresolved = true;
+      continue;
     }
+    const owner = conversationOwner(candidate.createdMs, [self, ...competitors]);
+    if (owner === self) own.push(candidate);
+    else if (selfHasEvidence) unresolved = true;
   }
-  return owner;
+  if (own.length === 0) return { sessionId: null, unresolved };
+  return { sessionId: own.reduce((first, candidate) => (candidate.createdMs < first.createdMs ? candidate : first)).id, unresolved: false };
 }
 
 /**
  * A pane's conversation, from agy's files: the databases created since the
- * pane started, placed in a folder by agy's index or, while agy has not
- * indexed them yet, by history.jsonl. Null while there is none.
+ * pane opened, placed in a folder by agy's index or, while agy has not indexed
+ * them (or indexed them without a folder), by history.jsonl, then judged by
+ * selectGeminiConversation.
  */
 export async function geminiConversationIdForPane(
   cliHome: string,
-  workspace: string,
-  pane: GeminiPaneActivity,
-  otherPanes: readonly GeminiPaneActivity[] = [],
+  self: GeminiPane,
+  competitors: readonly GeminiPane[] = [],
   excludeSessionIds?: ReadonlySet<string>,
-): Promise<string | null> {
-  const sinceMs = pane.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
-  const fresh = (await listGeminiConversationFiles(cliHome))
-    .filter((file) => file.createdMs >= sinceMs && !excludeSessionIds?.has(file.id));
-  if (fresh.length === 0) return null;
+): Promise<GeminiSelection> {
+  const sinceMs = self.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
+  const files = await listGeminiConversationFiles(cliHome);
+  const fresh = files.filter((file) => file.createdMs >= sinceMs && !excludeSessionIds?.has(file.id));
+  if (fresh.length === 0) return { sessionId: null, unresolved: false };
   const summaries = await readGeminiSummaries(cliHome, fresh.map((file) => file.id));
-  let history: GeminiHistoryEntry[] | null = null;
-  if (fresh.some((file) => !summaries.has(file.id))) {
+  const placedByIndex = (id: string): string[] => summaries.get(id)?.workspaces ?? [];
+  let fromHistory = new Map<string, string>();
+  if (fresh.some((file) => placedByIndex(file.id).length === 0)) {
+    let entries: GeminiHistoryEntry[] = [];
     try {
-      history = parseGeminiHistoryLines((await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES)).lines);
+      entries = parseGeminiHistoryLines((await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES)).lines);
     } catch {
-      history = [];
+      // No history yet: the index alone decides.
     }
+    fromHistory = geminiHistoryFolders(entries, files);
   }
-  const target = normalizeComparablePath(workspace);
+  const target = normalizeComparablePath(self.workspace);
   const candidates = fresh.map((file): GeminiCandidate => {
-    const summary = summaries.get(file.id);
-    const folders = summary ? summary.workspaces : [geminiHistoryWorkspace(history ?? [], file)].filter((folder): folder is string => Boolean(folder));
-    return { ...file, inWorkspace: folders.some((folder) => normalizeComparablePath(folder) === target) };
+    const indexed = placedByIndex(file.id);
+    const historyFolder = fromHistory.get(file.id);
+    const folders = indexed.length > 0 ? indexed : historyFolder ? [historyFolder] : [];
+    return { ...file, inWorkspace: folders.length === 0 ? null : folders.some((folder) => normalizeComparablePath(folder) === target) };
   });
-  return selectGeminiConversation(candidates, pane, otherPanes, excludeSessionIds);
+  return selectGeminiConversation(candidates, self, competitors, excludeSessionIds);
 }
 
 /**
  * What a discovery probe reads, as a cheap fingerprint: the conversations
  * folder (a new database adds an entry), agy's index and its WAL, and the
- * history. Equal fingerprints mean nothing new to find.
+ * history.
  */
 export async function geminiStateSignature(cliHome: string): Promise<string> {
   const parts = await Promise.all([
@@ -310,27 +372,51 @@ export async function geminiStateSignature(cliHome: string): Promise<string> {
 }
 
 /**
- * Discovery for one pane over time: each poll reads agy's files again only
- * if their fingerprint changed since the previous poll.
+ * Discovery for one pane over time. A poll skips reading agy's files only when
+ * their fingerprint is unchanged and the previous read left nothing undecided;
+ * a read that hit a locked index, or found a conversation still waiting on its
+ * folder or on a neighbour, is repeated on the next poll.
  */
 export class GeminiConversationWatcher {
   #signature: string | null = null;
+  #unresolved = false;
   /** Polls that actually read agy's files (for tests and diagnostics). */
   reads = 0;
 
   constructor(readonly cliHome: string) {}
 
-  async poll(
-    workspace: string,
-    pane: GeminiPaneActivity,
-    otherPanes: readonly GeminiPaneActivity[] = [],
-    excludeSessionIds?: ReadonlySet<string>,
-  ): Promise<string | null> {
+  async poll(self: GeminiPane, competitors: readonly GeminiPane[] = [], excludeSessionIds?: ReadonlySet<string>): Promise<string | null> {
     const signature = await geminiStateSignature(this.cliHome);
-    if (signature === this.#signature) return null;
-    this.#signature = signature;
+    if (signature === this.#signature && !this.#unresolved) return null;
     this.reads += 1;
-    return geminiConversationIdForPane(this.cliHome, workspace, pane, otherPanes, excludeSessionIds);
+    const selection = await geminiConversationIdForPane(this.cliHome, self, competitors, excludeSessionIds);
+    this.#signature = signature;
+    this.#unresolved = selection.unresolved;
+    return selection.sessionId;
+  }
+}
+
+export type GeminiDiscoverySteps = {
+  /** The pane is running, still a Gemini pane, and has no conversation. */
+  isSearching: () => boolean;
+  probe: () => Promise<string | null>;
+  /** Binds the id; false when another pane bound it first or the pane stopped. */
+  attach: (sessionId: string) => boolean;
+  wait: (ms: number) => Promise<void>;
+  delayMs: (attempt: number) => number;
+};
+
+/**
+ * Probes until the pane has its conversation or stops looking. A probe that
+ * finishes after the pane stopped binds nothing, and losing a race for an id
+ * to another pane only means probing again.
+ */
+export async function runGeminiDiscovery(steps: GeminiDiscoverySteps): Promise<string | null> {
+  for (let attempt = 0; ; attempt += 1) {
+    if (!steps.isSearching()) return null;
+    const sessionId = await steps.probe();
+    if (sessionId && steps.isSearching() && steps.attach(sessionId)) return sessionId;
+    await steps.wait(steps.delayMs(attempt));
   }
 }
 
