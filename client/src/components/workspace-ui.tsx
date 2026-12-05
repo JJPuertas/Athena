@@ -68,9 +68,10 @@ export type WorkspaceMenuAnchor = { x: number; y: number; returnFocus: HTMLEleme
  */
 export function workspaceMenuAnchor(event: ReactMouseEvent<HTMLElement>): WorkspaceMenuAnchor {
   const target = event.currentTarget;
+  // Focus goes back there when the menu is dismissed: what had it, else the row's or card's main button.
   const focused = document.activeElement instanceof HTMLElement && target.contains(document.activeElement)
     ? document.activeElement
-    : target;
+    : target.querySelector<HTMLElement>("button") ?? target;
   if (!event.clientX && !event.clientY) {
     const rect = focused.getBoundingClientRect();
     return { x: rect.left + 12, y: rect.bottom, returnFocus: focused };
@@ -143,8 +144,10 @@ export function WorkspaceContextMenu({
     else if (event.key === "Home") next = 0;
     else if (event.key === "End") next = buttons.length - 1;
     else if (event.key === "Tab") {
-      // Tab leaves the menu, like any other menu.
+      // Tab leaves the menu, back where it was opened from (the menu is gone before Tab could move on from it).
+      event.preventDefault();
       onClose();
+      anchor.returnFocus?.focus();
       return;
     }
     if (next < 0) return;

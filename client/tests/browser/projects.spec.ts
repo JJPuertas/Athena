@@ -97,9 +97,9 @@ test("the workspace menu opens from the mouse or the keyboard and closes with Es
   await expect(menu).toHaveCount(0);
   expect(await calls(page)).toContainEqual({ type: "rename", key: "d:/code/athena-fork" });
 
-  // Shift+F10 / the menu key: a contextmenu event with no pointer position.
+  // Shift+F10 (or the menu key) on the focused row.
   await row(page, "northwind").focus();
-  await row(page, "northwind").dispatchEvent("contextmenu", { clientX: 0, clientY: 0, bubbles: true });
+  await page.keyboard.press("Shift+F10");
   const keyboardMenu = page.getByRole("menu", { name: `${NORTHWIND} actions` });
   await expect(keyboardMenu).toBeVisible();
   const box = await keyboardMenu.boundingBox();
@@ -128,6 +128,11 @@ test("project cards: menu from a right click or the more button; remove forgets 
   await page.keyboard.press("Enter");
   const moreMenu = page.getByRole("menu", { name: `${NORTHWIND} actions` });
   await expect(moreMenu.getByRole("menuitem", { name: "Open in file manager" })).toBeFocused();
+  // Tab leaves the menu and hands the focus back to the button that opened it.
+  await page.keyboard.press("Tab");
+  await expect(moreMenu).toHaveCount(0);
+  await expect(more).toBeFocused();
+  await page.keyboard.press("Enter");
   await page.keyboard.press("End");
   await expect(moreMenu.getByRole("menuitem", { name: "Remove from projects" })).toBeFocused();
   await page.keyboard.press("Enter");
