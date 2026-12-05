@@ -9,11 +9,8 @@ test("resolveUpdateMode disables updates in dev builds on every platform", () =>
   assert.equal(resolveUpdateMode("darwin", false), "disabled");
 });
 
-test("resolveUpdateMode auto-installs on Linux and Windows", () => {
-  assert.equal(resolveUpdateMode("linux", true), "auto-install");
-  assert.equal(resolveUpdateMode("win32", true), "auto-install");
-});
-
-test("resolveUpdateMode only notifies on macOS (unsigned builds cannot self-install)", () => {
-  assert.equal(resolveUpdateMode("darwin", true), "notify-only");
+test("resolveUpdateMode disables updates in packaged builds on every platform (independent version)", () => {
+  assert.equal(resolveUpdateMode("linux", true), "disabled");
+  assert.equal(resolveUpdateMode("win32", true), "disabled");
+  assert.equal(resolveUpdateMode("darwin", true), "disabled");
 });
