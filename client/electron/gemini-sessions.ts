@@ -1,16 +1,23 @@
 // Gemini conversations, as the Antigravity CLI (agy) keeps them.
 //
-// agy keeps its state in ~/.gemini/antigravity-cli:
-//   - conversations/<id>.db: one database per conversation (format
-//     undocumented, never read here). agy creates it with the conversation's
-//     first message, not when it starts, so its creation time marks when the
-//     conversation began.
+// agy keeps its state in ~/.gemini/antigravity-cli. What each file holds, and
+// when agy writes it (agy 1.5.25, observed on a real machine):
+//   - conversations/<id>.db: one SQLite database per conversation (WAL mode,
+//     held open by agy while the session lives). agy creates it with the
+//     conversation's first message, so its creation time marks when the
+//     conversation began. Table steps, row idx 0, holds that first message
+//     from the start: step_payload is agy's own undocumented binary record
+//     with the text in plain bytes among format bytes, alongside the
+//     conversation's own id. Only that row is read, and only to search it for
+//     the prompt a pane was launched with (readGeminiFirstSteps): it is never
+//     decoded, and if agy ever stored it differently the answer is "unknown".
 //   - conversation_summaries.db: agy's own index. Table conversation_summaries
 //     has one row per conversation with its title, workspace_uris (a JSON array
-//     of file URIs) and times; its search index (conversations_fts) keeps the
-//     conversation's text, chunk 0 starting with its first message. agy 1.5.25
-//     writes both while the session runs, though not at the very first moment;
-//     older versions left rows to the next agy start.
+//     of file URIs) and times; agy 1.5.25 writes it while the session runs,
+//     though not at the very first moment (older versions left it to the next
+//     agy start). Its search index (conversations_fts, chunk 0 starting with
+//     the first message) gets the text much later, typically when a later agy
+//     start indexes the conversation, so it is only a fallback for the text.
 //   - history.jsonl: one line per prompt typed in interactive mode
 //     ({display, timestamp, workspace, conversationId?, type?}). The prompt that
 //     starts a conversation is logged a few milliseconds before the conversation
@@ -29,7 +36,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeComparablePath } from "./platform.js";
-import { querySqlite } from "./sqlite.js";
+import { querySqlite, querySqliteBatch } from "./sqlite.js";
 import {
   effectiveCreationMs,
   readTrailingLines,
@@ -170,18 +177,60 @@ export async function readGeminiFirstMessages(
   return messages;
 }
 
+/**
+ * The first step of each conversation in `ids`, read from the conversation's
+ * own database (table steps, idx 0), which agy writes the moment the
+ * conversation starts. Its payload is agy's own binary record with the first
+ * message in plain text among format bytes; it is not decoded, only searched
+ * (geminiLaunchPromptMatches), so it is returned as one character per byte.
+ * A payload counts only when it names its own conversation id, the sign that
+ * agy still writes it as plain bytes: one in another format (compressed, say)
+ * is left out, as is a database that is locked, missing or without that
+ * table. Left out means unknown, never "not this pane's".
+ */
+export async function readGeminiFirstSteps(
+  cliHome: string,
+  ids: readonly string[],
+  queryDatabases: typeof querySqliteBatch = querySqliteBatch,
+): Promise<Map<string, string>> {
+  const readable = ids.filter((id) => id && path.basename(id) === id && !id.includes(".."));
+  const results = await queryDatabases(readable.map((id) => ({
+    dbPath: path.join(cliHome, "conversations", `${id}.db`),
+    // BLOBs do not pass through querySqlite; their hex does.
+    sql: "select hex(step_payload) from steps where cast(idx as integer) = 0 limit 1",
+    params: [],
+  })));
+  const steps = new Map<string, string>();
+  readable.forEach((id, index) => {
+    const hex = results[index]?.[0]?.[0];
+    if (typeof hex !== "string" || !hex) return;
+    const payload = Buffer.from(hex, "hex");
+    if (payload.includes(Buffer.from(id, "utf8"))) steps.set(id, payload.toString("latin1"));
+  });
+  return steps;
+}
+
+/**
+ * A conversation's first message as found in agy's files: `within` when the
+ * text sits somewhere inside other bytes (the conversation's first step),
+ * otherwise it starts the text (chunk 0 of the search index).
+ */
+export type GeminiFirstMessage = { text: string; within: boolean };
+
 // Only ASCII letters and digits, lowercased: what survives the way a launch
 // prompt reaches agy today (Windows PowerShell 5.1 decodes the UTF-8 prompt
 // file as ANSI, so "más" arrives as "mÃ¡s", and escapes quotes and
-// backslashes), and line endings.
+// backslashes), line endings, and the bytes of a UTF-8 text read one by one.
 function launchPromptKey(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
-/** Whether the first message agy stored starts with the prompt Athena gave a pane, in launchPromptKey's terms. */
-export function geminiLaunchPromptMatches(launchPrompt: string, firstMessage: string): boolean {
+/** Whether the prompt Athena gave a pane is the first message agy stored, in launchPromptKey's terms. */
+export function geminiLaunchPromptMatches(launchPrompt: string, firstMessage: GeminiFirstMessage): boolean {
   const prompt = launchPromptKey(launchPrompt);
-  return prompt.length > 0 && launchPromptKey(firstMessage).startsWith(prompt);
+  if (!prompt) return false;
+  const stored = launchPromptKey(firstMessage.text);
+  return firstMessage.within ? stored.includes(prompt) : stored.startsWith(prompt);
 }
 
 /** The folders in a workspace_uris value (a JSON array of file URIs). */
@@ -285,8 +334,8 @@ export type GeminiPane = {
 export type GeminiCandidate = SessionFileCandidate & {
   /** Whether the conversation is in the pane's folder; null while neither agy's index nor history says. */
   inWorkspace: boolean | null;
-  /** Its first message as agy's index stores it; null while not stored (or not looked up: no pane had a task). */
-  firstMessage: string | null;
+  /** Its first message, from its first step or agy's search index; null while unreadable (or not looked up: no pane had a task). */
+  firstMessage: GeminiFirstMessage | null;
 };
 
 /** unresolved: some conversation could still turn out to be the pane's, so the next probe must look again. */
@@ -419,9 +468,15 @@ export async function geminiConversationIdForPane(
     fromHistory = geminiHistoryFolders(entries, files);
   }
   // A first message only matters to panes launched with a prompt; without one in the folder it is not read.
-  const firstMessages = [self, ...competitors].some((pane) => pane.launchPrompt)
-    ? await readGeminiFirstMessages(cliHome, fresh.map((file) => file.id))
-    : new Map<string, string>();
+  // It comes from the conversation's first step, which exists from the start; agy's search index, which
+  // gets the text much later, is the fallback.
+  const firstMessages = new Map<string, GeminiFirstMessage>();
+  if ([self, ...competitors].some((pane) => pane.launchPrompt)) {
+    const ids = fresh.map((file) => file.id);
+    for (const [id, text] of await readGeminiFirstSteps(cliHome, ids)) firstMessages.set(id, { text, within: true });
+    const unread = ids.filter((id) => !firstMessages.has(id));
+    for (const [id, text] of await readGeminiFirstMessages(cliHome, unread)) firstMessages.set(id, { text, within: false });
+  }
   const target = normalizeComparablePath(self.workspace);
   const candidates = fresh.map((file): GeminiCandidate => {
     const indexed = placedByIndex(file.id);
