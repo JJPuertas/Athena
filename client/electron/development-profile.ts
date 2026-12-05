@@ -48,7 +48,7 @@ export function applyDevelopmentProfile(
   configureHostRuntime({ stateDirectory: () => profile.stateDirectory });
 
   for (const name of INHERITED_DESKTOP_ENV) delete env[name];
-  // Panes without per-launch MCP wiring (plain shells, Hermes, Grok) find this copy through these files.
+  // Panes without per-launch MCP wiring (plain shells, Hermes, Grok, Gemini) find this copy through these files.
   env.CONTEXT_WORKSPACE_BACKEND_STATE = hostStatePath("backend.json");
   env.CONTEXT_WORKSPACE_ELECTRON_CONTROL_STATE = hostStatePath("electron-control.json");
   return profile;

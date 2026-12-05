@@ -1677,6 +1677,10 @@ function resolveAgentMcpWiring(kind: EmbeddedTerminalKind, backendUrl: string | 
     // Grok has no per-launch MCP flag or config env var; it reads persistent
     // `.grok/settings.json` (`mcpServers`) from the project, so it stays unwired
     // here and picks up context_workspace from that file when present.
+    //
+    // Gemini (agy 1.5) has none either: its per-session `--settings` rejects
+    // `mcpServers`, and `agy mcp add` writes the user's global
+    // ~/.gemini/config/mcp_config.json, so it stays unwired too.
   } catch {
     // Non-fatal: agent launches without MCP wiring if config generation fails.
   }
