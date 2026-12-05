@@ -409,11 +409,22 @@ class UsageService:
         return min([due, *resets])
 
 
-def create_default_usage_service(*, codex_executable: str | None = None) -> UsageService:
+def create_default_usage_service(
+    *,
+    codex_executable: str | None = None,
+    gemini_executable: str | None = None,
+) -> UsageService:
     from .claude import ClaudeUsageAdapter
     from .codex import CodexUsageAdapter
+    from .gemini import GeminiUsageAdapter
 
-    return UsageService([ClaudeUsageAdapter(), CodexUsageAdapter(executable=codex_executable)])
+    return UsageService(
+        [
+            ClaudeUsageAdapter(),
+            CodexUsageAdapter(executable=codex_executable),
+            GeminiUsageAdapter(executable=gemini_executable),
+        ]
+    )
 
 
 def _probe_preference(member: tuple[UsageAdapter, ProviderHome, AccountIdentity]) -> tuple[Any, ...]:

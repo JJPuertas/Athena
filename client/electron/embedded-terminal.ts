@@ -53,12 +53,14 @@ import { ptyHost } from "./pty-host-client.js";
 import {
   GEMINI_DISCOVERY_POLL_MS,
   geminiCliHome,
+  geminiCompetitors,
   geminiConversationExists,
-  geminiConversationIdForPane,
   GeminiConversationWatcher,
-  type GeminiPaneActivity,
+  runGeminiDiscovery,
+  type GeminiPane,
 } from "./gemini-sessions.js";
 import {
+  canBindDiscoveredSession,
   claudeProjectPathCandidates,
   codexSessionIdForWorkspace,
   effectiveCreationMs,
@@ -67,11 +69,12 @@ import {
   openCodeSessionExists,
   openCodeSessionIdForWorkspace,
   readLeadingLines,
-  savedResumeSessionId,
+  restoreResumeSessionId,
   selectDiscoveredSessionId,
   selectEmbeddedTerminalRestoreEntries,
   SESSION_DISCOVERY_GRACE_MS,
   type RestorableTerminal,
+  type RestoreSessionLookups,
   type SessionFileCandidate,
 } from "./terminal-restore-policy.js";
 import { sanitizedTerminalEnv } from "./terminal-env.js";
@@ -163,6 +166,8 @@ type ManagedTerminal = {
   restore: RestorableTerminal;
   // Gemini panes without a conversation yet: when Enter was sent to them (see noteGeminiSubmit).
   geminiSubmitsMs?: number[];
+  // Gemini panes launched with a task or context: the prompt agy received, which starts their first conversation.
+  geminiLaunchPrompt?: string;
 };
 
 type RestoreAttemptState = {
@@ -467,7 +472,7 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
       let launched = 0;
       let stopAfterAttempt = false;
       try {
-        const resumeSessionId = await resolveRestoreResumeSessionId(entry);
+        const resumeSessionId = await resolveRestoreResumeSessionId(entry, entries);
         if (hasMissingSavedRestoreIdentity(entry, resumeSessionId)) {
           // A known conversation disappearing from the provider store is not
           // permission to silently replace it with a fresh conversation. Keep
@@ -532,38 +537,31 @@ function preserveDeferredRestoreEntries(entries: RestorableTerminal[]): void {
   writeRestoreEntries(Array.from(byId.values()).slice(0, 40));
 }
 
-async function resolveRestoreResumeSessionId(entry: RestorableTerminal): Promise<string | null> {
-  const savedSessionId = savedResumeSessionId(entry);
-  if (savedSessionId && entry.kind === "claude") {
+// The session a saved pane resumes (restoreResumeSessionId): what each
+// provider's store says about a saved id, and how Codex and OpenCode entries
+// saved without one find theirs. `planEntries` are every saved entry, so a
+// discovery never takes an id another entry will resume.
+async function resolveRestoreResumeSessionId(entry: RestorableTerminal, planEntries: readonly RestorableTerminal[]): Promise<string | null> {
+  const startedAtMs = Date.parse(entry.createdAt);
+  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : 0;
+  const lookups: RestoreSessionLookups = {};
+  if (entry.kind === "claude") {
     // A pre-assigned --session-id only becomes resumable once Claude has
     // written its session file; without one, `claude --resume` would fail and
     // strand the pane, so restore launches fresh instead.
-    return (await claudeSessionFileExists(entry.workspace, savedSessionId)) ? savedSessionId : null;
-  }
-  if (savedSessionId && isOpenCodeKind(entry.kind)) {
+    lookups.sessionExists = (sessionId) => claudeSessionFileExists(entry.workspace, sessionId);
+  } else if (isOpenCodeKind(entry.kind)) {
     // A session deleted inside the TUI would make `--session` fail and strand
     // the pane, so restore confirms the id is still in the session store.
-    return (await openCodeSessionExists(openCodeDatabaseCandidates(), savedSessionId)) ? savedSessionId : null;
-  }
-  if (savedSessionId && entry.kind === "gemini") {
+    lookups.sessionExists = (sessionId) => openCodeSessionExists(openCodeDatabaseCandidates(), sessionId);
+    lookups.discoverSessionId = (exclude) => openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), entry.workspace, spawnedAtMs, exclude);
+  } else if (entry.kind === "gemini") {
     // `agy --conversation` on a cleaned-up conversation would strand the pane.
-    return (await geminiConversationExists(geminiCliHome(), savedSessionId)) ? savedSessionId : null;
+    lookups.sessionExists = (sessionId) => geminiConversationExists(geminiCliHome(), sessionId);
+  } else if (entry.kind === "codex") {
+    lookups.discoverSessionId = (exclude) => codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), entry.workspace, spawnedAtMs, exclude);
   }
-  if (savedSessionId) return savedSessionId;
-
-  const startedAtMs = Date.parse(entry.createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : 0;
-  // Entries saved before session-id discovery existed for their kind carry no
-  // id; recover it from the provider's session store by creation time.
-  if (isOpenCodeKind(entry.kind)) {
-    return openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
-  }
-  if (entry.kind === "gemini") {
-    // Also covers a pane closed before discovery found its conversation.
-    return geminiConversationIdForPane(geminiCliHome(), entry.workspace, { spawnedAtMs, submitsMs: [] }, [], attachedProviderSessionIds(entry.id));
-  }
-  if (entry.kind !== "codex") return null;
-  return codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
+  return restoreResumeSessionId(entry, planEntries, attachedProviderSessionIds(entry.id), lookups);
 }
 
 async function claudeSessionFileExists(workspace: string, sessionId: string): Promise<boolean> {
@@ -780,7 +778,7 @@ export async function spawnEmbeddedTerminal(
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
   const controlUrl = getControlState().baseUrl;
-  const promptPath = kind === "shell" || kind === "hermes" || options.resumeSessionId || contextMode === "none"
+  const contextPrompt = kind === "shell" || kind === "hermes" || options.resumeSessionId || contextMode === "none"
     ? null
     : writeAgentContextPrompt(
         cwd,
@@ -790,6 +788,7 @@ export async function spawnEmbeddedTerminal(
         options.task,
         options.contextText,
       );
+  const promptPath = contextPrompt?.path ?? null;
   const mcpWiring = resolveAgentMcpWiring(kind, backendUrl, controlUrl);
   // Fresh Claude panes get their session id assigned up front (claude
   // --session-id <uuid>) instead of inferred from session-file mtimes after
@@ -862,7 +861,8 @@ export async function spawnEmbeddedTerminal(
     });
 
     session.pid = pid;
-    terminals.set(id, { session, restore: restoreEntry });
+    // A Gemini pane recognizes its conversation by this text (gemini-sessions.ts), kept now rather than re-read later.
+    terminals.set(id, { session, restore: restoreEntry, ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}) });
     // A launch task starts the first turn without any input, so report when it finishes.
     terminalAttention.register(id, { agent: isAgentKind(kind), armed: Boolean(session.initialTask) });
     if (!setup) upsertRestoreEntry(restoreEntry);
@@ -1720,7 +1720,7 @@ function writeAgentContextPrompt(
   title?: string,
   task?: string,
   contextText?: string,
-): string {
+): { path: string; text: string } {
   const directory = tempWorkspaceDirectory();
   const promptPath = path.join(directory, `athena-agent-context-${Date.now()}-${Math.random().toString(16).slice(2)}.md`);
   const prompt = buildAgentContextPrompt({
@@ -1733,7 +1733,7 @@ function writeAgentContextPrompt(
   });
   if (!prompt) throw new Error("Agent context prompt cannot be empty.");
   fs.writeFileSync(promptPath, prompt, { encoding: "utf8", mode: 0o600 });
-  return promptPath;
+  return { path: promptPath, text: prompt };
 }
 
 function defaultTitle(kind: EmbeddedTerminalKind): string {
@@ -1763,47 +1763,53 @@ function maybeDiscoverProviderSessionId(terminalId: string, workspace: string, c
   if (entry.session.kind === "claude") void discoverClaudeSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "codex") void discoverCodexSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "grok") void discoverGrokSessionId(terminalId, workspace, createdAt);
-  else if (entry.session.kind === "gemini") void discoverGeminiSessionId(terminalId, workspace, createdAt);
+  else if (entry.session.kind === "gemini") void discoverGeminiSessionId(terminalId);
   else if (isOpenCodeKind(entry.session.kind)) void discoverOpenCodeSessionId(terminalId, workspace, createdAt);
 }
 
 // agy cannot be given a conversation id at launch, and a conversation only
 // exists once its first message is sent, which may be long after the pane
 // opened. So after the usual fast probes a Gemini pane keeps looking every
-// GEMINI_DISCOVERY_POLL_MS while it runs without one; each probe reads agy's
-// files only if they changed (GeminiConversationWatcher). Ids already bound
-// to other live panes are excluded, as for the other agents.
-async function discoverGeminiSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
-  const startedAtMs = Date.parse(createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+// GEMINI_DISCOVERY_POLL_MS while it runs without one (GeminiConversationWatcher
+// re-reads agy's files only when something changed or is still undecided). It
+// takes a conversation only with evidence it started it (gemini-sessions.ts),
+// judged against the other Gemini panes of its folder; ids already bound to
+// other live panes are excluded, as for the other agents.
+async function discoverGeminiSessionId(terminalId: string): Promise<void> {
   const watcher = new GeminiConversationWatcher(geminiCliHome());
-
-  for (let attempt = 0; ; attempt += 1) {
+  const searching = (): GeminiPane | null => {
     const entry = terminals.get(terminalId);
-    if (!entry || entry.session.kind !== "gemini" || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = await watcher.poll(
-      workspace,
-      { spawnedAtMs, submitsMs: entry.geminiSubmitsMs ?? [] },
-      otherGeminiPanes(terminalId),
-      attachedProviderSessionIds(terminalId),
-    );
-    if (sessionId) {
-      attachProviderSessionId(terminalId, sessionId);
-      return;
-    }
-    await delay(sessionDiscoveryDelayMs(attempt) ?? GEMINI_DISCOVERY_POLL_MS);
-  }
+    if (!entry || entry.session.kind !== "gemini" || entry.session.providerSessionId || entry.session.status !== "running") return null;
+    return geminiPane(entry);
+  };
+  await runGeminiDiscovery({
+    isSearching: () => searching() !== null,
+    probe: async () => {
+      const self = searching();
+      if (!self) return null;
+      return watcher.poll(self, geminiCompetitors(geminiPanes(), self), attachedProviderSessionIds(terminalId));
+    },
+    attach: (sessionId) => attachProviderSessionId(terminalId, sessionId),
+    wait: delay,
+    delayMs: (attempt) => sessionDiscoveryDelayMs(attempt) ?? GEMINI_DISCOVERY_POLL_MS,
+  });
 }
 
-/** The other running Gemini panes still looking for their conversation. */
-function otherGeminiPanes(excludeTerminalId: string): GeminiPaneActivity[] {
-  const panes: GeminiPaneActivity[] = [];
-  for (const [terminalId, entry] of terminals) {
-    if (terminalId === excludeTerminalId || entry.session.kind !== "gemini" || entry.session.providerSessionId) continue;
-    const startedAtMs = Date.parse(entry.session.createdAt);
-    panes.push({ spawnedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : 0, submitsMs: entry.geminiSubmitsMs ?? [] });
-  }
-  return panes;
+function geminiPane(entry: ManagedTerminal): GeminiPane {
+  const startedAtMs = Date.parse(entry.session.createdAt);
+  return {
+    id: entry.session.id,
+    workspace: entry.session.workspace,
+    running: entry.session.status === "running",
+    bound: Boolean(entry.session.providerSessionId),
+    spawnedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : 0,
+    launchPrompt: entry.geminiLaunchPrompt ?? null,
+    submitsMs: entry.geminiSubmitsMs ?? [],
+  };
+}
+
+function geminiPanes(): GeminiPane[] {
+  return [...terminals.values()].filter((entry) => entry.session.kind === "gemini").map(geminiPane);
 }
 
 // Grok writes one directory per session under ~/.grok/sessions/<urlencoded-cwd>/<id>,
@@ -1976,12 +1982,14 @@ async function claudeSessionIdFromFile(filePath: string, fallback: string): Prom
   return fallback || null;
 }
 
-function attachProviderSessionId(terminalId: string, providerSessionId: string): void {
+/** Binds a discovered provider session to a pane; false when it could not (see canBindDiscoveredSession). */
+function attachProviderSessionId(terminalId: string, providerSessionId: string): boolean {
   const entry = terminals.get(terminalId);
-  if (!entry || !isSessionDiscoveryKind(entry.session.kind)) return;
+  if (!entry || !isSessionDiscoveryKind(entry.session.kind)) return false;
   // Two concurrent discoveries can race to the same candidate; only the first
-  // may bind it. The loser keeps polling and picks up its own session file.
-  if (attachedProviderSessionIds(terminalId).has(providerSessionId)) return;
+  // may bind it. A probe can also finish after its pane stopped: a stopped
+  // pane keeps no late id.
+  if (!canBindDiscoveredSession(entry.session, providerSessionId, attachedProviderSessionIds(terminalId))) return false;
   entry.session = {
     ...entry.session,
     providerSessionId,
@@ -1995,6 +2003,7 @@ function attachProviderSessionId(terminalId: string, providerSessionId: string):
   };
   upsertRestoreEntry(entry.restore);
   emit("embedded-terminal:session", entry.session);
+  return true;
 }
 
 function parseJsonObject(line: string): Record<string, unknown> | null {
