@@ -54,8 +54,8 @@ import {
   type AgentCliStatus,
   type PrivateAgentCopies,
 } from "./agent-cli.js";
-import { getDefaultWorkspace, toWorkspacePath, type WorkspacePath } from "./platform.js";
-import { getPreferences, removePreference, setPreference } from "./preferences.js";
+import { toWorkspacePath, type WorkspacePath } from "./platform.js";
+import { getPreferences, setPreference } from "./preferences.js";
 import { THEME_PREFERENCE_KEY, themeWindowBackground } from "./theme-window.js";
 import {
   acknowledgeEmbeddedTerminalOutput,
@@ -78,7 +78,7 @@ import {
   type EmbeddedTerminalSpawnOptions,
 } from "./embedded-terminal.js";
 
-// Heavyweight agents (Claude/Codex/OpenCode/Grok) each pull hundreds
+// Heavyweight agents (Claude/Codex/OpenCode/Grok/Gemini) each pull hundreds
 // of MiB plus their own MCP server; launching one onto a memory-starved machine
 // freezes the whole desktop via swap thrashing. Warn before the user adds the
 // pane that tips the box over. Plain shells are cheap, so they are never guarded.
@@ -245,7 +245,6 @@ export function registerIpcHandlers(appRoot: string): void {
     clearSavedEmbeddedTerminalRestores();
     return clearTerminalRestorePause();
   });
-  handle("workspace:getDefault", (): WorkspacePath => getDefaultWorkspace(appRoot));
   handle("workspace:toPath", (_event, workspace: string): WorkspacePath => toWorkspacePath(workspace));
   handle("preferences:get", (): Record<string, string> => getPreferences());
   handle("preferences:set", (event, key: string, value: string): Record<string, string> => {
@@ -256,7 +255,6 @@ export function registerIpcHandlers(appRoot: string): void {
     }
     return preferences;
   });
-  handle("preferences:remove", (_event, key: string): Record<string, string> => removePreference(key));
   handle("graphics:getStatus", (): GraphicsRuntimeStatus => {
     const preference = parseGraphicsPreference(getPreferences()[GRAPHICS_PREFERENCE_KEY]);
     return getGraphicsRuntimeStatus(preference);
@@ -413,7 +411,6 @@ const IPC_HOT_CHANNELS = new Set([
   "preferences:get",
   "graphics:getStatus",
   "performance:diagnostics",
-  "workspace:getDefault",
   "workspace:toPath",
 ]);
 const ipcBreadcrumbs: IpcBreadcrumb[] = [];

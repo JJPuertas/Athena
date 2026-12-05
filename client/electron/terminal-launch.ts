@@ -37,7 +37,7 @@ export type AgentConfig = {
 // Bash: render an explicit model selection as ` --model <model>` (leading space
 // so callers can append directly). Empty when no model is requested. The value
 // is quoted because it originates from a user request. Every supported agent CLI
-// (claude, codex, opencode, athena) accepts the same `--model` flag shape.
+// (claude, codex, opencode, grok, agy) accepts the same `--model` flag shape.
 function modelBashArg(model?: string | null): string {
   return model ? ` --model ${quoteShell(model)}` : "";
 }
@@ -252,6 +252,25 @@ export function launchPowerShellCommand(
 }
 
 export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
+  if (kind === "gemini") {
+    // Google's Antigravity CLI (`agy`), which runs Gemini. It has no flag for the
+    // working directory, so it works in the pane's folder; an initial prompt goes
+    // through `--prompt-interactive` (the session stays open, like Claude's
+    // positional prompt), a saved conversation resumes with `--conversation <id>`,
+    // and it accepts the shared `--model` flag, so $modelArgs is reused.
+    return {
+      label: "Gemini",
+      executable: "agy",
+      powerShellCommand: "$agentArgs = $modelArgs + @('--prompt-interactive', $prompt); & $agentCommand @agentArgs",
+      powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs; & $agentCommand @agentArgs",
+      resumePowerShellCommand: "$agentArgs = @('--conversation', $sessionId); & $agentCommand @agentArgs",
+      args: (_cwd, promptPath, _shell, _mcp, _newSessionId, model) => [
+        model ? `--model ${quoteShell(model)}` : "",
+        promptPath ? `--prompt-interactive "$(cat ${quoteShell(promptPath)})"` : "",
+      ].filter(Boolean).join(" "),
+      resumeArgs: (_cwd, sessionId) => `agy --conversation ${quoteShell(sessionId)}`,
+    };
+  }
   if (kind === "grok") {
     // xAI's Grok Build CLI: the interactive TUI takes a positional initial prompt
     // and `--cwd <dir>` for the working directory, and resumes a saved session with

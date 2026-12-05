@@ -63,6 +63,9 @@ test("agent prompts are recognized as the CLIs print them", () => {
     ["Bash command mkdir probe-dir Do you want to proceed? ❯ 1. Yes 2. Yes, and always allow access 3. No", "approval"],
     ["Do you want to make this edit to App.tsx?", "approval"],
     ["3. No, and tell Claude what to do differently (esc)", "approval"],
+    // Antigravity CLI (agy) prints "No, and tell %s what to do differently"; which name fills %s is not confirmed.
+    ["No, and tell Gemini what to do differently", "approval"],
+    ["No, and tell Antigravity what to do differently", "approval"],
     ["Would you like to run the following command? Reason: Allow creating probe-dir", "approval"],
     ["Would you like to make the following edits?", "approval"],
     ["△ Permission required ← Access external directory", "approval"],

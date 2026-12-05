@@ -38,6 +38,7 @@ import {
   agentSessionKey,
   formatAbsoluteTime,
   formatRelativeTime,
+  hasChatView,
   matchesSessionQuery,
   paneInstanceNumbers,
   paneStatusLabel,
@@ -103,10 +104,11 @@ const launchOptions: readonly LaunchOption[] = [
   { kind: "codex", label: "Codex", detail: "OpenAI's coding agent" },
   { kind: "opencode", label: "OpenCode", detail: "Open-source coding agent" },
   { kind: "grok", label: "Grok", detail: "The Grok Build CLI" },
+  { kind: "gemini", label: "Gemini", detail: "Google's Antigravity CLI" },
   { kind: "hermes", label: "Hermes", detail: "Long-term memory; can drive Athena over MCP" },
 ];
 
-const sessionProviders: readonly AgentSession["provider"][] = ["claude", "codex", "opencode", "grok", "hermes"];
+const sessionProviders: readonly AgentSession["provider"][] = ["claude", "codex", "opencode", "grok", "gemini", "hermes"];
 const gridSize = 4;
 const dragThresholdPx = 4;
 const closeConfirmMs = 2_500;
@@ -697,7 +699,7 @@ export function CommandRoom({
                   </div>
                 </div>
                 {displayed && !collapsed && (
-                  interfaceMode === "chat" && session.kind !== "shell"
+                  interfaceMode === "chat" && hasChatView(session.kind)
                     ? terminalViewIds.has(session.id)
                       ? <div className="chatTerminalFallback">
                           <button type="button" className="chatViewReturn" onClick={() => setTerminalViewIds((current) => {
@@ -986,7 +988,7 @@ function SessionsEmptyState({
     <div className="agentSessionsEmpty">
       <History size={28} />
       <strong>No agent sessions yet</strong>
-      <span>Sessions from Claude Code, Codex, OpenCode, Grok and Hermes in this workspace show up here, ready to resume.</span>
+      <span>Sessions from Claude Code, Codex, OpenCode, Grok, Gemini and Hermes in this workspace show up here, ready to resume.</span>
     </div>
   );
 }

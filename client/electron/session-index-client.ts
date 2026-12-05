@@ -89,7 +89,7 @@ export class SessionIndexClient {
 
   /**
    * Historical sessions from every native provider (Codex, OpenCode, Claude,
-   * Hermes, Grok), scanned in the index child. Resolves null only when the
+   * Hermes, Grok, Gemini), scanned in the index child. Resolves null only when the
    * child cannot answer and no earlier result is known, so the caller decides
    * how to degrade.
    */

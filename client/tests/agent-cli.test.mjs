@@ -32,7 +32,7 @@ function fakeBin(names) {
 }
 
 test("every agent Athena launches has install and update commands for both platforms", () => {
-  for (const kind of ["claude", "codex", "opencode", "hermes", "grok"]) {
+  for (const kind of ["claude", "codex", "opencode", "hermes", "grok", "gemini"]) {
     assert.ok(isAgentCliKind(kind), kind);
     for (const platform of ["win32", "linux"]) {
       assert.ok(agentCommand(kind, "install", platform).length > 0);
@@ -59,6 +59,23 @@ test("installer agents use the vendor installer for the platform", () => {
   assert.match(agentCommand("grok", "install", "win32"), /irm https:\/\/x\.ai\/cli\/install\.ps1 \| iex/);
   assert.match(agentCommand("grok", "install", "linux"), /curl -fsSL https:\/\/x\.ai\/cli\/install\.sh \| bash/);
   assert.match(agentCommand("hermes", "install", "linux"), /hermes-agent\/main\/scripts\/install\.sh/);
+});
+
+test("Gemini runs Google's Antigravity CLI: winget on Windows, the official script elsewhere, agy update to update", () => {
+  const spec = AGENT_CLIS.gemini;
+  assert.equal(spec.kind, "gemini");
+  assert.equal(spec.label, "Gemini");
+  assert.equal(spec.executable, "agy");
+  assert.equal(spec.npmPackage, null);
+  assert.equal(spec.selfUpdate, "agy update");
+  assert.equal(spec.docsUrl, "https://antigravity.google/docs/cli/overview");
+  assert.equal(agentCommand("gemini", "install", "win32"), "winget install --id Google.AntigravityCLI -e");
+  assert.equal(agentCommand("gemini", "install", "linux"), "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+  assert.equal(agentCommand("gemini", "install", "darwin"), "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+  for (const platform of ["win32", "linux", "darwin"]) {
+    assert.equal(agentUpdateCommand("gemini", "/opt/agy/agy", "/usr/local", platform), "agy update");
+  }
+  assert.match(missingAgentMessage("gemini", "agy", "win32"), /^Gemini \(agy\) is not installed or not on PATH\. Install it with: winget install --id Google\.AntigravityCLI -e/);
 });
 
 test("the missing-agent message names the agent, its install command and its docs", () => {

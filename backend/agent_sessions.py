@@ -1,4 +1,4 @@
-"""Native agent session discovery for Codex, OpenCode, Claude Code, Hermes, and Grok."""
+"""Native agent session discovery for Codex, OpenCode, Claude Code, Hermes, Grok, and Gemini."""
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Any, Generator, Literal
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 
-AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok"]
+AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok", "gemini"]
 AgentSessionStatus = Literal["historical"]
 MAX_PROVIDER_ROWS = 1000
 MAX_FILE_SCAN_DIRS = 160
@@ -142,7 +142,7 @@ def list_native_agent_sessions(
     """
     workspace = Path(project_dir).expanduser().resolve() if project_dir is not None else None
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
-    providers = [provider] if provider else ["codex", "opencode", "claude", "hermes", "grok"]
+    providers = [provider] if provider else ["codex", "opencode", "claude", "hermes", "grok", "gemini"]
 
     sessions: list[AgentSession] = []
     if "codex" in providers:
@@ -155,6 +155,8 @@ def list_native_agent_sessions(
         sessions.extend(_read_hermes_sessions(workspace, home))
     if "grok" in providers:
         sessions.extend(_read_grok_sessions(workspace, home))
+    if "gemini" in providers:
+        sessions.extend(_read_gemini_sessions(workspace, home))
 
     matches = [_session for _session in _merge_sessions(sessions) if _matches_query(_session, query)]
     return matches[: max(1, min(limit, 500))]
@@ -876,6 +878,111 @@ def _grok_message_text(content: Any) -> str:
             _string_value(block.get("text")) for block in content if isinstance(block, dict) and block.get("text")
         )
     return ""
+
+
+def _read_gemini_sessions(workspace: Path | None, home: Path) -> list[AgentSession]:
+    """Gemini conversations from the Antigravity CLI's (agy) own index.
+
+    ~/.gemini/antigravity-cli/conversation_summaries.db has one row per
+    conversation with its title, folders (workspace_uris, a JSON array of file
+    URIs) and times, including conversations of a single message that
+    history.jsonl never names. A conversation is listed while agy keeps its
+    database, conversations/<id>.db, whose creation dates it. Those databases
+    are never read, so Gemini sessions have no transcript.
+    """
+    cli_home = home / ".gemini" / "antigravity-cli"
+    db_path = cli_home / "conversation_summaries.db"
+    if not db_path.is_file():
+        return []
+    rows = _query_sqlite(
+        db_path,
+        "select conversation_id, title, workspace_uris, last_modified_time, last_user_input_time"
+        " from conversation_summaries order by last_modified_time desc limit ?",
+        (MAX_PROVIDER_ROWS,),
+    )
+    sessions: list[AgentSession] = []
+    for raw_id, title, workspace_uris, last_modified, last_user_input in rows:
+        conversation_id = _nullable_string(raw_id)
+        if not conversation_id or not _SAFE_SESSION_ID_RE.match(conversation_id):
+            continue
+        folder = next(
+            (
+                candidate
+                for candidate in _gemini_workspace_paths(workspace_uris)
+                if workspace is None or _same_or_descendant_path(candidate, workspace)
+            ),
+            None,
+        )
+        if folder is None:
+            continue
+        try:
+            stat = (cli_home / "conversations" / f"{conversation_id}.db").stat()
+        except OSError:
+            continue
+        created_at = _from_epoch(min(getattr(stat, "st_birthtime", stat.st_mtime), stat.st_mtime))
+        sessions.append(
+            AgentSession(
+                id=conversation_id,
+                provider="gemini",
+                title=_clean_session_title(_nullable_string(title)) or "Gemini session",
+                workspace=folder,
+                branch=None,
+                model=None,
+                agent=None,
+                created_at=created_at,
+                updated_at=_gemini_time(last_modified) or _gemini_time(last_user_input) or created_at,
+                status="historical",
+                terminal_id=None,
+                pid=None,
+                resume_command=f"agy --conversation {_quote_shell_arg(conversation_id)}",
+                metadata={},
+            )
+        )
+    return sessions
+
+
+def _gemini_workspace_paths(workspace_uris: Any) -> list[str]:
+    """The folders in agy's workspace_uris value, a JSON array of file URIs."""
+    try:
+        uris = json.loads(workspace_uris) if isinstance(workspace_uris, str) else None
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(uris, list):
+        return []
+    paths: list[str] = []
+    for uri in uris:
+        if not isinstance(uri, str):
+            continue
+        parsed = urlparse(uri)
+        if parsed.scheme != "file":
+            continue
+        path = unquote(parsed.path)
+        if re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
+        if parsed.netloc:
+            path = f"//{parsed.netloc}{path}"
+        paths.append(path.replace("/", "\\") if os.name == "nt" else path)
+    return paths
+
+
+_GEMINI_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _gemini_time(value: Any) -> str | None:
+    """agy's times are text such as "2026-12-03 19:30:27.5386686+00:00"."""
+    if not isinstance(value, str):
+        return None
+    match = _GEMINI_TIME_RE.match(value.strip())
+    if not match:
+        return None
+    fraction = (match.group(3) or "").ljust(6, "0")[:6]
+    zone = match.group(4) or "Z"
+    zone = "+00:00" if zone == "Z" else zone if ":" in zone else f"{zone[:3]}:{zone[3:]}"
+    try:
+        parsed = datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}.{fraction}{zone}")
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _iter_jsonl(path: Path, *, max_lines: int | None = None) -> Generator[dict[str, Any], None, None]:

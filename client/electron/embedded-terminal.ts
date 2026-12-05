@@ -51,6 +51,14 @@ import {
 } from "./launch-admission.js";
 import { ptyHost } from "./pty-host-client.js";
 import {
+  GEMINI_DISCOVERY_POLL_MS,
+  geminiCliHome,
+  geminiConversationExists,
+  geminiConversationIdForPane,
+  GeminiConversationWatcher,
+  type GeminiPaneActivity,
+} from "./gemini-sessions.js";
+import {
   claudeProjectPathCandidates,
   codexSessionIdForWorkspace,
   effectiveCreationMs,
@@ -87,7 +95,8 @@ import {
   type TerminalStreamDelivery,
 } from "./terminal-output-stream.js";
 import { agentConfig, terminalLaunch } from "./terminal-launch.js";
-import { isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
+import { AGENT_CLIS, isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
+import { buildSessionClosure } from "./closed-sessions.js";
 import {
   defaultPythonExecutable,
   resolveOpenCodeBaselineBinary,
@@ -96,7 +105,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
+export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
 
 export type EmbeddedTerminalSession = {
   id: string;
@@ -152,6 +161,8 @@ export type SendAgentMessageResult = {
 type ManagedTerminal = {
   session: EmbeddedTerminalSession;
   restore: RestorableTerminal;
+  // Gemini panes without a conversation yet: when Enter was sent to them (see noteGeminiSubmit).
+  geminiSubmitsMs?: number[];
 };
 
 type RestoreAttemptState = {
@@ -292,6 +303,10 @@ export function listEmbeddedTerminals(): EmbeddedTerminalSession[] {
   return Array.from(terminals.values())
     .filter((entry) => entry.session.status === "running")
     .map((entry) => ({ ...entry.session }));
+}
+
+export function snapshotEmbeddedTerminalClosure() {
+  return buildSessionClosure(terminals.values(), new Date().toISOString(), AGENT_CLIS);
 }
 
 export function listEmbeddedAgentMessages(workspace?: string | null, limit?: number): AgentMessage[] {
@@ -530,6 +545,10 @@ async function resolveRestoreResumeSessionId(entry: RestorableTerminal): Promise
     // the pane, so restore confirms the id is still in the session store.
     return (await openCodeSessionExists(openCodeDatabaseCandidates(), savedSessionId)) ? savedSessionId : null;
   }
+  if (savedSessionId && entry.kind === "gemini") {
+    // `agy --conversation` on a cleaned-up conversation would strand the pane.
+    return (await geminiConversationExists(geminiCliHome(), savedSessionId)) ? savedSessionId : null;
+  }
   if (savedSessionId) return savedSessionId;
 
   const startedAtMs = Date.parse(entry.createdAt);
@@ -538,6 +557,10 @@ async function resolveRestoreResumeSessionId(entry: RestorableTerminal): Promise
   // id; recover it from the provider's session store by creation time.
   if (isOpenCodeKind(entry.kind)) {
     return openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
+  }
+  if (entry.kind === "gemini") {
+    // Also covers a pane closed before discovery found its conversation.
+    return geminiConversationIdForPane(geminiCliHome(), entry.workspace, { spawnedAtMs, submitsMs: [] }, [], attachedProviderSessionIds(entry.id));
   }
   if (entry.kind !== "codex") return null;
   return codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
@@ -722,6 +745,7 @@ function classifyAgentProcess(command: string): EmbeddedTerminalKind | null {
   if (/\bclaude(\s|$)/.test(lower) || lower.includes("/claude ")) return "claude";
   if (/\bcodex(\s|$)/.test(lower) || lower.includes("/codex ")) return "codex";
   if (/\bgrok(\s|$)/.test(lower) || lower.includes("/grok ")) return "grok";
+  if (/\bagy(\s|$)/.test(lower) || lower.includes("/agy ")) return "gemini";
   if (/\bopencode(\s|$)/.test(lower) || lower.includes("/opencode ")) return "opencode";
   if (/\bhermes(\s|$)/.test(lower) || lower.includes("/hermes") || lower.includes("hermes_cli")) return "hermes";
   return null;
@@ -888,8 +912,21 @@ export async function writeEmbeddedTerminal(id: string, data: string): Promise<E
   const entry = requireTerminal(id);
   recordTerminalInputActivity(id);
   terminalAttention.noteInput(id, data);
+  noteGeminiSubmit(entry, data);
   await ptyHost.write(id, data);
   return { ...entry.session };
+}
+
+const GEMINI_SUBMITS_KEPT = 16;
+
+// agy creates a conversation the moment its first message is submitted, so the
+// times Enter reached a Gemini pane tell its new conversation apart from one
+// started in a neighbouring pane of the same folder (selectGeminiConversation).
+function noteGeminiSubmit(entry: ManagedTerminal, data: string): void {
+  if (entry.session.kind !== "gemini" || entry.session.providerSessionId || !data.includes("\r")) return;
+  const submits = entry.geminiSubmitsMs ?? [];
+  submits.push(Date.now());
+  entry.geminiSubmitsMs = submits.slice(-GEMINI_SUBMITS_KEPT);
 }
 
 export function renameEmbeddedTerminal(id: string, title: string): EmbeddedTerminalSession {
@@ -922,6 +959,7 @@ export async function submitEmbeddedTerminalInput(target: string, text: string):
     recordTerminalInputActivity(entry.session.id);
     terminalAttention.noteInput(entry.session.id);
     for (const write of writes) {
+      noteGeminiSubmit(entry, write.data);
       await ptyHost.write(entry.session.id, write.data);
       if (write.delayAfterMs) await delay(write.delayAfterMs);
     }
@@ -974,6 +1012,7 @@ async function deliverAgentMessage(entry: ManagedTerminal, message: AgentMessage
     recordTerminalInputActivity(entry.session.id);
     terminalAttention.noteInput(entry.session.id);
     for (const write of terminalInputWritesForKind(entry.session.kind, envelope)) {
+      noteGeminiSubmit(entry, write.data);
       await ptyHost.write(entry.session.id, write.data);
       if (write.delayAfterMs) await delay(write.delayAfterMs);
     }
@@ -1082,6 +1121,7 @@ export async function writeEmbeddedTerminalInputRaw(target: string, data: string
   try {
     recordTerminalInputActivity(entry.session.id);
     terminalAttention.noteInput(entry.session.id, data);
+    noteGeminiSubmit(entry, data);
     await ptyHost.write(entry.session.id, data);
   } catch (error) {
     recordInputFailed({ terminalId: entry.session.id, source: "electron-control", preview, error: String(error) });
@@ -1420,7 +1460,7 @@ function isRestorableTerminal(value: unknown): value is RestorableTerminal {
     && typeof item.title === "string"
     && typeof item.createdAt === "string"
     && typeof item.kind === "string"
-    && ["shell", "hermes", "codex", "opencode", "claude", "grok"].includes(item.kind)
+    && ["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"].includes(item.kind)
     && (item.sessionLabel == null || typeof item.sessionLabel === "string")
     && (item.providerSessionId == null || typeof item.providerSessionId === "string")
     && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
@@ -1665,6 +1705,10 @@ function resolveAgentMcpWiring(kind: EmbeddedTerminalKind, backendUrl: string | 
     // Grok has no per-launch MCP flag or config env var; it reads persistent
     // `.grok/settings.json` (`mcpServers`) from the project, so it stays unwired
     // here and picks up context_workspace from that file when present.
+    //
+    // Gemini (agy 1.5) has none either: its per-session `--settings` rejects
+    // `mcpServers`, and `agy mcp add` writes the user's global
+    // ~/.gemini/config/mcp_config.json, so it stays unwired too.
   } catch {
     // Non-fatal: agent launches without MCP wiring if config generation fails.
   }
@@ -1709,6 +1753,7 @@ function defaultTitle(kind: EmbeddedTerminalKind): string {
   if (kind === "opencode") return "OpenCode";
   if (kind === "claude") return "Claude";
   if (kind === "grok") return "Grok";
+  if (kind === "gemini") return "Gemini";
   return "Shell";
 }
 
@@ -1729,7 +1774,47 @@ function maybeDiscoverProviderSessionId(terminalId: string, workspace: string, c
   if (entry.session.kind === "claude") void discoverClaudeSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "codex") void discoverCodexSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "grok") void discoverGrokSessionId(terminalId, workspace, createdAt);
+  else if (entry.session.kind === "gemini") void discoverGeminiSessionId(terminalId, workspace, createdAt);
   else if (isOpenCodeKind(entry.session.kind)) void discoverOpenCodeSessionId(terminalId, workspace, createdAt);
+}
+
+// agy cannot be given a conversation id at launch, and a conversation only
+// exists once its first message is sent, which may be long after the pane
+// opened. So after the usual fast probes a Gemini pane keeps looking every
+// GEMINI_DISCOVERY_POLL_MS while it runs without one; each probe reads agy's
+// files only if they changed (GeminiConversationWatcher). Ids already bound
+// to other live panes are excluded, as for the other agents.
+async function discoverGeminiSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
+  const startedAtMs = Date.parse(createdAt);
+  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+  const watcher = new GeminiConversationWatcher(geminiCliHome());
+
+  for (let attempt = 0; ; attempt += 1) {
+    const entry = terminals.get(terminalId);
+    if (!entry || entry.session.kind !== "gemini" || entry.session.providerSessionId || entry.session.status !== "running") return;
+    const sessionId = await watcher.poll(
+      workspace,
+      { spawnedAtMs, submitsMs: entry.geminiSubmitsMs ?? [] },
+      otherGeminiPanes(terminalId),
+      attachedProviderSessionIds(terminalId),
+    );
+    if (sessionId) {
+      attachProviderSessionId(terminalId, sessionId);
+      return;
+    }
+    await delay(sessionDiscoveryDelayMs(attempt) ?? GEMINI_DISCOVERY_POLL_MS);
+  }
+}
+
+/** The other running Gemini panes still looking for their conversation. */
+function otherGeminiPanes(excludeTerminalId: string): GeminiPaneActivity[] {
+  const panes: GeminiPaneActivity[] = [];
+  for (const [terminalId, entry] of terminals) {
+    if (terminalId === excludeTerminalId || entry.session.kind !== "gemini" || entry.session.providerSessionId) continue;
+    const startedAtMs = Date.parse(entry.session.createdAt);
+    panes.push({ spawnedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : 0, submitsMs: entry.geminiSubmitsMs ?? [] });
+  }
+  return panes;
 }
 
 // Grok writes one directory per session under ~/.grok/sessions/<urlencoded-cwd>/<id>,
@@ -1938,7 +2023,7 @@ function stringProperty(value: Record<string, unknown> | null, key: string): str
 }
 
 function isAgentKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok" || kind === "gemini";
 }
 
 function isOpenCodeKind(kind: EmbeddedTerminalKind): boolean {
@@ -1946,7 +2031,7 @@ function isOpenCodeKind(kind: EmbeddedTerminalKind): boolean {
 }
 
 function isSessionDiscoveryKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "claude" || kind === "codex" || kind === "grok" || isOpenCodeKind(kind);
+  return kind === "claude" || kind === "codex" || kind === "grok" || kind === "gemini" || isOpenCodeKind(kind);
 }
 
 function emit(channel: string, payload: unknown): void {

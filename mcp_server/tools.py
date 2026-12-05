@@ -95,7 +95,7 @@ async def context_workspace_list_agent_sessions(
     query: str = "",
     limit: int = 100,
 ) -> dict[str, Any]:
-    """List native Codex, OpenCode, Claude Code, and Hermes sessions for a project."""
+    """List native Codex, OpenCode, Claude Code, Grok, Gemini, and Hermes sessions for a project."""
     return await ContextWorkspaceClient().get(
         "/agents/sessions",
         project_dir=project_dir,
@@ -147,10 +147,11 @@ async def context_workspace_spawn_agent(
     open_workspace: bool = False,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Spawn Codex/OpenCode/Claude/Grok/Hermes as a visible Athena terminal.
+    """Spawn Codex/OpenCode/Claude/Grok/Gemini/Hermes as a visible Athena terminal.
 
     This is the high-level tool Hermes should use when the user asks to start
-    an agent. agent_type accepts codex, opencode, claude, grok, or hermes. It
+    an agent. agent_type accepts codex, opencode, claude, grok, gemini (Google's
+    Antigravity CLI, `agy`), or hermes. It
     routes through Athena's Electron control server, so the
     desktop app must be running. Spawned agents do not receive Hermes memory
     automatically. Use context_mode=\"task\" (default) for a compact task-only
@@ -159,8 +160,8 @@ async def context_workspace_spawn_agent(
     project is not already open in Athena. Set model ONLY when the user
     explicitly asks the agent to run on a specific model; leave it unset to use
     the agent CLI's own default. Pass the flag value the target CLI expects
-    (e.g. \"opus\"/\"sonnet\" for claude, a model id for codex, or
-    \"provider/model\" for opencode and athena).
+    (e.g. \"opus\"/\"sonnet\" for claude, a model id for codex and gemini
+    (`agy models` lists them), or \"provider/model\" for opencode).
     """
     normalized_agent = _terminal_kind_for_agent(agent_type)
     return {
@@ -195,7 +196,7 @@ async def context_workspace_spawn_terminal(
 ) -> dict[str, Any]:
     """Low-level visible terminal spawner using Athena's Electron control server.
 
-    kind accepts shell, hermes, codex, opencode, claude, or grok.
+    kind accepts shell, hermes, codex, opencode, claude, grok, or gemini.
     context_mode accepts: none, task, or curated. Manual/clean launches should
     use none. Set open_workspace=true to add/select the target workspace before
     spawning.
@@ -433,6 +434,9 @@ def _terminal_kind_for_agent(agent_type: str) -> str:
         "grok": "grok",
         "grok-build": "grok",
         "grokbuild": "grok",
+        "gemini": "gemini",
+        "agy": "gemini",
+        "antigravity": "gemini",
     }
     if normalized not in aliases:
         raise ValueError(f"Unsupported agent type: {agent_type}")
@@ -473,7 +477,7 @@ def _normalize_batch_spawn_spec(spec: dict[str, Any]) -> dict[str, Any]:
     title = _string_or_none(spec.get("title"))
     session_label = _string_or_none(spec.get("session_label"))
     context = _string_or_none(spec.get("context")) or _string_or_none(spec.get("context_text"))
-    if session_label is None and kind in {"codex", "opencode", "claude", "grok"}:
+    if session_label is None and kind in {"codex", "opencode", "claude", "grok", "gemini"}:
         session_label = "New"
     return {
         "kind": kind,
@@ -551,6 +555,7 @@ def _title_for_task(kind: str, task: str) -> str:
         "claude": "Claude",
         "hermes": "Hermes",
         "grok": "Grok",
+        "gemini": "Gemini",
     }.get(kind, "Agent")
     first_line = next((line.strip() for line in task.splitlines() if line.strip()), "")
     return f"{prefix}: {first_line[:48]}" if first_line else prefix
