@@ -86,7 +86,7 @@ test("backend discovery is rewritten only when its content changes or it goes mi
     await stopBackend();
     assert.equal(JSON.parse(fs.readFileSync(discoveryPath, "utf8")).updatedAt, first.updatedAt);
 
-    // Another writer removed it (e.g. `athena serve` cleanup): self-heal.
+    // Something else removed it: self-heal.
     fs.rmSync(discoveryPath);
     await stopBackend();
     assert.equal(fs.existsSync(discoveryPath), true);

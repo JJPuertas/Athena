@@ -337,8 +337,8 @@ export function formatBackendExitError(exitSummary: string, stderr: string): str
 }
 
 // The renderer polls health every few seconds; rewrite backend.json only when
-// its content (ignoring the timestamp) changes, or when another writer (such as
-// `athena serve`) replaced or removed it -- detected with a cheap stat.
+// its content (ignoring the timestamp) changes, or when something else replaced
+// or removed it -- detected with a cheap stat.
 function writeBackendDiscovery(): void {
   const discovery = {
     baseUrl: state.baseUrl,

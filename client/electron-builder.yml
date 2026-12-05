@@ -29,12 +29,6 @@ extraResources:
       - "**/*"
       - "!**/__pycache__/**"
       - "!**/*.pyc"
-  - from: ../cli
-    to: cli
-    filter:
-      - "**/*"
-      - "!**/__pycache__/**"
-      - "!**/*.pyc"
   - from: ../scripts
     to: scripts
     filter:

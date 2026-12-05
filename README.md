@@ -468,21 +468,6 @@ Remote panes support terminal and chat view. Both machines need a build with
 remote conversation history for native chat messages; older hosts can still
 stream terminals. Images must already be on the remote machine.
 
-### From the command line
-
-The `athena` CLI drives other machines too, which works well over SSH or from a phone:
-
-```bash
-athena remote machines                         # your computers and whether Athena is ready on each
-athena remote ls                               # terminals on every ready machine
-athena remote spawn surface claude -w '~/src/app' --task "fix the failing test"
-athena remote tail surface:claude --follow
-athena remote say surface:claude "yes, commit it"
-athena remote keys surface:claude --key down --key enter
-```
-
-See `cli/README.md` for every command.
-
 ### Other machines for local tools
 
 Local control API clients (Jarvis, scripts) can work on your other machines

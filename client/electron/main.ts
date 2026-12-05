@@ -23,7 +23,6 @@ import { normalizeExternalUrl } from "./external-links.js";
 import { beginAthenaLaunch, markAthenaCleanExit, pauseTerminalRestore } from "./launch-state.js";
 import { checkDiskSpace, formatBytes, DISK_WARN_BYTES } from "./disk-guard.js";
 import { installManagedAgentSkills } from "./agent-skills.js";
-import { installAthenaCli } from "./athena-cli.js";
 import {
   beginGraphicsLaunch,
   chooseGraphicsMode,
@@ -340,23 +339,13 @@ if (singleInstanceLock) {
     // npm's documented default is used.
     void resolveNpmGlobalPrefix();
     await runDiskPreflight();
-    // The agent skill and the `athena` launcher are machine-wide and belong to the installed app; a copy run from
-    // source must not replace them with its own.
+    // The agent skill is machine-wide and belongs to the installed app; a copy run from source must not replace it
+    // with its own.
     if (!developmentProfile) {
       try {
         installManagedAgentSkills();
       } catch (error) {
         console.error("Failed to install managed agent skills:", error);
-      }
-      try {
-        const cliResult = installAthenaCli();
-        if (cliResult.status === "installed" || cliResult.status === "updated") {
-          console.log(`Athena CLI shim ${cliResult.status} at ${cliResult.targetPath}`);
-        } else if (cliResult.status === "skipped" || cliResult.status === "error" || cliResult.status === "missing-source") {
-          console.warn(`Athena CLI shim ${cliResult.status}: ${cliResult.message ?? ""}`);
-        }
-      } catch (error) {
-        console.error("Failed to install Athena CLI shim:", error);
       }
     }
     installApplicationMenu();
