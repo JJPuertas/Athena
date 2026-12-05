@@ -179,6 +179,29 @@ test("every theme gives Gemini an agent color that reads on its surface and stan
   }
 });
 
+// A pane in Orchestrator mode wears --orchestrator on its frame, title bar and mark: it has to read on the title bar
+// (--surface-2) and the sidebar (--surface-1), and must not pass for the active pane (--accent), a status or an agent.
+test("every theme gives Orchestrator mode a color that reads on its surfaces and stands apart from accent, status and agents", () => {
+  assert.ok(baseBlock().has("--orchestrator"), "tokens.css base is missing --orchestrator");
+  for (const id of themeIds) {
+    if (id !== "classic") assert.ok(themeBlock(id).has("--orchestrator"), `${id} does not define --orchestrator`);
+    const tokens = themeTokens(id);
+    const orchestrator = tokens.get("--orchestrator");
+    for (const surface of ["--surface-1", "--surface-2"]) {
+      const ratio = contrast(orchestrator, tokens.get(surface));
+      assert.ok(ratio >= 4.5, `${id}: --orchestrator on ${surface} is ${ratio.toFixed(2)}`);
+    }
+    for (const token of ["--accent", "--ok", "--warn", "--danger", "--info"]) {
+      const distance = labDistance(orchestrator, tokens.get(token));
+      assert.ok(distance >= 30, `${id}: --orchestrator is ${distance.toFixed(1)} from ${token}`);
+    }
+    for (const agent of ["codex", "claude", "opencode", "hermes", "grok", "gemini", "shell"]) {
+      const distance = labDistance(orchestrator, tokens.get(`--agent-${agent}`));
+      assert.ok(distance >= 25, `${id}: --orchestrator is ${distance.toFixed(1)} from --agent-${agent}`);
+    }
+  }
+});
+
 test("theme preferences parse, resolve and cycle", () => {
   assert.equal(parseThemePreference("system"), "system");
   assert.equal(parseThemePreference("dusk"), "dusk");

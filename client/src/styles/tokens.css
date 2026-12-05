@@ -47,6 +47,11 @@
   --agent-gemini: #7f7aff;
   --agent-shell: #9fb4a8;
 
+  /* Orchestrator mode: the frame, title bar tint, mark and switch of a pane whose agent can open
+     other agents. A hue no accent, status or agent uses in the theme, so the pane is not taken
+     for the active one or for an alert. */
+  --orchestrator: #e85ee8;
+
   /* Terminal ANSI palette */
   --ansi-black: #0c1a14;
   --ansi-red: #d9705e;
@@ -121,6 +126,8 @@
   --warn-soft: color-mix(in srgb, var(--warn) 15%, transparent);
   --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
   --info-soft: color-mix(in srgb, var(--info) 14%, transparent);
+  --orchestrator-soft: color-mix(in srgb, var(--orchestrator) 14%, transparent);
+  --orchestrator-line: color-mix(in srgb, var(--orchestrator) 72%, transparent);
   --hover: color-mix(in srgb, var(--text) 6%, transparent);
   --pressed: color-mix(in srgb, var(--text) 10%, transparent);
   --focus-ring: 0 0 0 var(--focus-width) var(--accent-line);

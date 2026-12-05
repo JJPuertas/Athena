@@ -33,6 +33,7 @@
   --scrim: rgba(0, 0, 0, .7);
   --mark-filter: saturate(.4) brightness(1.4);
   --agent-gemini: #7f7aff;
+  --orchestrator: #e444e4;
 
   --ansi-black: #0a0a10;
   --ansi-red: #f87171;
@@ -89,6 +90,7 @@
   --scrim: rgba(8, 6, 4, .7);
   --mark-filter: saturate(.3) brightness(1.5);
   --agent-gemini: #7f7aff;
+  --orchestrator: #e444e4;
 
   --ansi-black: #16120c;
   --ansi-red: #e5603f;
@@ -152,6 +154,7 @@
   --agent-grok: #d8d8d8;
   --agent-gemini: #d8d8d8;
   --agent-shell: #a8a8a8;
+  --orchestrator: #da44e4;
 
   --ansi-black: #111111;
   --ansi-red: #e06c6c;
@@ -211,6 +214,7 @@
   --agent-grok: #3a3a3a;
   --agent-gemini: #3a3a3a;
   --agent-shell: #6b6b6b;
+  --orchestrator: #a21caf;
 
   --ansi-black: #1a1a1a;
   --ansi-red: #b33a3a;
@@ -270,6 +274,7 @@
   --agent-grok: #4d5361;
   --agent-gemini: #4338ca;
   --agent-shell: #5b6b62;
+  --orchestrator: #a61bb5;
 
   --ansi-black: #2b2b24;
   --ansi-red: #b3462f;
@@ -322,6 +327,7 @@
   --agent-hermes: #bb9af7;
   --agent-grok: #c0caf5;
   --agent-gemini: #f7a1c4;
+  --orchestrator: #e444e4;
 
   --ansi-black: #15161e;
   --ansi-red: #f7768e;
@@ -377,6 +383,7 @@
   --agent-grok: #d8dee9;
   --agent-gemini: #ebcb8b;
   --agent-shell: #9ba5b8;
+  --orchestrator: #ec79ec;
 
   --ansi-black: #3b4252;
   --ansi-red: #bf616a;
@@ -438,6 +445,7 @@
   --agent-hermes: #b4a6f5;
   --agent-grok: #d9cbd8;
   --agent-gemini: #ff7a6b;
+  --orchestrator: #e651e6;
 
   --ansi-black: #1c1622;
   --ansi-red: #f38ba0;
@@ -498,6 +506,7 @@
   --agent-hermes: #d99bff;
   --agent-grok: #d9d1c7;
   --agent-gemini: #ffd75e;
+  --orchestrator: #e651e6;
 
   --ansi-black: #1a1816;
   --ansi-red: #ff6b5e;
@@ -556,6 +565,7 @@
   --agent-hermes: #b78bff;
   --agent-grok: #d8d0f5;
   --agent-gemini: #fff35c;
+  --orchestrator: #8cf04a;
 
   --ansi-black: #1a1430;
   --ansi-red: #ff5c7a;
@@ -613,6 +623,7 @@
   --agent-grok: #93a1a1;
   --agent-gemini: #9a8ff0;
   --agent-shell: #839496;
+  --orchestrator: #ec79ec;
 
   --ansi-black: #073642;
   --ansi-red: #dc322f;
@@ -673,6 +684,7 @@
   --agent-grok: #ffffff;
   --agent-gemini: #8c8cff;
   --agent-shell: #e6e6e6;
+  --orchestrator: #30e8d0;
 
   --ansi-black: #000000;
   --ansi-red: #ff5c5c;
