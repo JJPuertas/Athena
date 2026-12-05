@@ -1116,7 +1116,7 @@ export async function submitEmbeddedTerminalInput(target: string, text: string):
     status: "injecting",
   });
   recordInputRequested({ terminalId: entry.session.id, source: "electron-control", preview: text });
-  const writes = terminalInputWritesForKind(entry.session.kind, text);
+  const writes = terminalInputWritesForKind(entry.session.kind, text, process.platform);
   try {
     recordTerminalInputActivity(entry.session.id);
     terminalAttention.noteInput(entry.session.id);
@@ -1174,7 +1174,7 @@ async function deliverAgentMessage(entry: ManagedTerminal, message: AgentMessage
   try {
     recordTerminalInputActivity(entry.session.id);
     terminalAttention.noteInput(entry.session.id);
-    for (const write of terminalInputWritesForKind(entry.session.kind, envelope)) {
+    for (const write of terminalInputWritesForKind(entry.session.kind, envelope, process.platform)) {
       noteGeminiSubmit(entry, write.data);
       await ptyHost.write(entry.session.id, write.data);
       if (write.delayAfterMs) await delay(write.delayAfterMs);

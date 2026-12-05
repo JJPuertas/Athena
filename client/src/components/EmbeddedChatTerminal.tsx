@@ -19,6 +19,7 @@ import {
   subscribeChatPromptHistory,
   type SentPromptBlock,
   updateChatStreamAnchor,
+  rendererPlatform,
   writePromptSequence,
 } from "../chat-mode";
 import { ChatTranscriptParser, SNAPSHOT_PARSE_CHARS, type ChatBlock } from "../chat-parse";
@@ -494,6 +495,7 @@ async function writePromptToSession(session: EmbeddedTerminalSession, prompt: st
     prompt,
     (data) => desktop.writeEmbeddedTerminal(session.id, data),
     delay,
+    rendererPlatform(),
   );
 }
 

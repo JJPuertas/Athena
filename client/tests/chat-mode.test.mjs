@@ -31,6 +31,14 @@ test("prompt write sequence preserves codex delay before enter", async () => {
   assert.deepEqual(delays, [CODEX_PROMPT_SUBMIT_DELAY_MS]);
 });
 
+test("prompt write sequence gives Codex on Windows the longer delay its paste needs", async () => {
+  const delays = [];
+  await writePromptSequence("codex", "hello", async () => {}, async (ms) => { delays.push(ms); }, "win32");
+
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] > CODEX_PROMPT_SUBMIT_DELAY_MS, `${delays[0]} ms`);
+});
+
 test("failed writes propagate and never submit a partial message", async () => {
   const writes = [];
   await assert.rejects(writePromptSequence("claude", "hello", async (data) => {
