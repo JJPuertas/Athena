@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AlertTriangle, RefreshCw, X } from "lucide-react";
 import type { BackendClient } from "../api";
-import { ClaudeIcon, OpenAIIcon } from "./BrandIcons";
+import { ClaudeIcon, GeminiIcon, OpenAIIcon } from "./BrandIcons";
 import {
   accountLabel,
   accountTitle,
@@ -232,6 +232,7 @@ export function UsageMeters({ client }: { client: BackendClient | null }) {
 function ProviderMark({ provider, size = 12 }: { provider: string; size?: number }) {
   if (provider === "claude") return <ClaudeIcon size={size} aria-hidden="true" />;
   if (provider === "codex") return <OpenAIIcon size={size} aria-hidden="true" />;
+  if (provider === "gemini") return <GeminiIcon size={size} aria-hidden="true" />;
   return <span className="usageMarkFallback" aria-hidden="true" />;
 }
 

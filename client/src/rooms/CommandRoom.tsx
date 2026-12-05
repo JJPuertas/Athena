@@ -38,6 +38,7 @@ import {
   agentSessionKey,
   formatAbsoluteTime,
   formatRelativeTime,
+  hasChatView,
   matchesSessionQuery,
   paneInstanceNumbers,
   paneStatusLabel,
@@ -103,6 +104,7 @@ const launchOptions: readonly LaunchOption[] = [
   { kind: "codex", label: "Codex", detail: "OpenAI's coding agent" },
   { kind: "opencode", label: "OpenCode", detail: "Open-source coding agent" },
   { kind: "grok", label: "Grok", detail: "The Grok Build CLI" },
+  { kind: "gemini", label: "Gemini", detail: "Google's Antigravity CLI" },
   { kind: "hermes", label: "Hermes", detail: "Long-term memory; can drive Athena over MCP" },
 ];
 
@@ -697,7 +699,7 @@ export function CommandRoom({
                   </div>
                 </div>
                 {displayed && !collapsed && (
-                  interfaceMode === "chat" && session.kind !== "shell"
+                  interfaceMode === "chat" && hasChatView(session.kind)
                     ? terminalViewIds.has(session.id)
                       ? <div className="chatTerminalFallback">
                           <button type="button" className="chatViewReturn" onClick={() => setTerminalViewIds((current) => {

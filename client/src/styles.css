@@ -821,6 +821,7 @@ input[type="range"] { accent-color: var(--accent); }
 .agentGlyph.opencode, .providerBadge.opencode { --agent-color: var(--agent-opencode); }
 .agentGlyph.hermes, .providerBadge.hermes { --agent-color: var(--agent-hermes); }
 .agentGlyph.grok, .providerBadge.grok { --agent-color: var(--agent-grok); }
+.agentGlyph.gemini, .providerBadge.gemini { --agent-color: var(--agent-gemini); }
 .agentGlyph.shell, .providerBadge.shell { --agent-color: var(--agent-shell); }
 .providerBadge {
   --agent-color: var(--agent-shell);

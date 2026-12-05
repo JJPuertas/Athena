@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { TerminalSquare } from "lucide-react";
 import type { EmbeddedTerminalKind } from "../electron";
-import { ClaudeIcon, GrokIcon, HermesIcon, OpenAIIcon, OpenCodeIcon } from "./BrandIcons";
+import { ClaudeIcon, GeminiIcon, GrokIcon, HermesIcon, OpenAIIcon, OpenCodeIcon } from "./BrandIcons";
 
 export function agentIcon(kind: EmbeddedTerminalKind, size = 14): ReactNode {
   switch (kind) {
@@ -10,6 +10,7 @@ export function agentIcon(kind: EmbeddedTerminalKind, size = 14): ReactNode {
     case "opencode": return <OpenCodeIcon size={size} />;
     case "hermes": return <HermesIcon size={size} />;
     case "grok": return <GrokIcon size={size} />;
+    case "gemini": return <GeminiIcon size={size} />;
     default: return <TerminalSquare size={size} />;
   }
 }

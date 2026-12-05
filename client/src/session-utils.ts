@@ -104,6 +104,12 @@ export function terminalGridTitles(kind: EmbeddedTerminalKind): string[] {
   return ["Shell"];
 }
 
+// The chat view shows the agent's native messages; Athena reads none for plain shells or Gemini (agy's
+// conversation databases are undocumented), so their panes stay terminals in chat mode.
+export function hasChatView(kind: EmbeddedTerminalKind): boolean {
+  return kind !== "shell" && kind !== "gemini";
+}
+
 export function providerLabel(provider: AgentSession["provider"]): string {
   if (provider === "hermes") return "Hermes";
   if (provider === "opencode") return "OpenCode";
