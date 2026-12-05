@@ -52,6 +52,56 @@ export function hasMissingSavedRestoreIdentity(
   return Boolean(savedResumeSessionId(entry) && !resolvedResumeSessionId);
 }
 
+export type RestoreSessionLookups = {
+  /** Whether the provider still has a saved session; omitted for kinds whose saved ids are used as they are. */
+  sessionExists?: (sessionId: string) => Promise<boolean>;
+  /** The provider session created for the entry, by creation time, never one in `exclude`. */
+  discoverSessionId?: (exclude: ReadonlySet<string>) => Promise<string | null>;
+};
+
+// Entries saved before session-id discovery existed for Codex and OpenCode
+// carry no id; theirs is recovered by creation time. Gemini discovers its id
+// while the pane runs, from evidence the pane started the conversation, so a
+// Gemini entry still without one at shutdown had no such conversation: it
+// restarts fresh rather than adopt whatever was created in its folder since.
+const RESTORE_DISCOVERY_KINDS: ReadonlySet<EmbeddedTerminalKind> = new Set(["codex", "opencode"]);
+
+/**
+ * The provider session a saved pane resumes: its saved id while the provider
+ * still has it, else (Codex and OpenCode only) one discovered by creation
+ * time. Discovery never returns an id another entry of the plan saved, nor
+ * one a live pane holds, so two restored panes cannot share a conversation.
+ */
+export async function restoreResumeSessionId(
+  entry: RestorableTerminal,
+  planEntries: readonly RestorableTerminal[],
+  liveSessionIds: ReadonlySet<string>,
+  lookups: RestoreSessionLookups,
+): Promise<string | null> {
+  const saved = savedResumeSessionId(entry);
+  if (saved) return !lookups.sessionExists || await lookups.sessionExists(saved) ? saved : null;
+  if (!RESTORE_DISCOVERY_KINDS.has(entry.kind) || !lookups.discoverSessionId) return null;
+  const exclude = new Set(liveSessionIds);
+  for (const other of planEntries) {
+    const otherId = other.id === entry.id ? null : savedResumeSessionId(other);
+    if (otherId) exclude.add(otherId);
+  }
+  return lookups.discoverSessionId(exclude);
+}
+
+/**
+ * Whether discovery may bind `sessionId` to a pane now: the pane is still
+ * running without one, and no other pane bound it first. A probe can finish
+ * after the pane stopped, or after a neighbour claimed the same session.
+ */
+export function canBindDiscoveredSession(
+  session: { status: string; providerSessionId: string | null },
+  sessionId: string,
+  boundElsewhere: ReadonlySet<string>,
+): boolean {
+  return session.status === "running" && !session.providerSessionId && !boundElsewhere.has(sessionId);
+}
+
 export function shouldConfirmEmbeddedTerminalRestoreShutdown(
   completedBeforeDeadline: boolean,
   ptyHostShutdownConfirmed: boolean,

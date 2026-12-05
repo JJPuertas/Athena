@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 
 import { readFilePrefix } from "../dist-electron/file-prefix.js";
 import {
+  canBindDiscoveredSession,
   claudeProjectPathCandidates,
   codexDatedSessionDirectories,
   codexDiscoveryFiles,
@@ -21,6 +22,7 @@ import {
   openCodeSessionCandidates,
   openCodeSessionExists,
   openCodeSessionIdForWorkspace,
+  restoreResumeSessionId,
   savedResumeSessionId,
   selectDiscoveredSessionId,
   selectEmbeddedTerminalRestoreEntries,
@@ -91,6 +93,60 @@ test("restore uses provider session id when resume session id is missing", () =>
     savedResumeSessionId(entry("codex-resume", "codex", "/home/dev/project", { providerSessionId: "provider-session", resumeSessionId: "resume-session" })),
     "resume-session",
   );
+});
+
+// A provider session store with sessions created in this order; discovery returns the first one not excluded.
+function discoverFrom(...sessionIds) {
+  const calls = [];
+  return {
+    calls,
+    discoverSessionId: async (exclude) => {
+      calls.push([...exclude].sort());
+      return sessionIds.find((sessionId) => !exclude.has(sessionId)) ?? null;
+    },
+  };
+}
+
+test("restore never discovers an id another entry of the plan saved", async () => {
+  for (const kind of ["codex", "opencode"]) {
+    const unsaved = entry("unsaved", kind);
+    const saved = entry("saved", kind, "/home/dev/project", { resumeSessionId: "session-x" });
+    const plan = [unsaved, saved];
+    const store = discoverFrom("session-x", "session-y");
+    const exists = { sessionExists: async () => true };
+
+    assert.equal(await restoreResumeSessionId(unsaved, plan, new Set(), { ...exists, ...store }), "session-y", kind);
+    assert.equal(await restoreResumeSessionId(saved, plan, new Set(), { ...exists, ...store }), "session-x", kind);
+    // Ids of live panes are never discovered either.
+    assert.equal(await restoreResumeSessionId(unsaved, plan, new Set(["session-y"]), { ...exists, ...store }), null, kind);
+    assert.deepEqual(store.calls[0], ["session-x"]);
+  }
+});
+
+test("a Gemini entry saved without an id restarts fresh instead of adopting a later conversation", async () => {
+  // A conversation was created in its folder while Athena was closed.
+  const store = discoverFrom("conv-created-while-closed");
+  const unsaved = entry("gemini-unsaved", "gemini");
+  assert.equal(await restoreResumeSessionId(unsaved, [unsaved], new Set(), store), null);
+  assert.deepEqual(store.calls, []);
+});
+
+test("a saved id is resumed only while the provider still has it", async () => {
+  const saved = entry("gemini-saved", "gemini", "/home/dev/project", { providerSessionId: "conv-1" });
+  assert.equal(await restoreResumeSessionId(saved, [saved], new Set(), { sessionExists: async (id) => id === "conv-1" }), "conv-1");
+  assert.equal(await restoreResumeSessionId(saved, [saved], new Set(), { sessionExists: async () => false }), null);
+  // Kinds whose saved ids are trusted as they are.
+  const grok = entry("grok-saved", "grok", "/home/dev/project", { providerSessionId: "g-1" });
+  assert.equal(await restoreResumeSessionId(grok, [grok], new Set(), {}), "g-1");
+});
+
+test("a discovered id is bound only to a running pane without one, and only once", () => {
+  const running = { status: "running", providerSessionId: null };
+  assert.equal(canBindDiscoveredSession(running, "s-1", new Set()), true);
+  assert.equal(canBindDiscoveredSession(running, "s-1", new Set(["s-1"])), false, "another pane bound it first");
+  assert.equal(canBindDiscoveredSession({ status: "failed", providerSessionId: null }, "s-1", new Set()), false);
+  assert.equal(canBindDiscoveredSession({ status: "exited", providerSessionId: null }, "s-1", new Set()), false);
+  assert.equal(canBindDiscoveredSession({ status: "running", providerSessionId: "s-0" }, "s-1", new Set()), false);
 });
 
 test("one missing saved identity is deferred without blocking independent restore entries", () => {
