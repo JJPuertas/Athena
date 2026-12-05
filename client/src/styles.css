@@ -347,73 +347,97 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
 }
 .athenaMark.small { width: 26px; height: 26px; border-radius: var(--radius); }
 
-/* ── WORKSPACE TABS ───────────────────────────────────────────────────────── */
-.workspaceTabs {
-  min-height: 40px;
-  padding: 4px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--surface-1) 88%, transparent);
-}
-.workspaceTabList {
+/* ── APP BODY: SIDEBAR + ROOM ─────────────────────────────────────────────── */
+.appBody {
+  --sidebar-w: 232px;
   min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+}
+.appBody > .workspaceSurface { min-width: 0; }
+
+/* ── WORKSPACE SIDEBAR ────────────────────────────────────────────────────── */
+.workspaceSidebar {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-sunken) 55%, var(--surface-1));
+}
+.sidebarTop {
+  flex: 0 0 auto;
+  padding: var(--space-3) var(--space-3) var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.sidebarProjects,
+.sidebarWorkspaceRow {
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  transition: background-color var(--dur-1) ease, color var(--dur-1) ease;
+}
+.sidebarProjects {
+  width: 100%;
+  height: calc(var(--control-h) + 2px);
+  padding: 0 var(--space-3);
   display: flex;
   align-items: center;
-  gap: 4px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  scroll-behavior: smooth;
+  gap: 10px;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-sm);
+  font-weight: var(--weight-strong);
+  text-align: left;
 }
-.workspaceTabList::-webkit-scrollbar { display: none; }
-.workspaceTab {
-  position: relative;
-  flex: 0 0 auto;
-  max-width: 230px;
-  height: 32px;
+.sidebarProjects svg { flex: 0 0 auto; }
+.sidebarProjects:hover,
+.sidebarWorkspaceRow:hover { background: var(--hover); color: var(--text); }
+.sidebarProjects:focus-visible,
+.sidebarWorkspaceMain:focus-visible,
+.sidebarSession:focus-visible { outline-offset: -2px; }
+/* The current place, as in the Settings section nav. */
+.sidebarProjects.active,
+.sidebarWorkspace.active > .sidebarWorkspaceRow {
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.sidebarProjects.active svg { color: var(--accent); }
+
+.sidebarWorkspaceList {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+.sidebarWorkspace { min-width: 0; }
+.sidebarWorkspaceRow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--text-muted);
-  transition: background-color var(--dur-1) ease, border-color var(--dur-1) ease, color var(--dur-1) ease;
 }
-.workspaceTab:hover { background: var(--hover); color: var(--text-2); }
-.workspaceTab.active {
-  border-color: var(--border-strong);
-  background: var(--surface-3);
-  color: var(--text);
-  box-shadow: var(--shadow-sm);
-}
-.workspaceTab.active::after {
-  content: "";
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: -1px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--accent);
-}
-.workspaceTab > button:first-child {
+.sidebarWorkspaceMain {
   min-width: 0;
-  height: 100%;
-  padding: 0 4px 0 10px;
+  height: calc(var(--control-h) + 2px);
+  padding: 0 4px 0 var(--space-3);
   display: flex;
   align-items: center;
   gap: 8px;
   border: 0;
+  border-radius: var(--radius);
   background: transparent;
   color: inherit;
   text-align: left;
 }
-.workspaceTabName {
+.sidebarWorkspaceName {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   font-size: var(--fs-sm);
@@ -421,8 +445,113 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.workspaceTab.active .workspaceTabName { font-weight: var(--weight-strong); }
-.workspaceTabCount {
+.sidebarWorkspace.active .sidebarWorkspaceName { font-weight: var(--weight-strong); }
+/* A badge that would squeeze the name drops under it, so the name keeps the row. */
+.sidebarWorkspace.hasAttention .sidebarWorkspaceMain {
+  height: auto;
+  min-height: calc(var(--control-h) + 2px);
+  padding-top: 4px;
+  padding-bottom: 4px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.sidebarWorkspace.hasAttention .sidebarWorkspaceName { max-width: 100%; }
+.sidebarWorkspaceClose {
+  width: 22px;
+  height: 22px;
+  margin-right: 5px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-faint);
+  opacity: 0;
+  transition: opacity var(--dur-1) ease, background-color var(--dur-1) ease, color var(--dur-1) ease;
+}
+.sidebarWorkspaceRow:hover .sidebarWorkspaceClose,
+.sidebarWorkspace.active .sidebarWorkspaceClose,
+.sidebarWorkspaceClose:focus-visible { opacity: 1; }
+.sidebarWorkspaceClose:hover { background: var(--pressed); color: var(--text); }
+
+/* Running panes under their workspace, on a thin guide line. */
+.sidebarSessions {
+  margin: 2px 0 6px calc(var(--space-3) + 2px);
+  padding: 0 0 0 var(--space-2);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  border-left: 1px solid var(--border);
+  list-style: none;
+}
+.sidebarSession {
+  width: 100%;
+  min-width: 0;
+  height: calc(var(--control-h) - 4px);
+  padding: 0 var(--space-2);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  transition: background-color var(--dur-1) ease, color var(--dur-1) ease;
+}
+.sidebarSession:hover { background: var(--hover); color: var(--text); }
+.sidebarSessionTitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebarSessionAttention {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-pill);
+  background: var(--info);
+}
+.sidebarSessionAttention.action { background: var(--warn); }
+.sidebarEmpty {
+  padding: var(--space-3);
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.sidebarActions {
+  flex: 0 0 auto;
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  gap: 2px;
+  border-top: 1px solid var(--border);
+}
+.sidebarAction {
+  flex: 1 1 0;
+  min-width: 0;
+  height: var(--control-h);
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--weight-strong);
+  white-space: nowrap;
+}
+.sidebarAction:hover { background: var(--hover); color: var(--text); }
+
+/* Running count and attention badge: sidebar rows and project cards. */
+.workspaceRunCount {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
@@ -435,8 +564,9 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   font-size: var(--fs-2xs);
   font-weight: var(--weight-strong);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.workspaceTabCount.live { background: var(--ok-soft); color: var(--ok); }
+.workspaceRunCount.live { background: var(--ok-soft); color: var(--ok); }
 .workspaceAttentionBadge {
   height: 18px;
   padding: 0 7px;
@@ -465,54 +595,157 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   color: var(--warn);
   animation: athenaRing 1.8s ease-out 3;
 }
-.workspaceTabClose {
-  width: 22px;
-  height: 22px;
-  margin-right: 5px;
+
+/* ── PROJECTS SCREEN ──────────────────────────────────────────────────────── */
+.projectsScreen {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--app-backdrop);
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+.projectsInner {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-6) calc(var(--space-6) * 2);
+}
+.projectsHeader {
+  margin-bottom: var(--space-5);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+.projectsHeading { min-width: 0; }
+.projectsHeading h2 {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: var(--fs-2xl);
+  font-weight: var(--weight-heading);
+  letter-spacing: var(--heading-tracking);
+  line-height: 1.2;
+}
+.projectsHeading p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+}
+.projectsActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.projectsGrid {
+  margin: 0;
   padding: 0;
   display: grid;
-  place-items: center;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--space-3);
+  list-style: none;
+}
+.projectCard {
+  position: relative;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-1) ease, box-shadow var(--dur-2) ease;
+}
+.projectCard:hover,
+.projectCard:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+}
+.projectCardMain {
+  width: 100%;
+  min-width: 0;
+  padding: 14px 14px 12px;
+  display: grid;
+  gap: 3px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: inherit;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text);
+  text-align: left;
+}
+.projectCardMain:hover { background: var(--hover); }
+.projectCardMain:focus-visible { outline-offset: -2px; }
+.projectCardName,
+.projectCardPath,
+.projectCardTime {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Clear of the "more actions" button in the corner. */
+.projectCardName {
+  padding-right: 26px;
+  font-size: var(--fs-lg);
+  font-weight: var(--weight-strong);
+}
+/* Right-to-left so a long path is cut at its start and keeps the folder name. */
+.projectCardPath {
+  direction: rtl;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  text-align: left;
+}
+.projectCardMeta {
+  min-height: 18px;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+.projectCardMore {
+  position: absolute;
+  top: 8px;
+  right: 8px;
   opacity: 0;
   transition: opacity var(--dur-1) ease, background-color var(--dur-1) ease, color var(--dur-1) ease;
 }
-.workspaceTab:hover .workspaceTabClose,
-.workspaceTab.active .workspaceTabClose,
-.workspaceTabClose:focus-visible { opacity: 1; }
-.workspaceTabClose:hover { background: var(--pressed); color: var(--text); }
-.workspaceTabActions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding-left: var(--space-2);
-  border-left: 1px solid var(--border);
+.projectCard:hover .projectCardMore,
+.projectCard:focus-within .projectCardMore { opacity: 1; }
+.projectsEmpty {
+  padding: calc(var(--space-6) * 2) var(--space-5);
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--surface-1) 70%, transparent);
+  text-align: center;
 }
-.workspaceAddButton {
-  height: 30px;
-  padding: 0 10px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  border-radius: var(--radius);
-  background: transparent;
+.projectsEmpty h3 {
+  margin: var(--space-3) 0 0;
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: var(--fs-xl);
+  font-weight: var(--weight-heading);
+  letter-spacing: var(--heading-tracking);
+}
+.projectsEmpty p {
+  max-width: 440px;
+  margin: 0;
   color: var(--text-muted);
-  font-size: var(--fs-xs);
-  font-weight: var(--weight-strong);
-  white-space: nowrap;
+  font-size: var(--fs-md);
+  line-height: 1.55;
 }
-.workspaceAddButton:hover { background: var(--hover); color: var(--text); }
-.workspaceTabEmpty {
-  padding: 0 var(--space-3);
-  color: var(--text-muted);
-  font-size: var(--fs-sm);
-}
-.commandSurface .workspaceTabs {
-  margin: var(--space-2) var(--space-2) 0;
-  flex: 0 0 auto;
+.projectsEmptyActions {
+  margin-top: var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
 }
 
 /* ── NOTICE BAR ───────────────────────────────────────────────────────────── */
