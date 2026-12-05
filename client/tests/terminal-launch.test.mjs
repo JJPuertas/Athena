@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  AGENT_EFFORTS,
   agentConfig,
   classifyAgentProcess,
+  isAgentEffort,
   launchCommand,
   launchHermesPowerShellCommand,
   launchPowerShellCommand,
@@ -398,6 +400,80 @@ test("PowerShell builders splice an explicit model array, empty by default", () 
   assert.match(opencode, /\$agentArgs = \$modelArgs \+ @\(\$workspace\)/);
 });
 
+test("the five effort levels are the only valid ones", () => {
+  assert.deepEqual(AGENT_EFFORTS, ["low", "medium", "high", "xhigh", "max"]);
+  for (const level of AGENT_EFFORTS) assert.equal(isAgentEffort(level), true, level);
+  for (const invalid of ["HIGH", "minimal", "", null, "high "]) assert.equal(isAgentEffort(invalid), false, String(invalid));
+});
+
+test("bash launches pass an effort to Claude and Gemini as --effort and to Codex as a quoted TOML override", () => {
+  const ws = "/home/dev/project";
+  assert.match(launchCommand("claude", ws, "/tmp/p.md", null, null, "opus", "high"),
+    /claude --model 'opus' --effort 'high' "\$\(cat '\/tmp\/p\.md'\)"/);
+  assert.match(launchCommand("gemini", ws, "/tmp/p.md", null, null, "gemini-4-neon-high", "xhigh"),
+    /agy --model 'gemini-4-neon-high' --effort 'xhigh' --prompt-interactive "\$\(cat '\/tmp\/p\.md'\)"/);
+  assert.ok(launchCommand("codex", ws, "/tmp/p.md", null, null, "gpt-x", "low").includes(
+    `codex -c shell_environment_policy.inherit=all --model 'gpt-x' -c 'model_reasoning_effort="low"' --cd '/home/dev/project' -- "$(cat '/tmp/p.md')"`));
+  // An effort with the agent's default model.
+  assert.ok(launchCommand("codex", ws, null, null, null, null, "max").includes(
+    `codex -c shell_environment_policy.inherit=all -c 'model_reasoning_effort="max"' --cd '/home/dev/project'`));
+  assert.match(launchCommand("claude", ws, null, null, null, null, "low"), /claude --effort 'low'(;|$)/);
+});
+
+test("bash resumes take a model and an effort, kept away from Claude's variadic MCP flag", () => {
+  const ws = "/home/dev/project";
+  assert.ok(launchResumeCommand("claude", ws, "s-1", { configPath: "/tmp/m.json" }, "opus", "high").includes(
+    "claude --model 'opus' --effort 'high' --mcp-config '/tmp/m.json' --resume 's-1'"));
+  assert.ok(launchResumeCommand("gemini", ws, "c-1", null, "gemini-4-neon-low", "low").includes(
+    "agy --model 'gemini-4-neon-low' --effort 'low' --conversation 'c-1'"));
+  assert.ok(launchResumeCommand("codex", ws, "r-1", null, "gpt-x", "xhigh").includes(
+    `codex -c shell_environment_policy.inherit=all resume --model 'gpt-x' -c 'model_reasoning_effort="xhigh"' --cd '/home/dev/project' 'r-1'`));
+  assert.ok(launchResumeCommand("codex", ws, "r-1", null, null, null).includes(
+    "codex -c shell_environment_policy.inherit=all resume --cd '/home/dev/project' 'r-1'"));
+});
+
+test("PowerShell launches add the effort to the spliced model array", () => {
+  const claude = launchPowerShellCommand("claude", "C:\ws", null, null, null, "opus", "powershell.exe", "high");
+  assert.ok(claude.includes("$modelArgs = @('--model', 'opus', '--effort', 'high')"));
+  const gemini = launchPowerShellCommand("gemini", "C:\ws", null, null, null, null, "pwsh.exe", "low");
+  assert.ok(gemini.includes("$modelArgs = @('--effort', 'low')"));
+  const codex = launchPowerShellCommand("codex", "C:\ws", "C:\tmp\p.md", null, null, "gpt-x", "powershell.exe", "max");
+  assert.ok(codex.includes(`$modelArgs = @('--model', 'gpt-x', '-c', 'model_reasoning_effort="max"')`));
+  assert.ok(codex.includes("$mcpConfigArgs + $modelArgs + @('--cd', $workspace, '--', $prompt)"));
+});
+
+test("PowerShell resumes take a model and an effort; Codex gets them after resume", () => {
+  const codex = launchResumePowerShellCommand("codex", "C:\ws", "r-1", null, "powershell.exe", "gpt-x", "high");
+  assert.ok(codex.includes(`$modelArgs = @('--model', 'gpt-x', '-c', 'model_reasoning_effort="high"')`));
+  assert.ok(codex.includes("$mcpConfigArgs + @('resume') + $modelArgs + @('--cd', $workspace, $sessionId)"));
+  const claude = launchResumePowerShellCommand("claude", "C:\ws", "s-1", { configPath: "C:\tmp\m.json" }, "pwsh.exe", "opus", "xhigh");
+  assert.ok(claude.includes("$modelArgs = @('--model', 'opus', '--effort', 'xhigh')"));
+  assert.ok(claude.includes("$agentArgs = @() + $modelArgs; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId)"));
+  const gemini = launchResumePowerShellCommand("gemini", "C:\ws", "c-1", null, "pwsh.exe", "gemini-4-neon-low", "low");
+  assert.ok(gemini.includes("$agentArgs = $modelArgs + @('--conversation', $sessionId)"));
+});
+
+test("an effort changes nothing for agents that take none, and a launch without one is unchanged", () => {
+  for (const kind of ["opencode", "grok", "hermes", "shell"]) {
+    assert.equal(launchCommand(kind, "/ws", "/tmp/p.md", null, null, "m", "high"), launchCommand(kind, "/ws", "/tmp/p.md", null, null, "m"), kind);
+    assert.equal(launchResumeCommand(kind === "shell" ? "codex" : kind, "/ws", "r", null), launchResumeCommand(kind === "shell" ? "codex" : kind, "/ws", "r", null, null, null), kind);
+  }
+  for (const kind of ["opencode", "grok"]) {
+    assert.equal(launchPowerShellCommand(kind, "C:\ws", null, null, null, "m", "pwsh.exe", "high"), launchPowerShellCommand(kind, "C:\ws", null, null, null, "m", "pwsh.exe"), kind);
+    assert.equal(launchResumePowerShellCommand(kind, "C:\ws", "r", null, "pwsh.exe", "m", "high"), launchResumePowerShellCommand(kind, "C:\ws", "r", null, "pwsh.exe"), kind);
+  }
+});
+
+test("terminalLaunch applies a model to a resume only together with an effort", () => {
+  const command = (launch) => launch.args.at(-1);
+  // Callers that resume with a model but no effort keep today's resume command.
+  assert.equal(command(terminalLaunch("claude", "/ws", null, "s-1", null, null, "opus")), command(terminalLaunch("claude", "/ws", null, "s-1")));
+  const withEffort = command(terminalLaunch("claude", "/ws", null, "s-1", null, null, "opus", "high"));
+  assert.match(withEffort, /opus/);
+  assert.match(withEffort, /high/);
+  assert.match(withEffort, /s-1/);
+});
+
 test("Hermes PowerShell builder launches native hermes without WSL", () => {
   const resume = launchHermesPowerShellCommand("C:\\ws", "h-1");
   // The native Windows Hermes build is invoked directly; no WSL bridge remains.
@@ -412,4 +488,13 @@ test("Hermes PowerShell builder launches native hermes without WSL", () => {
   assert.doesNotMatch(fresh, /wsl/i);
   assert.doesNotMatch(fresh, /--resume/);
   assert.match(fresh, /& hermes$/);
+});
+
+test("a hostile model value stays quoted in every settings position", () => {
+  const hostile = "-x'; rm -rf ~; echo '";
+  for (const command of [
+    launchCommand("codex", "/ws", null, null, null, hostile, "high"),
+    launchCommand("gemini", "/ws", null, null, null, hostile, "high"),
+    launchResumeCommand("claude", "/ws", "s-1", null, hostile, "high"),
+  ]) assert.ok(command.includes(`--model ${quoteShell(hostile)}`), command);
 });

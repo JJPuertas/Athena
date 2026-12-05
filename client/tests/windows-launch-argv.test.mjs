@@ -126,6 +126,37 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         ["--resume", text],
       ]);
     });
+    await t.test("model and effort reach each agent, fresh and resumed, with Codex's TOML quotes intact", () => {
+      const text = 'revisa el año y "dos palabras"';
+      fs.writeFileSync(prompt, text);
+      assert.deepEqual(receive([
+        launchPowerShellCommand("claude", folder, prompt, null, null, "opus", builderShell, "high"),
+        launchPowerShellCommand("gemini", folder, prompt, null, null, "gemini-4-neon-high", builderShell, "xhigh"),
+        launchPowerShellCommand("codex", folder, prompt, null, null, "gpt-x", builderShell, "max"),
+        launchResumePowerShellCommand("claude", folder, "s-1", null, builderShell, "opus", "low"),
+        launchResumePowerShellCommand("gemini", folder, "c-1", null, builderShell, null, "medium"),
+        launchResumePowerShellCommand("codex", folder, "r-1", null, builderShell, "gpt-x", "xhigh"),
+      ]), [
+        ["--model", "opus", "--effort", "high", text],
+        ["--model", "gemini-4-neon-high", "--effort", "xhigh", "--prompt-interactive", text],
+        ["-c", "shell_environment_policy.inherit=all", "--model", "gpt-x", "-c", 'model_reasoning_effort="max"', "--cd", folder, "--", text],
+        ["--model", "opus", "--effort", "low", "--resume", "s-1"],
+        ["--effort", "medium", "--conversation", "c-1"],
+        ["-c", "shell_environment_policy.inherit=all", "resume", "--model", "gpt-x", "-c", 'model_reasoning_effort="xhigh"', "--cd", folder, "r-1"],
+      ]);
+    });
+    await t.test("Codex's quoted effort override survives a custom PowerShell launcher", () => {
+      const wrapper = path.join(folder, "custom-effort.ps1");
+      fs.writeFileSync(wrapper, `& "$PSScriptRoot/${path.basename(sink)}" custom $args\n`);
+      const alias = `Set-Alias codex ${quotePowerShell(wrapper)}`;
+      assert.deepEqual(receive([
+        `${alias}; ${launchPowerShellCommand("codex", folder, null, null, null, null, builderShell, "high")}`,
+        `${alias}; ${launchResumePowerShellCommand("codex", folder, "r-1", null, builderShell, "gpt-x", "low")}`,
+      ]), [
+        ["custom", "-c", "shell_environment_policy.inherit=all", "-c", 'model_reasoning_effort="high"', "--cd", folder],
+        ["custom", "-c", "shell_environment_policy.inherit=all", "resume", "--model", "gpt-x", "-c", 'model_reasoning_effort="low"', "--cd", folder, "r-1"],
+      ]);
+    });
     await t.test("local npm installation", () => {
       const bin = path.join(folder, "node_modules", ".bin");
       fs.mkdirSync(bin);
