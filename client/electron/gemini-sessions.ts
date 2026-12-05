@@ -5,16 +5,18 @@
 //     undocumented, never read here). agy creates it with the conversation's
 //     first message, not when it starts, so its creation time marks when the
 //     conversation began.
-//   - conversation_summaries.db: agy's own index, table conversation_summaries,
-//     one row per conversation with its title, workspace_uris (a JSON array of
-//     file URIs) and times. agy does not write the row when the conversation
-//     starts: its logs show rows missing while the session that created them
-//     was still running, restored by the next agy start.
+//   - conversation_summaries.db: agy's own index. Table conversation_summaries
+//     has one row per conversation with its title, workspace_uris (a JSON array
+//     of file URIs) and times; its search index (conversations_fts) keeps the
+//     conversation's text, chunk 0 starting with its first message. agy 1.5.25
+//     writes both while the session runs, though not at the very first moment;
+//     older versions left rows to the next agy start.
 //   - history.jsonl: one line per prompt typed in interactive mode
 //     ({display, timestamp, workspace, conversationId?, type?}). The prompt that
 //     starts a conversation is logged a few milliseconds before the conversation
-//     exists, so it carries no conversationId; later prompts do. Print mode
-//     (`agy -p`) logs nothing here.
+//     exists, so it carries no conversationId; later prompts do. Neither print
+//     mode (`agy -p`) nor a launch prompt (`--prompt-interactive`) logs anything
+//     here.
 //
 // agy cannot be told a conversation id at launch, so a new pane finds its own
 // from these files. It takes one only with evidence that it started it (see
@@ -45,10 +47,8 @@ export const GEMINI_FIRST_PROMPT_MATCH_MS = 250;
 export const GEMINI_SUBMIT_MATCH_AFTER_MS = 5_000;
 /** An Enter this close before the creation outweighs looser evidence from other panes. */
 export const GEMINI_SUBMIT_DECISIVE_MS = 250;
-/** Clock slack: Athena timestamps an Enter just before writing it, so agy acts after it. */
+/** Clock slack: Athena timestamps an Enter (and a pane's opening) just before agy can act on it. */
 export const GEMINI_SUBMIT_SLACK_MS = 20;
-/** A pane launched with a task prompt starts its conversation within this long of opening. */
-export const GEMINI_LAUNCH_WINDOW_MS = 60_000;
 
 const SUMMARY_COLUMNS = "conversation_id, title, workspace_uris, last_modified_time, last_user_input_time";
 const MAX_SUMMARY_ROWS = 1000;
@@ -135,6 +135,53 @@ export async function readGeminiSummaries(
     });
   }
   return summaries;
+}
+
+// agy's search index keeps each conversation's text in chunks; chunk 0's
+// user_body starts with the conversation's first message. The FTS5 table is
+// read first; its content table (c0 = conversation_id, c1 = chunk_index,
+// c13 = user_body) answers when FTS5 is unavailable to this SQLite build.
+const FIRST_MESSAGE_QUERIES = [
+  (marks: string) => `select conversation_id, user_body from conversations_fts where conversation_id in (${marks}) and cast(chunk_index as integer) = 0`,
+  (marks: string) => `select c0, c13 from conversations_fts_content where c0 in (${marks}) and cast(c1 as integer) = 0`,
+];
+
+/**
+ * The first message agy stored for each of `ids` (text from chunk 0 of the
+ * search index: the first message, possibly followed by more). Missing while
+ * agy has not indexed the conversation; a database without those tables, or
+ * one that cannot be read, yields nothing.
+ */
+export async function readGeminiFirstMessages(
+  cliHome: string,
+  ids: readonly string[],
+  queryDatabase: QueryDatabase = querySqlite,
+): Promise<Map<string, string>> {
+  const messages = new Map<string, string>();
+  const dbPath = path.join(cliHome, "conversation_summaries.db");
+  if (ids.length === 0 || !fs.existsSync(dbPath)) return messages;
+  const marks = ids.map(() => "?").join(", ");
+  for (const query of FIRST_MESSAGE_QUERIES) {
+    for (const row of await queryDatabase(dbPath, query(marks), [...ids])) {
+      if (typeof row[0] === "string" && typeof row[1] === "string" && !messages.has(row[0])) messages.set(row[0], row[1]);
+    }
+    if (messages.size > 0) break;
+  }
+  return messages;
+}
+
+// Only ASCII letters and digits, lowercased: what survives the way a launch
+// prompt reaches agy today (Windows PowerShell 5.1 decodes the UTF-8 prompt
+// file as ANSI, so "más" arrives as "mÃ¡s", and escapes quotes and
+// backslashes), and line endings.
+function launchPromptKey(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+/** Whether the first message agy stored starts with the prompt Athena gave a pane, in launchPromptKey's terms. */
+export function geminiLaunchPromptMatches(launchPrompt: string, firstMessage: string): boolean {
+  const prompt = launchPromptKey(launchPrompt);
+  return prompt.length > 0 && launchPromptKey(firstMessage).startsWith(prompt);
 }
 
 /** The folders in a workspace_uris value (a JSON array of file URIs). */
@@ -229,14 +276,18 @@ export type GeminiPane = {
   /** Already has a conversation. */
   bound: boolean;
   spawnedAtMs: number;
-  /** Started agy with a task or context prompt, which starts a conversation on its own. */
-  launchedWithPrompt: boolean;
+  /** The prompt Athena launched agy with (a task or context), kept at launch: it starts the pane's first conversation. */
+  launchPrompt: string | null;
   /** When Enter was sent to it (see noteGeminiSubmit in embedded-terminal.ts). */
   submitsMs: readonly number[];
 };
 
-/** inWorkspace: whether the conversation is in the pane's folder, null while neither agy's index nor history says. */
-export type GeminiCandidate = SessionFileCandidate & { inWorkspace: boolean | null };
+export type GeminiCandidate = SessionFileCandidate & {
+  /** Whether the conversation is in the pane's folder; null while neither agy's index nor history says. */
+  inWorkspace: boolean | null;
+  /** Its first message as agy's index stores it; null while not stored (or not looked up: no pane had a task). */
+  firstMessage: string | null;
+};
 
 /** unresolved: some conversation could still turn out to be the pane's, so the next probe must look again. */
 export type GeminiSelection = { sessionId: string | null; unresolved: boolean };
@@ -251,31 +302,57 @@ export function geminiCompetitors(panes: readonly GeminiPane[], self: GeminiPane
 }
 
 const AMBIGUOUS = Symbol("ambiguous");
+const UNDECIDED = Symbol("undecided");
+
+type Evidence = {
+  /** For a pane launched with a prompt: whether the conversation's first message is that prompt ("unknown" until agy stores it). */
+  text: "match" | "unknown" | "none";
+  /** Time from the closest Enter sent to the pane before the conversation was created; Infinity without one. */
+  enterLag: number;
+};
+
+function evidenceOf(pane: GeminiPane, candidate: GeminiCandidate): Evidence {
+  let text: Evidence["text"] = "none";
+  if (pane.launchPrompt && candidate.createdMs >= pane.spawnedAtMs - GEMINI_SUBMIT_SLACK_MS) {
+    if (candidate.firstMessage === null) text = "unknown";
+    else if (geminiLaunchPromptMatches(pane.launchPrompt, candidate.firstMessage)) text = "match";
+  }
+  let enterLag = Number.POSITIVE_INFINITY;
+  for (const submittedMs of pane.submitsMs) {
+    const lag = candidate.createdMs - submittedMs;
+    if (lag >= -GEMINI_SUBMIT_SLACK_MS && lag <= GEMINI_SUBMIT_MATCH_AFTER_MS) enterLag = Math.min(enterLag, Math.abs(lag));
+  }
+  return { text, enterLag };
+}
+
+function couldHaveStarted(evidence: Evidence): boolean {
+  return evidence.text !== "none" || Number.isFinite(evidence.enterLag);
+}
 
 /**
- * The pane that started a conversation created at `createdMs`, judged only on
- * evidence: an Enter sent to the pane shortly before, or the pane's launch
- * prompt shortly after it opened. A pane with neither cannot have started it.
- * One pane with evidence owns it; among several, an Enter right before the
- * creation decides if only one pane has one; otherwise nobody can tell.
+ * The pane that started `candidate`, judged only on evidence. A pane launched
+ * with a prompt started the conversation whose first message is that prompt;
+ * that settles it unless two panes were given the same prompt. While agy has
+ * not stored the first message, a pane launched with a prompt might still be
+ * the one, so nothing is decided. Otherwise an Enter sent to a pane shortly
+ * before the creation is the evidence: one such pane owns it, and among
+ * several, an Enter right before it decides if only one pane has one. A pane
+ * with no evidence cannot have started it; when nobody can tell, nobody owns it.
  */
-function conversationOwner(createdMs: number, panes: readonly GeminiPane[]): GeminiPane | null | typeof AMBIGUOUS {
-  const claimants: GeminiPane[] = [];
-  const decisive: GeminiPane[] = [];
-  for (const candidatePane of panes) {
-    let closestLag = Number.POSITIVE_INFINITY;
-    for (const submittedMs of candidatePane.submitsMs) {
-      const lag = createdMs - submittedMs;
-      if (lag >= -GEMINI_SUBMIT_SLACK_MS && lag <= GEMINI_SUBMIT_MATCH_AFTER_MS) closestLag = Math.min(closestLag, Math.abs(lag));
-    }
-    const sinceLaunch = createdMs - candidatePane.spawnedAtMs;
-    const launched = candidatePane.launchedWithPrompt && sinceLaunch >= 0 && sinceLaunch <= GEMINI_LAUNCH_WINDOW_MS;
-    if (Number.isFinite(closestLag) || launched) claimants.push(candidatePane);
-    if (closestLag <= GEMINI_SUBMIT_DECISIVE_MS) decisive.push(candidatePane);
-  }
-  if (claimants.length === 0) return null;
-  if (claimants.length === 1) return claimants[0];
-  return decisive.length === 1 ? decisive[0] : AMBIGUOUS;
+function conversationOwner(
+  candidate: GeminiCandidate,
+  panes: readonly GeminiPane[],
+): GeminiPane | null | typeof AMBIGUOUS | typeof UNDECIDED {
+  const evidence = panes.map((pane) => ({ pane, ...evidenceOf(pane, candidate) }));
+  const byText = evidence.filter((item) => item.text === "match");
+  if (byText.length === 1) return byText[0].pane;
+  if (byText.length > 1) return AMBIGUOUS;
+  if (evidence.some((item) => item.text === "unknown")) return UNDECIDED;
+  const byEnter = evidence.filter((item) => Number.isFinite(item.enterLag));
+  if (byEnter.length === 0) return null;
+  if (byEnter.length === 1) return byEnter[0].pane;
+  const decisive = byEnter.filter((item) => item.enterLag <= GEMINI_SUBMIT_DECISIVE_MS);
+  return decisive.length === 1 ? decisive[0].pane : AMBIGUOUS;
 }
 
 /**
@@ -284,8 +361,9 @@ function conversationOwner(createdMs: number, panes: readonly GeminiPane[]): Gem
  * conversation is the pane's only when the pane is its owner
  * (conversationOwner); with several, the first. Never one in
  * `excludeSessionIds`, nor one created before the pane opened. When a
- * conversation the pane could own is still undecided (its folder unknown, or
- * several panes with evidence), the result is pending and unresolved.
+ * conversation the pane could have started is still undecided (its folder or
+ * its first message unknown, or several panes with evidence), the result is
+ * pending and unresolved.
  */
 export function selectGeminiConversation(
   candidates: readonly GeminiCandidate[],
@@ -298,14 +376,14 @@ export function selectGeminiConversation(
   let unresolved = false;
   for (const candidate of candidates) {
     if (candidate.inWorkspace === false || candidate.createdMs < sinceMs || excludeSessionIds?.has(candidate.id)) continue;
-    const selfHasEvidence = conversationOwner(candidate.createdMs, [self]) === self;
+    const selfCouldHaveStarted = couldHaveStarted(evidenceOf(self, candidate));
     if (candidate.inWorkspace === null) {
-      if (selfHasEvidence) unresolved = true;
+      if (selfCouldHaveStarted) unresolved = true;
       continue;
     }
-    const owner = conversationOwner(candidate.createdMs, [self, ...competitors]);
+    const owner = conversationOwner(candidate, [self, ...competitors]);
     if (owner === self) own.push(candidate);
-    else if (selfHasEvidence) unresolved = true;
+    else if (selfCouldHaveStarted) unresolved = true;
   }
   if (own.length === 0) return { sessionId: null, unresolved };
   return { sessionId: own.reduce((first, candidate) => (candidate.createdMs < first.createdMs ? candidate : first)).id, unresolved: false };
@@ -314,8 +392,9 @@ export function selectGeminiConversation(
 /**
  * A pane's conversation, from agy's files: the databases created since the
  * pane opened, placed in a folder by agy's index or, while agy has not indexed
- * them (or indexed them without a folder), by history.jsonl, then judged by
- * selectGeminiConversation.
+ * them (or indexed them without a folder), by history.jsonl, with their first
+ * messages from the index when a pane launched with a prompt is involved, then
+ * judged by selectGeminiConversation.
  */
 export async function geminiConversationIdForPane(
   cliHome: string,
@@ -339,12 +418,20 @@ export async function geminiConversationIdForPane(
     }
     fromHistory = geminiHistoryFolders(entries, files);
   }
+  // A first message only matters to panes launched with a prompt; without one in the folder it is not read.
+  const firstMessages = [self, ...competitors].some((pane) => pane.launchPrompt)
+    ? await readGeminiFirstMessages(cliHome, fresh.map((file) => file.id))
+    : new Map<string, string>();
   const target = normalizeComparablePath(self.workspace);
   const candidates = fresh.map((file): GeminiCandidate => {
     const indexed = placedByIndex(file.id);
     const historyFolder = fromHistory.get(file.id);
     const folders = indexed.length > 0 ? indexed : historyFolder ? [historyFolder] : [];
-    return { ...file, inWorkspace: folders.length === 0 ? null : folders.some((folder) => normalizeComparablePath(folder) === target) };
+    return {
+      ...file,
+      inWorkspace: folders.length === 0 ? null : folders.some((folder) => normalizeComparablePath(folder) === target),
+      firstMessage: firstMessages.get(file.id) ?? null,
+    };
   });
   return selectGeminiConversation(candidates, self, competitors, excludeSessionIds);
 }

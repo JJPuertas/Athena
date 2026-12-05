@@ -166,6 +166,8 @@ type ManagedTerminal = {
   restore: RestorableTerminal;
   // Gemini panes without a conversation yet: when Enter was sent to them (see noteGeminiSubmit).
   geminiSubmitsMs?: number[];
+  // Gemini panes launched with a task or context: the prompt agy received, which starts their first conversation.
+  geminiLaunchPrompt?: string;
 };
 
 type RestoreAttemptState = {
@@ -787,7 +789,7 @@ export async function spawnEmbeddedTerminal(
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
   const controlUrl = getControlState().baseUrl;
-  const promptPath = kind === "shell" || kind === "hermes" || options.resumeSessionId || contextMode === "none"
+  const contextPrompt = kind === "shell" || kind === "hermes" || options.resumeSessionId || contextMode === "none"
     ? null
     : writeAgentContextPrompt(
         cwd,
@@ -797,6 +799,7 @@ export async function spawnEmbeddedTerminal(
         options.task,
         options.contextText,
       );
+  const promptPath = contextPrompt?.path ?? null;
   const mcpWiring = resolveAgentMcpWiring(kind, backendUrl, controlUrl);
   // Fresh Claude panes get their session id assigned up front (claude
   // --session-id <uuid>) instead of inferred from session-file mtimes after
@@ -869,7 +872,8 @@ export async function spawnEmbeddedTerminal(
     });
 
     session.pid = pid;
-    terminals.set(id, { session, restore: restoreEntry });
+    // A Gemini pane recognizes its conversation by this text (gemini-sessions.ts), kept now rather than re-read later.
+    terminals.set(id, { session, restore: restoreEntry, ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}) });
     // A launch task starts the first turn without any input, so report when it finishes.
     terminalAttention.register(id, { agent: isAgentKind(kind), armed: Boolean(session.initialTask) });
     if (!setup) upsertRestoreEntry(restoreEntry);
@@ -1727,7 +1731,7 @@ function writeAgentContextPrompt(
   title?: string,
   task?: string,
   contextText?: string,
-): string {
+): { path: string; text: string } {
   const directory = tempWorkspaceDirectory();
   const promptPath = path.join(directory, `athena-agent-context-${Date.now()}-${Math.random().toString(16).slice(2)}.md`);
   const prompt = buildAgentContextPrompt({
@@ -1740,7 +1744,7 @@ function writeAgentContextPrompt(
   });
   if (!prompt) throw new Error("Agent context prompt cannot be empty.");
   fs.writeFileSync(promptPath, prompt, { encoding: "utf8", mode: 0o600 });
-  return promptPath;
+  return { path: promptPath, text: prompt };
 }
 
 function defaultTitle(kind: EmbeddedTerminalKind): string {
@@ -1810,7 +1814,7 @@ function geminiPane(entry: ManagedTerminal): GeminiPane {
     running: entry.session.status === "running",
     bound: Boolean(entry.session.providerSessionId),
     spawnedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : 0,
-    launchedWithPrompt: Boolean(entry.session.promptPath),
+    launchPrompt: entry.geminiLaunchPrompt ?? null,
     submitsMs: entry.geminiSubmitsMs ?? [],
   };
 }
