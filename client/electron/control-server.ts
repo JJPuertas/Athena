@@ -112,7 +112,7 @@ type CloseWorkspaceRequest = {
   workspace?: string;
 };
 
-const SUPPORTED_TERMINAL_KINDS = new Set<EmbeddedTerminalKind>(["shell", "hermes", "codex", "opencode", "claude", "grok"]);
+const SUPPORTED_TERMINAL_KINDS = new Set<EmbeddedTerminalKind>(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
 const MAX_TERMINAL_SPAWN_COUNT = 8;
 const CONTROL_WATCHDOG_INTERVAL_MS = 10_000;
 const CONTROL_HEALTH_FAILURE_THRESHOLD = 3;
@@ -672,6 +672,9 @@ function embeddedTerminalKindValue(value: unknown): EmbeddedTerminalKind {
     grok: "grok",
     "grok-build": "grok",
     grokbuild: "grok",
+    gemini: "gemini",
+    agy: "gemini",
+    antigravity: "gemini",
   };
   const kind = aliases[normalized];
   if (!kind || !SUPPORTED_TERMINAL_KINDS.has(kind)) {
@@ -725,7 +728,9 @@ function terminalGridTitle(kind: EmbeddedTerminalKind, index: number): string {
         ? ["Claude Builder", "Claude Reviewer", "Claude Scout", "Claude Fixer"]
         : kind === "grok"
           ? ["Grok Builder", "Grok Reviewer", "Grok Scout", "Grok Fixer"]
-          : [];
+          : kind === "gemini"
+            ? ["Gemini Builder", "Gemini Reviewer", "Gemini Scout", "Gemini Fixer"]
+            : [];
   return titles[index] ?? `${kind}-${index + 1}`;
 }
 

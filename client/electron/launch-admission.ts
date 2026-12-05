@@ -8,7 +8,7 @@ import {
 
 export type LaunchAdmissionSource = "ui" | "control" | "restore" | "internal";
 export type LaunchAdmissionDecision = "allow" | "warn" | "reject" | "defer";
-export type LaunchAdmissionKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
+export type LaunchAdmissionKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
 
 export type LaunchAdmissionRequest = {
   source: LaunchAdmissionSource;

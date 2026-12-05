@@ -239,6 +239,60 @@ test("launchCommand treats Grok as a PATH-installed agent", () => {
   assert.match(command, /https:\/\/docs\.x\.ai\/build\/overview/);
 });
 
+test("agentConfig gemini runs agy in the pane's folder, starts a task interactively and resumes with --conversation", () => {
+  const gemini = agentConfig("gemini");
+  assert.equal(gemini.executable, "agy");
+  assert.equal(gemini.label, "Gemini");
+  assert.equal(gemini.args("/ws", "/tmp/p.md", "bash"), `--prompt-interactive "$(cat '/tmp/p.md')"`);
+  assert.equal(gemini.args("/ws", null, "bash"), "");
+  assert.equal(
+    gemini.args("/ws", "/tmp/p.md", "bash", null, null, "gemini-4-neon-high"),
+    `--model 'gemini-4-neon-high' --prompt-interactive "$(cat '/tmp/p.md')"`,
+  );
+  assert.equal(gemini.resumeArgs("/ws", "c1", "bash"), `agy --conversation 'c1'`);
+});
+
+test("launchCommand treats Gemini as a PATH-installed agent", () => {
+  const command = launchCommand("gemini", "/home/dev/project", null);
+  assert.match(command, /cd '\/home\/dev\/project'/);
+  assert.match(command, /command -v 'agy'/);
+  assert.match(command, /curl -fsSL https:\/\/antigravity\.google\/cli\/install\.sh \| bash/);
+  assert.match(command, /; agy; exec bash -l$/);
+  const resume = launchResumeCommand("gemini", "/home/dev/project", "c1");
+  assert.match(resume, /cd '\/home\/dev\/project'/);
+  assert.match(resume, /agy --conversation 'c1'/);
+});
+
+test("PowerShell gemini builders splat the prompt, the model and the conversation id", () => {
+  const fresh = launchPowerShellCommand("gemini", "C:\\ws", "C:\\tmp\\p.md", null);
+  assert.match(fresh, /\$agentCommand = 'agy'/);
+  assert.match(fresh, /Set-Location -LiteralPath \$workspace/);
+  assert.match(fresh, /\$agentArgs = \$modelArgs \+ @\('--prompt-interactive', \$prompt\); & \$agentCommand @agentArgs$/);
+  assert.match(fresh, /winget install --id Google\.AntigravityCLI -e/);
+
+  const bare = launchPowerShellCommand("gemini", "C:\\ws", null, null);
+  assert.match(bare, /\$modelArgs = @\(\)/);
+  assert.match(bare, /\$agentArgs = @\(\) \+ \$modelArgs; & \$agentCommand @agentArgs$/);
+
+  const model = launchPowerShellCommand("gemini", "C:\\ws", null, null, null, "gemini-4-neon-high");
+  assert.match(model, /\$modelArgs = @\('--model', 'gemini-4-neon-high'\)/);
+
+  const resume = launchResumePowerShellCommand("gemini", "C:\\ws", "c'1");
+  assert.match(resume, /\$sessionId = 'c''1'/);
+  assert.match(resume, /\$agentArgs = @\('--conversation', \$sessionId\); & \$agentCommand @agentArgs$/);
+});
+
+test("Gemini panes never skip agy's permission prompts, like the other agents", () => {
+  for (const command of [
+    launchCommand("gemini", "/ws", "/tmp/p.md"),
+    launchResumeCommand("gemini", "/ws", "c1"),
+    launchPowerShellCommand("gemini", "C:\\ws", "C:\\tmp\\p.md", null),
+    launchResumePowerShellCommand("gemini", "C:\\ws", "c1"),
+  ]) {
+    assert.doesNotMatch(command, /dangerously|--mode/);
+  }
+});
+
 test("PowerShell builders pass values through quotePowerShell, not raw interpolation", () => {
   const command = launchPowerShellCommand("codex", "C:\\Users\\dev\\proj", "C:\\tmp\\p.md", null);
   assert.match(command, /\$workspace = 'C:\\Users\\dev\\proj'/);
@@ -271,7 +325,7 @@ test("PowerShell builder escapes embedded double-quotes in the prompt for the na
   // command line, so npm agent shims (codex.ps1 / claude) that re-forward $args to node would
   // otherwise shatter a quote-containing prompt into multiple argv tokens (e.g. a stray
   // "hermes" subcommand). The prompt must be read with embedded `"` pre-escaped as `\"`.
-  for (const kind of ["codex", "claude", "opencode"]) {
+  for (const kind of ["codex", "claude", "opencode", "gemini"]) {
     const command = launchPowerShellCommand(kind, "C:\\ws", "C:\\tmp\\p.md", null);
     assert.match(command, /\$prompt = \(Get-Content -LiteralPath \$promptPath -Raw\)\.Replace\('"', '\\"'\)/);
   }

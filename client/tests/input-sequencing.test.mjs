@@ -6,7 +6,7 @@ import {
   terminalInputWritesForKind,
 } from "../dist-electron/input-sequencing.js";
 
-const PASTE_SUBMIT_KINDS = ["codex", "claude", "opencode", "hermes"];
+const PASTE_SUBMIT_KINDS = ["codex", "claude", "opencode", "hermes", "gemini"];
 
 test("agent TUI injection uses bracketed paste before submit", () => {
   for (const kind of PASTE_SUBMIT_KINDS) {

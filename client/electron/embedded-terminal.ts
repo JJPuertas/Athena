@@ -96,7 +96,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
+export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
 
 export type EmbeddedTerminalSession = {
   id: string;
@@ -722,6 +722,7 @@ function classifyAgentProcess(command: string): EmbeddedTerminalKind | null {
   if (/\bclaude(\s|$)/.test(lower) || lower.includes("/claude ")) return "claude";
   if (/\bcodex(\s|$)/.test(lower) || lower.includes("/codex ")) return "codex";
   if (/\bgrok(\s|$)/.test(lower) || lower.includes("/grok ")) return "grok";
+  if (/\bagy(\s|$)/.test(lower) || lower.includes("/agy ")) return "gemini";
   if (/\bopencode(\s|$)/.test(lower) || lower.includes("/opencode ")) return "opencode";
   if (/\bhermes(\s|$)/.test(lower) || lower.includes("/hermes") || lower.includes("hermes_cli")) return "hermes";
   return null;
@@ -1420,7 +1421,7 @@ function isRestorableTerminal(value: unknown): value is RestorableTerminal {
     && typeof item.title === "string"
     && typeof item.createdAt === "string"
     && typeof item.kind === "string"
-    && ["shell", "hermes", "codex", "opencode", "claude", "grok"].includes(item.kind)
+    && ["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"].includes(item.kind)
     && (item.sessionLabel == null || typeof item.sessionLabel === "string")
     && (item.providerSessionId == null || typeof item.providerSessionId === "string")
     && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
@@ -1709,6 +1710,7 @@ function defaultTitle(kind: EmbeddedTerminalKind): string {
   if (kind === "opencode") return "OpenCode";
   if (kind === "claude") return "Claude";
   if (kind === "grok") return "Grok";
+  if (kind === "gemini") return "Gemini";
   return "Shell";
 }
 
@@ -1938,7 +1940,7 @@ function stringProperty(value: Record<string, unknown> | null, key: string): str
 }
 
 function isAgentKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok" || kind === "gemini";
 }
 
 function isOpenCodeKind(kind: EmbeddedTerminalKind): boolean {

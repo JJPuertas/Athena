@@ -68,12 +68,13 @@ const QUESTION_MESSAGE = "Asking you a question";
 const TRUST_MESSAGE = "Asking to trust this folder";
 const YES_NO_MESSAGE = "Waiting for a yes/no answer";
 
-// Prompt text as the agent CLIs print it (checked against Claude Code 2.1, Codex 0.159, OpenCode, Grok and Hermes).
+// Prompt text as the agent CLIs print it (checked against Claude Code 2.1, Codex 0.159, OpenCode, Grok and Hermes;
+// for the Antigravity CLI behind Gemini, read from the strings in agy 1.5.25, not yet seen on screen).
 // Patterns are written against whitespace-collapsed text.
 const AGENT_PROMPT_PATTERNS: Array<{ pattern: RegExp; reason: TerminalAttentionReason; message: string }> = [
-  // Claude Code tool permissions and plan approval; Codex and Grok share the "tell X what to do differently" option.
+  // Claude Code tool permissions and plan approval; Codex, Grok and agy share the "tell X what to do differently" option.
   { pattern: /\bdo you want to (?:proceed|make this edit|create|allow|use this|overwrite|delete|apply|run)\b/i, reason: "approval", message: APPROVAL_MESSAGE },
-  { pattern: /\btell (?:claude|codex|grok|opencode|hermes|athena|the agent) what to do differently\b/i, reason: "approval", message: APPROVAL_MESSAGE },
+  { pattern: /\btell (?:claude|codex|grok|opencode|hermes|athena|gemini|antigravity|the agent) what to do differently\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   { pattern: /\byes, and don['’]t ask again\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   { pattern: /\bno, keep planning\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   // Codex approvals.
