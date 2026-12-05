@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
+import { isOrchestratorId } from "./orchestrator.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -13,7 +14,42 @@ export type RestorableTerminal = {
   providerSessionId: string | null;
   resumeSessionId: string | null;
   createdAt: string;
+  // Present once the pane has used orchestrator mode: its mailbox id (kept while the mode is off, so turning it on
+  // again reuses the mailbox) and whether the mode was on.
+  orchestrator?: OrchestratorRestoreState;
 };
+
+export type OrchestratorRestoreState = { id: string; enabled: boolean };
+
+const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
+
+/**
+ * A saved restore entry read back from JSON, or null when it is not one. Entries written before orchestrator mode
+ * existed load unchanged; a malformed orchestrator field is dropped rather than losing the pane.
+ */
+export function restorableTerminalFromJson(value: unknown): RestorableTerminal | null {
+  if (!value || typeof value !== "object") return null;
+  const item = value as Partial<RestorableTerminal>;
+  const valid = typeof item.id === "string"
+    && typeof item.workspace === "string"
+    && typeof item.title === "string"
+    && typeof item.createdAt === "string"
+    && typeof item.kind === "string"
+    && RESTORABLE_KINDS.has(item.kind)
+    && (item.sessionLabel == null || typeof item.sessionLabel === "string")
+    && (item.providerSessionId == null || typeof item.providerSessionId === "string")
+    && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
+  if (!valid) return null;
+  if (!Object.hasOwn(item, "orchestrator")) return item as RestorableTerminal;
+  const { orchestrator, ...entry } = item as RestorableTerminal;
+  return isOrchestratorRestoreState(orchestrator) ? { ...entry, orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : entry;
+}
+
+function isOrchestratorRestoreState(value: unknown): value is OrchestratorRestoreState {
+  if (!value || typeof value !== "object") return false;
+  const state = value as Partial<OrchestratorRestoreState>;
+  return isOrchestratorId(state.id) && typeof state.enabled === "boolean";
+}
 
 export function selectEmbeddedTerminalRestoreEntries(
   entries: RestorableTerminal[],

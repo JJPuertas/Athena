@@ -22,6 +22,7 @@ import {
   openCodeSessionCandidates,
   openCodeSessionExists,
   openCodeSessionIdForWorkspace,
+  restorableTerminalFromJson,
   restoreResumeSessionId,
   savedResumeSessionId,
   selectDiscoveredSessionId,
@@ -44,6 +45,35 @@ function entry(id, kind, workspace = "/home/dev/project", extras = {}) {
     ...extras,
   };
 }
+
+test("a restore entry keeps its orchestrator mailbox through a save and load", () => {
+  const saved = entry("claude-1", "claude", "/home/dev/project", {
+    providerSessionId: "claude-session",
+    orchestrator: { id: "0a1b2c3d", enabled: true },
+  });
+  const loaded = restorableTerminalFromJson(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(loaded, saved);
+  const off = restorableTerminalFromJson(JSON.parse(JSON.stringify({ ...saved, orchestrator: { id: "0a1b2c3d", enabled: false } })));
+  assert.deepEqual(off.orchestrator, { id: "0a1b2c3d", enabled: false });
+});
+
+test("a restore entry saved without the orchestrator field still loads, unchanged", () => {
+  const saved = entry("codex-1", "codex", "/home/dev/project", { resumeSessionId: "codex-session" });
+  const loaded = restorableTerminalFromJson(JSON.parse(JSON.stringify(saved)));
+  assert.deepEqual(loaded, saved);
+  assert.equal(Object.hasOwn(loaded, "orchestrator"), false);
+});
+
+test("a malformed orchestrator field is dropped without losing the pane", () => {
+  for (const orchestrator of [{ id: "../escape", enabled: true }, { id: "0a1b2c3d" }, "on", null]) {
+    const loaded = restorableTerminalFromJson({ ...entry("gemini-1", "gemini"), orchestrator });
+    assert.ok(loaded, JSON.stringify(orchestrator));
+    assert.equal(Object.hasOwn(loaded, "orchestrator"), false, JSON.stringify(orchestrator));
+  }
+  assert.equal(restorableTerminalFromJson({ ...entry("x", "codex"), id: 7 }), null);
+  assert.equal(restorableTerminalFromJson({ ...entry("x", "codex"), kind: "unknown" }), null);
+  assert.equal(restorableTerminalFromJson("codex"), null);
+});
 
 test("workspace restore restores every saved terminal for the selected workspace", () => {
   const plan = selectEmbeddedTerminalRestoreEntries([
