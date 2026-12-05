@@ -5,7 +5,7 @@
 // free of PTY/filesystem state for unit testing:
 //   - Claude  -> a JSON file passed via `--mcp-config <file>`.
 //   - Codex   -> `-c <dotted.key=toml-value>` overrides (no config-file flag).
-//   - opencode / athena-code -> the `OPENCODE_CONFIG_CONTENT` env var, which is
+//   - opencode -> the `OPENCODE_CONFIG_CONTENT` env var, which is
 //     deep-merged over the user's config so their providers/auth stay intact.
 //
 // All three point at the same stdio server command and pass the backend/control
@@ -92,7 +92,7 @@ export function buildCodexMcpConfigArgs(server: McpServerCommand, backendUrl: st
 }
 
 export function buildOpenCodeMcpConfigContent(server: McpServerCommand, backendUrl: string, controlUrl: string, discovery?: McpDiscoveryPaths): string {
-  // opencode (and the athena-code fork) deep-merge OPENCODE_CONFIG_CONTENT over
+  // opencode deep-merges OPENCODE_CONFIG_CONTENT over
   // the resolved config, so injecting only the `mcp` block leaves the user's
   // providers, agents, and auth untouched.
   return JSON.stringify({

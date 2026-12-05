@@ -820,7 +820,6 @@ input[type="range"] { accent-color: var(--accent); }
 .agentGlyph.claude, .providerBadge.claude { --agent-color: var(--agent-claude); }
 .agentGlyph.opencode, .providerBadge.opencode { --agent-color: var(--agent-opencode); }
 .agentGlyph.hermes, .providerBadge.hermes { --agent-color: var(--agent-hermes); }
-.agentGlyph.athena, .providerBadge.athena { --agent-color: var(--agent-athena); }
 .agentGlyph.grok, .providerBadge.grok { --agent-color: var(--agent-grok); }
 .agentGlyph.shell, .providerBadge.shell { --agent-color: var(--agent-shell); }
 .providerBadge {

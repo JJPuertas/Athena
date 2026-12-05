@@ -32,7 +32,6 @@
   --shadow-color: rgba(0, 0, 0, .6);
   --scrim: rgba(0, 0, 0, .7);
   --mark-filter: saturate(.4) brightness(1.4);
-  --agent-athena: #c6f135;
 
   --ansi-black: #0a0a10;
   --ansi-red: #f87171;
@@ -88,7 +87,6 @@
   --shadow-color: rgba(0, 0, 0, .55);
   --scrim: rgba(8, 6, 4, .7);
   --mark-filter: saturate(.3) brightness(1.5);
-  --agent-athena: #f0b429;
 
   --ansi-black: #16120c;
   --ansi-red: #e5603f;
@@ -149,7 +147,6 @@
   --agent-claude: #d8d8d8;
   --agent-opencode: #d8d8d8;
   --agent-hermes: #d8d8d8;
-  --agent-athena: #d8d8d8;
   --agent-grok: #d8d8d8;
   --agent-shell: #a8a8a8;
 
@@ -208,7 +205,6 @@
   --agent-claude: #3a3a3a;
   --agent-opencode: #3a3a3a;
   --agent-hermes: #3a3a3a;
-  --agent-athena: #3a3a3a;
   --agent-grok: #3a3a3a;
   --agent-shell: #6b6b6b;
 
@@ -267,7 +263,6 @@
   --agent-claude: #b0592a;
   --agent-opencode: #2f8a5b;
   --agent-hermes: #9a4a9e;
-  --agent-athena: #8a6a12;
   --agent-grok: #4d5361;
   --agent-shell: #5b6b62;
 
@@ -320,7 +315,6 @@
   --agent-claude: #ff9e64;
   --agent-opencode: #9ece6a;
   --agent-hermes: #bb9af7;
-  --agent-athena: #e0af68;
   --agent-grok: #c0caf5;
 
   --ansi-black: #15161e;
@@ -374,7 +368,6 @@
   --agent-claude: #d08770;
   --agent-opencode: #a3be8c;
   --agent-hermes: #b48ead;
-  --agent-athena: #ebcb8b;
   --agent-grok: #d8dee9;
   --agent-shell: #9ba5b8;
 
@@ -436,7 +429,6 @@
   --agent-claude: #f2c48d;
   --agent-opencode: #9fd8b0;
   --agent-hermes: #b4a6f5;
-  --agent-athena: #f0a6ca;
   --agent-grok: #d9cbd8;
 
   --ansi-black: #1c1622;
@@ -496,7 +488,6 @@
   --agent-claude: #ffa66b;
   --agent-opencode: #8fcf7f;
   --agent-hermes: #d99bff;
-  --agent-athena: #ffc24b;
   --agent-grok: #d9d1c7;
 
   --ansi-black: #1a1816;
@@ -554,7 +545,6 @@
   --agent-claude: #ffb86b;
   --agent-opencode: #58f5b1;
   --agent-hermes: #b78bff;
-  --agent-athena: #ff4fd8;
   --agent-grok: #d8d0f5;
 
   --ansi-black: #1a1430;
@@ -610,7 +600,6 @@
   --agent-claude: #cb4b16;
   --agent-opencode: #859900;
   --agent-hermes: #d33682;
-  --agent-athena: #b58900;
   --agent-grok: #93a1a1;
   --agent-shell: #839496;
 
@@ -670,7 +659,6 @@
   --agent-claude: #ffb366;
   --agent-opencode: #3dff8b;
   --agent-hermes: #ff99ff;
-  --agent-athena: #ffd500;
   --agent-grok: #ffffff;
   --agent-shell: #e6e6e6;
 

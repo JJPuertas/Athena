@@ -68,12 +68,6 @@ test("launchResumeCommand loads nvm before the command-availability guard", () =
   assert.ok(nvmIndex >= 0 && guardIndex >= 0 && nvmIndex < guardIndex);
 });
 
-test("launchCommand treats Athena Code as a PATH-installed agent like the others", () => {
-  const command = launchCommand("athena", "/home/dev/project", null);
-  assert.match(command, /command -v 'athena-code'/);
-  assert.match(command, /athena-code '\/home\/dev\/project'/);
-});
-
 test("launchCommand single-quote-escapes a malicious workspace path", () => {
   const command = launchCommand("codex", INJECTION, null);
   // The payload appears only in fully quoteShell-escaped form, so the embedded
@@ -226,16 +220,6 @@ test("agentConfig opencode collapses prompt whitespace and quotes the path", () 
   );
 });
 
-test("agentConfig athena mirrors opencode's argument shape with the athena-code executable", () => {
-  const athena = agentConfig("athena");
-  assert.equal(athena.executable, "athena-code");
-  assert.equal(
-    athena.args("/ws", "/tmp/p.md", "bash"),
-    `--prompt "$(tr '\\r\\n' '  ' < '/tmp/p.md')" '/ws'`,
-  );
-  assert.equal(athena.resumeArgs("/ws", "s1", "bash"), `athena-code --session 's1' '/ws'`);
-});
-
 test("agentConfig grok passes the workspace via --cwd and resumes with -r", () => {
   const grok = agentConfig("grok");
   assert.equal(grok.executable, "grok");
@@ -253,13 +237,6 @@ test("launchCommand treats Grok as a PATH-installed agent", () => {
   assert.match(command, /command -v 'grok'/);
   assert.match(command, /grok --cwd '\/home\/dev\/project'/);
   assert.match(command, /https:\/\/docs\.x\.ai\/build\/overview/);
-});
-
-test("missing Athena Code guidance links both platform installers", () => {
-  const bash = launchCommand("athena", "/home/dev/project", null);
-  const powershell = launchPowerShellCommand("athena", "C:\\ws", null);
-  assert.match(bash, /athena-code\/main\/scripts\/install\.sh/);
-  assert.match(powershell, /athena-code\/main\/scripts\/install\.ps1/);
 });
 
 test("PowerShell builders pass values through quotePowerShell, not raw interpolation", () => {
@@ -332,7 +309,7 @@ test("agentConfig args omit --model unless a model is explicitly requested", () 
 });
 
 test("agentConfig threads an explicit model through as a quoted --model flag", () => {
-  // claude/codex take a bare model id; opencode/athena take provider/model.
+  // claude/codex take a bare model id; opencode takes provider/model.
   assert.equal(
     agentConfig("claude").args("/ws", "/tmp/p.md", "bash", null, null, "opus"),
     `--model 'opus' "$(cat '/tmp/p.md')"`,
@@ -344,10 +321,6 @@ test("agentConfig threads an explicit model through as a quoted --model flag", (
   assert.equal(
     agentConfig("opencode").args("/ws", "/tmp/p.md", "bash", null, null, "anthropic/claude-opus-4-8"),
     `--model 'anthropic/claude-opus-4-8' --prompt "$(tr '\\r\\n' '  ' < '/tmp/p.md')" '/ws'`,
-  );
-  assert.equal(
-    agentConfig("athena").args("/ws", null, "bash", null, null, "anthropic/claude-opus-4-8"),
-    `--model 'anthropic/claude-opus-4-8' '/ws'`,
   );
 });
 

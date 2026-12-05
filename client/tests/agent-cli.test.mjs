@@ -32,7 +32,7 @@ function fakeBin(names) {
 }
 
 test("every agent Athena launches has install and update commands for both platforms", () => {
-  for (const kind of ["claude", "codex", "opencode", "hermes", "grok", "athena"]) {
+  for (const kind of ["claude", "codex", "opencode", "hermes", "grok"]) {
     assert.ok(isAgentCliKind(kind), kind);
     for (const platform of ["win32", "linux"]) {
       assert.ok(agentCommand(kind, "install", platform).length > 0);
@@ -40,6 +40,7 @@ test("every agent Athena launches has install and update commands for both platf
     }
   }
   assert.equal(isAgentCliKind("shell"), false);
+  assert.equal(isAgentCliKind("athena"), false);
   assert.equal(isAgentCliKind("toString"), false);
 });
 
@@ -57,7 +58,6 @@ test("npm agents install and update machine-wide with npm install -g", () => {
 test("installer agents use the vendor installer for the platform", () => {
   assert.match(agentCommand("grok", "install", "win32"), /irm https:\/\/x\.ai\/cli\/install\.ps1 \| iex/);
   assert.match(agentCommand("grok", "install", "linux"), /curl -fsSL https:\/\/x\.ai\/cli\/install\.sh \| bash/);
-  assert.match(agentCommand("athena", "install", "win32"), /athena-code\/main\/scripts\/install\.ps1/);
   assert.match(agentCommand("hermes", "install", "linux"), /hermes-agent\/main\/scripts\/install\.sh/);
 });
 

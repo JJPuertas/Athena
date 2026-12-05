@@ -215,7 +215,7 @@ def test_agent_adapters_endpoint_reports_installed_clis(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     adapters = response.json()["adapters"]
-    assert set(adapters) == {"codex", "opencode", "claude", "grok", "athena"}
+    assert set(adapters) == {"codex", "opencode", "claude", "grok"}
     assert adapters["codex"]["executable"] == sys.executable
     assert adapters["codex"]["installed"] is True
     assert adapters["opencode"]["executable"] == "opencode"
@@ -241,12 +241,12 @@ def test_agent_adapters_endpoint_caches_path_lookups(tmp_path: Path, monkeypatch
 
     assert first.json() == second.json()
     assert first.json()["adapters"]["codex"]["installed"] is True
-    assert sorted(lookups) == ["athena-code", "claude", "codex", "grok", "opencode"]
+    assert sorted(lookups) == ["claude", "codex", "grok", "opencode"]
 
     refreshed = client.get("/agents/adapters", params={"refresh": "true"})
 
     assert refreshed.status_code == 200
-    assert len(lookups) == 10  # a refresh looks up all five again
+    assert len(lookups) == 8  # a refresh looks up all four again
 
 
 def test_agent_sessions_endpoint_returns_native_session_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -284,10 +284,11 @@ def test_project_agent_sessions_endpoint_coalesces_repeated_scans(tmp_path: Path
 def test_agent_sessions_endpoint_rejects_unknown_provider(tmp_path: Path) -> None:
     client = _client(tmp_path)
 
-    response = client.get("/agents/sessions", params={"project_dir": str(tmp_path), "provider": "unknown"})
+    for provider in ("unknown", "athena"):
+        response = client.get("/agents/sessions", params={"project_dir": str(tmp_path), "provider": provider})
 
-    assert response.status_code == 400
-    assert "Unsupported session provider" in response.json()["detail"]
+        assert response.status_code == 400
+        assert "Unsupported session provider" in response.json()["detail"]
 
 
 def test_all_agent_sessions_endpoint_uses_short_lived_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

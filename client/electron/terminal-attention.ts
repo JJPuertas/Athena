@@ -78,7 +78,7 @@ const AGENT_PROMPT_PATTERNS: Array<{ pattern: RegExp; reason: TerminalAttentionR
   { pattern: /\bno, keep planning\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   // Codex approvals.
   { pattern: /\bwould you like to (?:proceed|run the following command|make the following edits|grant these permissions|send input to)\b/i, reason: "approval", message: APPROVAL_MESSAGE },
-  // OpenCode / Athena Code, Grok and Hermes approvals.
+  // OpenCode, Grok and Hermes approvals.
   { pattern: /\bpermission required\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   { pattern: /\ballow once\b/i, reason: "approval", message: APPROVAL_MESSAGE },
   { pattern: /\bdangerous command\b/i, reason: "approval", message: APPROVAL_MESSAGE },

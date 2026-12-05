@@ -142,7 +142,6 @@ const launchableAgents: Array<{ kind: EmbeddedTerminalKind; label: string; grid:
   { kind: "claude", label: "Claude Code", grid: true },
   { kind: "codex", label: "Codex", grid: true },
   { kind: "opencode", label: "OpenCode", grid: true },
-  { kind: "athena", label: "Athena Code", grid: true },
   { kind: "grok", label: "Grok", grid: true },
   { kind: "hermes", label: "Hermes", grid: false },
 ];

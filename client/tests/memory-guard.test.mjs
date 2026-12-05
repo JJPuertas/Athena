@@ -141,7 +141,7 @@ test("critical launch requires an explicit override and returns only a warning l
   const service = new LaunchAdmissionService(() => memoryStatus("critical", 900 * 1024 * 1024));
   const admission = service.reserve({
     source: "control",
-    kind: "athena",
+    kind: "opencode",
     count: 2,
     overrideCritical: true,
   });

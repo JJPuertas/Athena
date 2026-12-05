@@ -95,7 +95,7 @@ async def context_workspace_list_agent_sessions(
     query: str = "",
     limit: int = 100,
 ) -> dict[str, Any]:
-    """List native Codex, OpenCode, Athena Code, Claude Code, and Hermes sessions for a project."""
+    """List native Codex, OpenCode, Claude Code, and Hermes sessions for a project."""
     return await ContextWorkspaceClient().get(
         "/agents/sessions",
         project_dir=project_dir,
@@ -147,11 +147,11 @@ async def context_workspace_spawn_agent(
     open_workspace: bool = False,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Spawn Codex/OpenCode/Claude/Athena Code/Grok/Hermes as a visible Athena terminal.
+    """Spawn Codex/OpenCode/Claude/Grok/Hermes as a visible Athena terminal.
 
     This is the high-level tool Hermes should use when the user asks to start
-    an agent. agent_type accepts codex, opencode, claude, athena/athena-code,
-    grok, or hermes. It routes through Athena's Electron control server, so the
+    an agent. agent_type accepts codex, opencode, claude, grok, or hermes. It
+    routes through Athena's Electron control server, so the
     desktop app must be running. Spawned agents do not receive Hermes memory
     automatically. Use context_mode=\"task\" (default) for a compact task-only
     prompt, \"curated\" to add only the background passed in context, or
@@ -195,7 +195,7 @@ async def context_workspace_spawn_terminal(
 ) -> dict[str, Any]:
     """Low-level visible terminal spawner using Athena's Electron control server.
 
-    kind accepts shell, hermes, codex, opencode, claude, athena, athena-code, or grok.
+    kind accepts shell, hermes, codex, opencode, claude, or grok.
     context_mode accepts: none, task, or curated. Manual/clean launches should
     use none. Set open_workspace=true to add/select the target workspace before
     spawning.
@@ -230,7 +230,7 @@ async def context_workspace_spawn_terminals_batch(
     """Spawn multiple visible Athena terminals with one MCP call.
 
     Use this when a task needs several agents at once, for example two
-    OpenCode panes and one Athena Code pane. Each spec accepts kind, count, title,
+    OpenCode panes and one Claude pane. Each spec accepts kind, count, title,
     task, resume_session_id, session_label, context_mode, context, and model.
     Set a spec's model ONLY when the user explicitly requests a specific model;
     specs with different models are never merged. Athena groups compatible
@@ -430,9 +430,6 @@ def _terminal_kind_for_agent(agent_type: str) -> str:
         "claude": "claude",
         "claude-code": "claude",
         "hermes": "hermes",
-        "athena": "athena",
-        "athena-code": "athena",
-        "athenacode": "athena",
         "grok": "grok",
         "grok-build": "grok",
         "grokbuild": "grok",
@@ -476,7 +473,7 @@ def _normalize_batch_spawn_spec(spec: dict[str, Any]) -> dict[str, Any]:
     title = _string_or_none(spec.get("title"))
     session_label = _string_or_none(spec.get("session_label"))
     context = _string_or_none(spec.get("context")) or _string_or_none(spec.get("context_text"))
-    if session_label is None and kind in {"codex", "opencode", "claude", "athena", "grok"}:
+    if session_label is None and kind in {"codex", "opencode", "claude", "grok"}:
         session_label = "New"
     return {
         "kind": kind,
@@ -553,7 +550,6 @@ def _title_for_task(kind: str, task: str) -> str:
         "opencode": "OpenCode",
         "claude": "Claude",
         "hermes": "Hermes",
-        "athena": "Athena Code",
         "grok": "Grok",
     }.get(kind, "Agent")
     first_line = next((line.strip() for line in task.splitlines() if line.strip()), "")

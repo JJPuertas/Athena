@@ -66,27 +66,3 @@ export function HermesIcon({ size = 14 }: BrandIconProps) {
     />
   );
 }
-
-export function AthenaIcon({ size = 14, ...rest }: BrandIconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 220 220"
-      fill="none"
-      role="img"
-      aria-label="Athena Code"
-      xmlns="http://www.w3.org/2000/svg"
-      {...rest}
-    >
-      <g stroke="currentColor" strokeWidth={28} strokeLinecap="round">
-        <line x1="110" y1="76" x2="110" y2="24" />
-        <line x1="110" y1="144" x2="110" y2="196" />
-        <line x1="139.4" y1="93" x2="184.5" y2="67" />
-        <line x1="139.4" y1="127" x2="184.5" y2="153" />
-        <line x1="80.6" y1="93" x2="35.5" y2="67" />
-        <line x1="80.6" y1="127" x2="35.5" y2="153" />
-      </g>
-    </svg>
-  );
-}

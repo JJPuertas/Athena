@@ -96,7 +96,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "athena" | "grok";
+export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
 
 export type EmbeddedTerminalSession = {
   id: string;
@@ -719,7 +719,6 @@ async function listPsProcesses(): Promise<ProcessInfo[]> {
 
 function classifyAgentProcess(command: string): EmbeddedTerminalKind | null {
   const lower = command.toLowerCase();
-  if (/\bathena-code(\s|$)/.test(lower) || lower.includes("/athena-code ")) return "athena";
   if (/\bclaude(\s|$)/.test(lower) || lower.includes("/claude ")) return "claude";
   if (/\bcodex(\s|$)/.test(lower) || lower.includes("/codex ")) return "codex";
   if (/\bgrok(\s|$)/.test(lower) || lower.includes("/grok ")) return "grok";
@@ -1421,7 +1420,7 @@ function isRestorableTerminal(value: unknown): value is RestorableTerminal {
     && typeof item.title === "string"
     && typeof item.createdAt === "string"
     && typeof item.kind === "string"
-    && ["shell", "hermes", "codex", "opencode", "claude", "athena", "grok"].includes(item.kind)
+    && ["shell", "hermes", "codex", "opencode", "claude", "grok"].includes(item.kind)
     && (item.sessionLabel == null || typeof item.sessionLabel === "string")
     && (item.providerSessionId == null || typeof item.providerSessionId === "string")
     && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
@@ -1629,7 +1628,7 @@ function resolveMcpServerCommand(): McpServerCommand | null {
 
 // MCP wiring split: `launch` is threaded into the command builders (Claude's
 // --mcp-config file, Codex's -c overrides), while `env` is merged into the spawn
-// environment (opencode/athena read OPENCODE_CONFIG_CONTENT). Each agent uses
+// environment (opencode reads OPENCODE_CONFIG_CONTENT). Each agent uses
 // exactly one of the two; the other stays empty.
 function normalizeSetupRequest(value: unknown): { agent: AgentCliKind; action: AgentSetupAction } | null {
   if (value === undefined || value === null) return null;
@@ -1655,7 +1654,7 @@ function resolveAgentMcpWiring(kind: EmbeddedTerminalKind, backendUrl: string | 
     if (kind === "codex") {
       return { launch: { codexConfigArgs: buildCodexMcpConfigArgs(server, backendUrl, controlUrl, discovery) }, env: {} };
     }
-    if (kind === "opencode" || kind === "athena") {
+    if (kind === "opencode") {
       return { launch: null, env: { OPENCODE_CONFIG_CONTENT: buildOpenCodeMcpConfigContent(server, backendUrl, controlUrl, discovery) } };
     }
     // Hermes is intentionally unwired: the context_workspace server proxies into
@@ -1709,7 +1708,6 @@ function defaultTitle(kind: EmbeddedTerminalKind): string {
   if (kind === "codex") return "Codex";
   if (kind === "opencode") return "OpenCode";
   if (kind === "claude") return "Claude";
-  if (kind === "athena") return "Athena Code";
   if (kind === "grok") return "Grok";
   return "Shell";
 }
@@ -1779,9 +1777,7 @@ function grokSessionIdForWorkspace(sessionsDir: string, spawnedAtMs: number, exc
   return best?.id ?? null;
 }
 
-// Athena Code is an OpenCode fork that keeps OpenCode's session storage, so
-// both kinds discover their session id from the same database set. Ids bound
-// to other live panes are excluded, which also keeps OpenCode and Athena panes
+// Ids bound to other live panes are excluded, which keeps OpenCode panes
 // sharing a workspace from claiming each other's session.
 async function discoverOpenCodeSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
   const startedAtMs = Date.parse(createdAt);
@@ -1942,11 +1938,11 @@ function stringProperty(value: Record<string, unknown> | null, key: string): str
 }
 
 function isAgentKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "athena" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
 }
 
 function isOpenCodeKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "opencode" || kind === "athena";
+  return kind === "opencode";
 }
 
 function isSessionDiscoveryKind(kind: EmbeddedTerminalKind): boolean {

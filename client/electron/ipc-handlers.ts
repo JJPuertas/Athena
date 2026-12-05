@@ -73,7 +73,7 @@ import {
   type EmbeddedTerminalSpawnOptions,
 } from "./embedded-terminal.js";
 
-// Heavyweight agents (Claude/Codex/Athena Code/OpenCode/Grok) each pull hundreds
+// Heavyweight agents (Claude/Codex/OpenCode/Grok) each pull hundreds
 // of MiB plus their own MCP server; launching one onto a memory-starved machine
 // freezes the whole desktop via swap thrashing. Warn before the user adds the
 // pane that tips the box over. Plain shells are cheap, so they are never guarded.

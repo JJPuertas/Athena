@@ -78,7 +78,6 @@ test("session search matches every term across title, id, branch, model and prov
   assert.equal(matchesSessionQuery(session, "fix/upload"), true);
   assert.equal(matchesSessionQuery(session, "claude"), true);
   assert.equal(matchesSessionQuery(session, "flaky codex"), false);
-  assert.equal(matchesSessionQuery(agentSession({ provider: "athena", model: null }), "athena code"), true);
 });
 
 test("panes are numbered per kind and workspace, oldest first", () => {

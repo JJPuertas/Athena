@@ -1,10 +1,9 @@
-"""Native agent session discovery for Codex, OpenCode, Athena Code, Claude Code, Hermes, and Grok."""
+"""Native agent session discovery for Codex, OpenCode, Claude Code, Hermes, and Grok."""
 
 from __future__ import annotations
 
 import heapq
 import json
-import logging
 import os
 import re
 import shutil
@@ -14,13 +13,13 @@ import threading
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from itertools import chain, islice
+from itertools import islice
 from pathlib import Path
 from typing import Any, Generator, Literal
 from urllib.parse import quote, unquote
 
 
-AgentSessionProvider = Literal["codex", "opencode", "athena", "claude", "hermes", "grok"]
+AgentSessionProvider = Literal["codex", "opencode", "claude", "hermes", "grok"]
 AgentSessionStatus = Literal["historical"]
 MAX_PROVIDER_ROWS = 1000
 MAX_FILE_SCAN_DIRS = 160
@@ -32,7 +31,6 @@ HERMES_WORKSPACE_HINT_MAX_MESSAGES = 8
 MAX_HERMES_ROWS_INSPECTED = MAX_FILE_SCAN_ENTRIES
 HERMES_METADATA_CACHE_MAX_ENTRIES = 2048
 
-logger = logging.getLogger(__name__)
 
 # Session ids are interpolated into filesystem paths and glob patterns when
 # reading transcripts. Constrain them to characters real providers use so a
@@ -144,15 +142,13 @@ def list_native_agent_sessions(
     """
     workspace = Path(project_dir).expanduser().resolve() if project_dir is not None else None
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
-    providers = [provider] if provider else ["codex", "opencode", "athena", "claude", "hermes", "grok"]
+    providers = [provider] if provider else ["codex", "opencode", "claude", "hermes", "grok"]
 
     sessions: list[AgentSession] = []
     if "codex" in providers:
         sessions.extend(_read_codex_sessions(workspace, home))
     if "opencode" in providers:
         sessions.extend(_read_opencode_sessions(workspace, home))
-    if "athena" in providers:
-        sessions.extend(_read_athena_sessions(workspace, home))
     if "claude" in providers:
         sessions.extend(_read_claude_sessions(workspace, home))
     if "hermes" in providers:
@@ -194,8 +190,6 @@ def read_agent_session_transcript(
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
     if provider == "opencode":
         markdown = _read_opencode_transcript(normalized_id, home, max_bytes=max_bytes, tail=tail)
-    elif provider == "athena":
-        markdown = _read_athena_transcript(normalized_id, home, max_bytes=max_bytes, tail=tail)
     elif provider == "claude":
         markdown = _read_claude_transcript(normalized_id, home, max_bytes=max_bytes, tail=tail)
     elif provider == "hermes":
@@ -691,122 +685,6 @@ def _read_opencode_transcript(session_id: str, home: Path, *, max_bytes: int, ta
             if rendered:
                 output.add(rendered)
                 output.add("")
-    finally:
-        rows.close()
-    return output.text()
-
-
-def _athena_index_path(home: Path) -> Path:
-    configured = os.environ.get("ATHENA_CODE_HOME")
-    # Honor the override only for the real home directory so callers that pass
-    # an explicit home_dir (tests) stay isolated. Resolve both sides because
-    # _same_path does not follow symlinks and Path.home() may be a symlink.
-    if configured and _same_path(home.resolve(), Path.home().expanduser().resolve()):
-        return Path(configured).expanduser().resolve() / "context" / "sessions.db"
-    return home / ".athena-code" / "context" / "sessions.db"
-
-
-def _read_athena_sessions(workspace: Path | None, home: Path) -> list[AgentSession]:
-    db_path = _athena_index_path(home)
-    if not db_path.exists() or not _sqlite_user_version(db_path, minimum=2):
-        return []
-    workspace_sql = ""
-    params: tuple[Any, ...] = ()
-    if workspace is not None:
-        filter_sql, filter_params = _workspace_sql_filter("m.workspace", workspace)
-        workspace_sql = f"and {filter_sql}"
-        params = filter_params
-    rows = _query_sqlite(
-        db_path,
-        f"""
-        select m.session_id, m.workspace,
-               (select text from messages first_user
-                where first_user.agent = 'athena'
-                  and first_user.session_id = m.session_id
-                  and first_user.workspace = m.workspace
-                  and first_user.role = 'user'
-                order by first_user.id asc
-                limit 1),
-               min(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end),
-               max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end),
-               count(*)
-        from messages m
-        where m.agent = 'athena' {workspace_sql}
-        group by m.session_id, m.workspace
-        order by (max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end) is null),
-                 max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end) desc,
-                 max(id) desc
-        limit ?
-        """,
-        (*params, MAX_PROVIDER_ROWS),
-    )
-    sessions: list[AgentSession] = []
-    for row in rows:
-        session_id = _string_value(row[0])
-        session_workspace = _string_value(row[1]) or (str(workspace) if workspace else "")
-        if not session_id or (workspace is not None and not _same_or_descendant_path(session_workspace, workspace)):
-            continue
-        created_at = _nullable_string(row[3]) or datetime.fromtimestamp(0, timezone.utc).isoformat().replace("+00:00", "Z")
-        updated_at = _nullable_string(row[4]) or created_at
-        sessions.append(
-            AgentSession(
-                id=session_id,
-                provider="athena",
-                title=_clean_session_title(_nullable_string(row[2])) or "Athena Code session",
-                workspace=session_workspace,
-                branch=None,
-                model=None,
-                agent="Athena Code",
-                created_at=created_at,
-                updated_at=updated_at,
-                status="historical",
-                terminal_id=None,
-                pid=None,
-                resume_command=f"athena-code --session {_quote_shell_arg(session_id)} {_quote_shell_arg(session_workspace or str(workspace or ''))}",
-                metadata={"turns": _string_value(row[5])},
-            )
-        )
-    return sessions
-
-
-def _read_athena_transcript(session_id: str, home: Path, *, max_bytes: int, tail: bool) -> str:
-    db_path = _athena_index_path(home)
-    if not db_path.exists() or not _sqlite_user_version(db_path, minimum=2):
-        return ""
-    rows = iter(_iter_sqlite(
-        db_path,
-        """
-        select workspace, role, ts, text
-        from messages
-        where agent = 'athena' and session_id = ?
-        order by id asc
-        limit ?
-        """,
-        (session_id, MAX_PROVIDER_ROWS),
-    ))
-    first_row = next(rows, None)
-    if first_row is None:
-        rows.close()
-        return ""
-    workspace = _string_value(first_row[0])
-    output = _BoundedTextJoiner("\n", max_bytes=max_bytes, tail=tail)
-    for item in ("# Athena Code Session Transcript", "", f"- session: {session_id}"):
-        output.add(item)
-    if workspace:
-        output.add(f"- workspace: {workspace}")
-    for item in ("", "## Indexed Turns", ""):
-        output.add(item)
-    try:
-        for _workspace, role, ts, text in chain((first_row,), rows):
-            if output.full:
-                break
-            label = _string_value(role).title() or "Message"
-            timestamp = _string_value(ts)
-            heading = f"### {label}{f' ({timestamp})' if timestamp else ''}"
-            body = _string_value(text).strip()
-            if body:
-                for item in (heading, "", body, ""):
-                    output.add(item)
     finally:
         rows.close()
     return output.text()
@@ -1560,15 +1438,6 @@ def _iter_sqlite(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> Gener
         return
 
 
-def _sqlite_user_version(db_path: Path, *, minimum: int) -> bool:
-    rows = _query_sqlite(db_path, "pragma user_version")
-    version = rows[0][0] if rows and rows[0] else None
-    if isinstance(version, int) and version >= minimum:
-        return True
-    logger.debug("Skipping agent session index %s: sqlite user_version %r is below %d", db_path, version, minimum)
-    return False
-
-
 def _merge_sessions(sessions: list[AgentSession]) -> list[AgentSession]:
     by_key: dict[str, AgentSession] = {}
     for session in sessions:
@@ -1595,10 +1464,6 @@ def _matches_query(session: AgentSession, query: str) -> bool:
         if value
     ).lower()
     return all(term in haystack for term in terms)
-
-
-def _same_path(left: str | Path, right: str | Path) -> bool:
-    return _normalize_path(left) == _normalize_path(right)
 
 
 def _same_or_descendant_path(candidate: str | Path, workspace: str | Path) -> bool:

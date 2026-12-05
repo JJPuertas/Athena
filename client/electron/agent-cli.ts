@@ -44,10 +44,6 @@ const HERMES = installer(
   "curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash",
 );
 const GROK = installer("irm https://x.ai/cli/install.ps1 | iex", "curl -fsSL https://x.ai/cli/install.sh | bash");
-const ATHENA_CODE = installer(
-  "irm https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.ps1 | iex",
-  "curl -fsSL https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.sh | bash",
-);
 
 export const AGENT_CLIS: Record<AgentCliKind, AgentCliSpec> = {
   claude: {
@@ -74,11 +70,6 @@ export const AGENT_CLIS: Record<AgentCliKind, AgentCliSpec> = {
     kind: "grok", label: "Grok", executable: "grok", npmPackage: null,
     install: GROK, update: GROK,
     docsUrl: "https://docs.x.ai/build/overview",
-  },
-  athena: {
-    kind: "athena", label: "Athena Code", executable: "athena-code", npmPackage: null,
-    install: ATHENA_CODE, update: ATHENA_CODE,
-    docsUrl: "https://github.com/luckeyfaraday/athena-code",
   },
 };
 
@@ -294,7 +285,7 @@ export function setupScriptLaunch(
   };
 }
 
-// Installers (Grok, Athena Code, Hermes) add their folder to the user's PATH in the registry, but a running app keeps
+// Installers (Grok, Hermes) add their folder to the user's PATH in the registry, but a running app keeps
 // the PATH it started with. Pick up new entries so a freshly installed agent launches without restarting Athena.
 export async function refreshPathFromSystem(): Promise<boolean> {
   if (!isWindows) return false;

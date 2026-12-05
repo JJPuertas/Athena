@@ -88,10 +88,10 @@ export class SessionIndexClient {
   }
 
   /**
-   * Historical sessions from every native provider (Codex, OpenCode, Athena
-   * Code, Claude, Hermes, Grok), scanned in the index child. Resolves null
-   * only when the child cannot answer and no earlier result is known, so the
-   * caller decides how to degrade.
+   * Historical sessions from every native provider (Codex, OpenCode, Claude,
+   * Hermes, Grok), scanned in the index child. Resolves null only when the
+   * child cannot answer and no earlier result is known, so the caller decides
+   * how to degrade.
    */
   listAgentSessions(workspace: string): Promise<AgentSession[] | null> {
     return this.enqueue("list-agent-sessions", workspace) as Promise<AgentSession[] | null>;

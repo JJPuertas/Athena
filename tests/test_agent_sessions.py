@@ -380,12 +380,10 @@ def test_reads_opencode_transcript_from_message_parts(tmp_path: Path) -> None:
     assert "Here is the SEO plan." in transcript
 
 
-def test_lists_athena_code_sessions_from_native_index(tmp_path: Path) -> None:
+def test_athena_code_sessions_are_not_listed(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "project"
-    other_workspace = tmp_path / "other"
     workspace.mkdir()
-    other_workspace.mkdir()
     db_path = home / ".athena-code" / "context" / "sessions.db"
     db_path.parent.mkdir(parents=True)
     with sqlite3.connect(db_path) as connection:
@@ -405,127 +403,12 @@ def test_lists_athena_code_sessions_from_native_index(tmp_path: Path) -> None:
         )
         connection.execute(
             "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("athena", "athena-session-1", str(workspace), "user", "2026-06-10T10:00:00Z", "Add native Athena Code sessions"),
-        )
-        connection.execute(
-            "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("athena", "athena-session-1", str(workspace), "assistant", "2026-06-10T10:05:00Z", "Implemented the session provider."),
-        )
-        connection.execute(
-            "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("opencode", "opencode-session", str(workspace), "user", "2026-06-10T11:00:00Z", "Ignore scanned OpenCode rows"),
-        )
-        connection.execute(
-            "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("athena", "athena-other", str(other_workspace), "user", "2026-06-10T12:00:00Z", "Other workspace"),
+            ("athena", "athena-session-1", str(workspace), "user", "2026-06-10T10:00:00Z", "Left behind by Athena Code"),
         )
 
-    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="athena")
-    transcript = read_agent_session_transcript("athena", "athena-session-1", home_dir=home)
-
-    assert [session.id for session in sessions] == ["athena-session-1"]
-    assert sessions[0].provider == "athena"
-    assert sessions[0].title == "Add native Athena Code sessions"
-    assert sessions[0].agent == "Athena Code"
-    assert sessions[0].metadata["turns"] == "2"
-    assert sessions[0].resume_command == f'athena-code --session "athena-session-1" "{workspace}"'
-    assert "# Athena Code Session Transcript" in transcript
-    assert "Implemented the session provider." in transcript
-
-
-def test_athena_filters_workspace_before_provider_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = tmp_path / "home"
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    db_path = home / ".athena-code" / "context" / "sessions.db"
-    db_path.parent.mkdir(parents=True)
-    monkeypatch.setattr(agent_sessions, "MAX_PROVIDER_ROWS", 2)
-    with sqlite3.connect(db_path) as connection:
-        connection.execute("pragma user_version = 2")
-        connection.execute(
-            """
-            create table messages (
-              id integer primary key autoincrement,
-              agent text not null,
-              session_id text not null,
-              workspace text not null,
-              role text not null,
-              ts text not null,
-              text text not null
-            )
-            """
-        )
-        connection.execute(
-            "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("athena", "wanted-old", str(workspace), "user", "2026-01-01T00:00:00Z", "Wanted"),
-        )
-        for index in range(3):
-            connection.execute(
-                "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-                ("athena", f"other-{index}", str(tmp_path / "other"), "user", f"2026-06-0{index + 1}T00:00:00Z", "Other"),
-            )
-
-    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="athena")
-
-    assert [session.id for session in sessions] == ["wanted-old"]
-
-
-def _seed_athena_index(db_path: Path, workspace: Path, *, user_version: int) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as connection:
-        connection.execute(f"pragma user_version = {user_version}")
-        connection.execute(
-            """
-            create table messages (
-              id integer primary key autoincrement,
-              agent text not null,
-              session_id text not null,
-              workspace text not null,
-              role text not null,
-              ts text not null,
-              text text not null
-            )
-            """
-        )
-        connection.execute(
-            "insert into messages (agent, session_id, workspace, role, ts, text) values (?, ?, ?, ?, ?, ?)",
-            ("athena", "athena-session-1", str(workspace), "user", "2026-06-10T10:00:00Z", "Add native Athena Code sessions"),
-        )
-
-
-def test_athena_index_version_gate_rejects_older_and_accepts_newer_schemas(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    db_path = home / ".athena-code" / "context" / "sessions.db"
-    _seed_athena_index(db_path, workspace, user_version=1)
-
-    assert list_native_agent_sessions(workspace, home_dir=home, provider="athena") == []
-    with pytest.raises(FileNotFoundError):
+    assert list_native_agent_sessions(workspace, home_dir=home) == []
+    with pytest.raises(ValueError, match="Unsupported session provider"):
         read_agent_session_transcript("athena", "athena-session-1", home_dir=home)
-
-    with sqlite3.connect(db_path) as connection:
-        connection.execute("pragma user_version = 3")
-
-    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="athena")
-    assert [session.id for session in sessions] == ["athena-session-1"]
-
-
-def test_athena_code_home_override_survives_symlinked_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    real_home = tmp_path / "real-home"
-    real_home.mkdir()
-    linked_home = tmp_path / "linked-home"
-    linked_home.symlink_to(real_home)
-    athena_home = tmp_path / "athena-home"
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    _seed_athena_index(athena_home / "context" / "sessions.db", workspace, user_version=2)
-
-    monkeypatch.setattr(Path, "home", lambda: linked_home)
-    monkeypatch.setenv("ATHENA_CODE_HOME", str(athena_home))
-
-    sessions = list_native_agent_sessions(workspace, provider="athena")
-    assert [session.id for session in sessions] == ["athena-session-1"]
 
 
 def test_lists_claude_jsonl_sessions(tmp_path: Path) -> None:

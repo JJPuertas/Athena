@@ -192,11 +192,10 @@ function pad2(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-// OpenCode (and the Athena Code fork, which keeps OpenCode's storage layout)
-// writes sessions to a sqlite database whose filename embeds the build
-// channel: `opencode.db` for release channels, `opencode-<channel>.db`
-// otherwise (Athena Code builds currently produce `opencode-.db`). Scanning
-// for every variant keeps discovery working across builds and upgrades.
+// OpenCode writes sessions to a sqlite database whose filename embeds the
+// build channel: `opencode.db` for release channels, `opencode-<channel>.db`
+// otherwise. Scanning for every variant keeps discovery working across builds
+// and upgrades.
 export function openCodeDatabaseCandidates(dataDir = path.join(os.homedir(), ".local", "share", "opencode")): string[] {
   let names: string[];
   try {

@@ -5,7 +5,7 @@ import { formatBytes } from "./disk-guard.js";
 
 export { formatBytes };
 
-// Spawning another heavyweight agent (Claude/Codex/Athena Code are each
+// Spawning another heavyweight agent (Claude/Codex are each
 // ~300-500 MiB resident plus their own MCP server) onto a machine whose RAM and
 // swap are already exhausted does not fail cleanly with an OOM kill — it drags
 // the whole desktop into swap thrashing, which users experience as Athena

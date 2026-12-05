@@ -7,7 +7,7 @@ import { terminalInputWritesForKind } from "../../dist-electron/input-sequencing
 import { ChatTranscriptParser } from "../../src/chat-parse.ts";
 
 test("missing replies: chat and terminal injection agree for every agent", async () => {
-  for (const kind of ["codex", "claude", "opencode", "athena", "hermes", "grok"]) {
+  for (const kind of ["codex", "claude", "opencode", "hermes", "grok"]) {
     const writes = [];
     await writePromptSequence(kind, "first line\nsecond line", async (data) => { writes.push(data); }, async () => {});
     assert.deepEqual(writes, terminalInputWritesForKind(kind, "first line\nsecond line").map((step) => step.data));

@@ -308,11 +308,7 @@ def read_chat_messages(
     hint = Path(workspace) if workspace and Path(workspace).is_absolute() else None
     if provider in ("codex", "claude", "grok", "hermes"):
         return _file_snapshot(provider, session_id, home, hint)
-    if provider == "athena":
-        db = sessions._athena_index_path(home)
-        rows = sessions._query_sqlite(db, "select id, role, substr(text, -?), ts from messages where agent = 'athena' and session_id = ? order by id desc limit ?", (MAX_TEXT_CHARS, session_id, MAX_MESSAGES))
-        messages = [item for row in reversed(rows) if (item := _message(f"athena-{row[0]}", row[1], row[2], row[3]))]
-    elif provider == "opencode":
+    if provider == "opencode":
         db = home / ".local" / "share" / "opencode" / "opencode.db"
         rows = sessions._query_sqlite(db, """
             select m.id, m.data, p.data from

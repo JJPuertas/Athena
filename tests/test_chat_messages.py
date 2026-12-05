@@ -84,7 +84,7 @@ def test_bounded_tail_keeps_complete_records_and_stable_ids(tmp_path: Path, monk
     assert second[-1]["text"] == "again"
 
 
-@pytest.mark.parametrize("provider", ["codex", "claude", "grok", "hermes", "opencode", "athena"])
+@pytest.mark.parametrize("provider", ["codex", "claude", "grok", "hermes", "opencode"])
 def test_rejects_paths_as_session_ids(tmp_path: Path, provider: str) -> None:
     with pytest.raises(ValueError):
         read_chat_messages(provider, "../secrets", home_dir=tmp_path)
@@ -119,16 +119,9 @@ def test_opencode_groups_text_parts_and_excludes_reasoning(tmp_path: Path) -> No
     assert [m["text"] for m in read_chat_messages("opencode", "chat", home_dir=tmp_path)["messages"]] == ["first\nsecond"]
 
 
-def test_athena_reads_the_latest_turns_in_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "index.db"
-    monkeypatch.setattr(chat.sessions, "_athena_index_path", lambda home: path)
-    with sqlite3.connect(path) as db:
-        db.execute("create table messages (id int, agent text, session_id text, role text, text text, ts text)")
-        db.executemany("insert into messages values (?, 'athena', 'chat', 'assistant', ?, null)", [(i, str(i)) for i in range(120)])
-    messages = read_chat_messages("athena", "chat", home_dir=tmp_path)["messages"]
-    assert len(messages) == 100
-    assert messages[0]["text"] == "20"
-    assert messages[-1]["text"] == "119"
+def test_athena_code_is_not_a_chat_provider(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unsupported session provider"):
+        read_chat_messages("athena", "chat", home_dir=tmp_path)
 
 
 def test_codex_index_finds_older_sessions_without_directory_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,7 +183,7 @@ def test_launch_context_prompt_is_hidden_and_only_its_task_is_shown(tmp_path: Pa
 
 
 @pytest.mark.parametrize(("prompt", "expected"), [
-    # OpenCode, Athena Code and Grok receive the prompt flattened onto one line.
+    # OpenCode and Grok receive the prompt flattened onto one line.
     (" ".join(CONTEXT_PROMPT.split("\n")), "Fix the login bug and add a test"),
     ("# Athena Task\nWorkspace: /p\nAgent: Codex\nCurrent user instructions have priority.", None),
     ("# Athena Tools\n\nWorkspace: /p\nAgent: Codex\n\nThis is launch routing information only.", None),

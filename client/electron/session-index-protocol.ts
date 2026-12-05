@@ -7,7 +7,7 @@ export type HermesIndexedSession = {
   updatedAt: string;
 };
 
-export type AgentSessionProvider = "codex" | "opencode" | "athena" | "claude" | "hermes" | "grok";
+export type AgentSessionProvider = "codex" | "opencode" | "claude" | "hermes" | "grok";
 
 export type AgentSession = {
   id: string;

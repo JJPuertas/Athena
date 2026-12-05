@@ -418,8 +418,8 @@ const SINGLE_NORMALIZED_CHROME = [
   /- Context Workspace owns app-side tools/,
   /- Agents should consume this generated recall/,
   /Native agent sessions for this workspace:/,
-  /-\s+\d{4}-\d{2}-\d{2}T.*\[(?:codex|opencode|athena|claude|hermes),/,
-  /resume:\s+`?(?:codex|opencode|athena-code|claude|hermes)\s+/,
+  /-\s+\d{4}-\d{2}-\d{2}T.*\[(?:codex|opencode|claude|hermes),/,
+  /resume:\s+`?(?:codex|opencode|claude|hermes)\s+/,
   /Hermes memory is attached below/,
   /No Hermes memory entries are available\./,
   // isLowValueFragment (tested on the once-normalized line)

@@ -271,22 +271,6 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
       resumeArgs: (cwd, sessionId) => `grok --cwd ${quoteShell(cwd)} -r ${quoteShell(sessionId)}`,
     };
   }
-  if (kind === "athena") {
-    // Athena Code is a standalone opencode fork installed like any other
-    // agent CLI, so it shares opencode's argument shape.
-    return {
-      label: "Athena Code",
-      executable: "athena-code",
-      powerShellCommand: "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim(); $agentArgs = $modelArgs + @('--prompt', $agentPrompt, $workspace); & $agentCommand @agentArgs",
-      powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @($workspace); & $agentCommand @agentArgs",
-      resumePowerShellCommand: "$agentArgs = @('--session', $sessionId, $workspace); & $agentCommand @agentArgs",
-      args: (cwd, promptPath, _shell, _mcp, _newSessionId, model) => {
-        const base = promptPath ? `--prompt "$(tr '\\r\\n' '  ' < ${quoteShell(promptPath)})" ${quoteShell(cwd)}` : quoteShell(cwd);
-        return `${modelBashArg(model)} ${base}`.trim();
-      },
-      resumeArgs: (cwd, sessionId) => `athena-code --session ${quoteShell(sessionId)} ${quoteShell(cwd)}`,
-    };
-  }
   if (kind === "opencode") {
     return {
       label: "OpenCode",

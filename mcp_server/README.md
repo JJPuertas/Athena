@@ -61,7 +61,7 @@ context_workspace_read_agent_session(provider, session_id, max_bytes?, tail?)
 ```
 
 Use `context_workspace_summarize_agent_sessions` when native
-Codex/OpenCode/Athena Code/Claude/Hermes session history would help answer a
+Codex/OpenCode/Claude/Hermes session history would help answer a
 question, and `context_workspace_read_agent_session` to read one transcript.
 
 Direct Hermes request/response tool:
@@ -90,8 +90,7 @@ context_workspace_inject_terminal_input(target, text)
 ```
 
 Use `context_workspace_spawn_agent` when Hermes should start Codex, OpenCode,
-Athena Code, Claude, or Grok for a user task. Pass `agent_type="athena-code"` or
-`agent_type="athena"` for Athena Code. It opens a visible Command Room PTY
+Claude, or Grok for a user task. It opens a visible Command Room PTY
 through Electron control and injects only a compact task prompt; it does not
 inject Hermes memory automatically. Set `open_workspace=true` when the target
 project is not already open in Athena, or call
@@ -109,8 +108,7 @@ Context modes:
 
 Use `context_workspace_spawn_terminal` only when Hermes needs lower-level
 terminal control, such as opening a shell, Hermes pane, grid, or explicit resume.
-Its `kind` accepts `shell`, `hermes`, `codex`, `opencode`, `claude`, `athena`,
-`athena-code`, and `grok`; Athena Code live handles use the `athena#N` form.
+Its `kind` accepts `shell`, `hermes`, `codex`, `opencode`, `claude`, and `grok`.
 
 Use `context_workspace_list_live_terminals` before messaging a running agent.
 Pick the returned `id`, `providerSessionId`, or `<kind>#<n>` handle, then call

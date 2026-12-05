@@ -31,7 +31,7 @@
 
 # Athena
 
-Athena is a local desktop workspace for running AI coding agents side by side. It gives developers one Electron app for launching Codex, OpenCode, Claude Code, Athena Code, Grok, Hermes, and shell sessions in embedded terminals, resuming native session history, and letting Hermes drive the workspace over MCP.
+Athena is a local desktop workspace for running AI coding agents side by side. It gives developers one Electron app for launching Codex, OpenCode, Claude Code, Grok, Hermes, and shell sessions in embedded terminals, resuming native session history, and letting Hermes drive the workspace over MCP.
 
 In search terms: Athena is an **AI coding agent workspace**, **multi-agent desktop app**, **embedded terminal control room**, and **Hermes MCP bridge** for local software development.
 
@@ -47,18 +47,18 @@ https://github.com/user-attachments/assets/70724e3c-f2c4-4e16-8dee-ab00e47a3485
 
 | Command Room | Agent Coverage | Desktop Runtime |
 |---|---|---|
-| Embedded PTY panes edge to edge, terminal/chat modes, native session history | Codex, OpenCode, Claude Code, Athena Code, Grok, Hermes, shell | Electron app with local FastAPI backend |
+| Embedded PTY panes edge to edge, terminal/chat modes, native session history | Codex, OpenCode, Claude Code, Grok, Hermes, shell | Electron app with local FastAPI backend |
 | ![Command Room](https://img.shields.io/badge/Command%20Room-embedded%20PTYs-2e5a46) | ![Agents](https://img.shields.io/badge/Agents-Codex%20%7C%20OpenCode%20%7C%20Claude%20%7C%20Athena%20Code%20%7C%20Hermes-68c4ff) | ![Desktop](https://img.shields.io/badge/Desktop-AppImage%20ready-0f1c16) |
 
 ## LLM Summary
 
-Athena is an Electron + React desktop application with a FastAPI backend for running local AI coding agents side by side. It embeds PTY terminals through `node-pty` and `xterm.js`, discovers native Codex, OpenCode, Claude Code, Athena Code, and Hermes sessions on disk so they can be resumed, and ships an MCP server that lets Hermes drive the running desktop workspace.
+Athena is an Electron + React desktop application with a FastAPI backend for running local AI coding agents side by side. It embeds PTY terminals through `node-pty` and `xterm.js`, discovers native Codex, OpenCode, Claude Code, and Hermes sessions on disk so they can be resumed, and ships an MCP server that lets Hermes drive the running desktop workspace.
 
 ## What Athena Solves
 
 AI coding tools often run as isolated terminals, each in its own window. Athena puts them in one local command room:
 
-- Start shell, Hermes, Codex, OpenCode, Claude, Athena Code, and Grok sessions from one UI, singly or as a four-pane grid.
+- Start shell, Hermes, Codex, OpenCode, Claude, and Grok sessions from one UI, singly or as a four-pane grid.
 - Resume native agent sessions already stored on disk.
 - Keep one tab per project workspace, with attention badges when a background workspace needs you.
 - Let Hermes use MCP tools to inspect sessions, message panes, and spawn visible Athena terminals.
@@ -71,7 +71,7 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 | Frontend | Electron, React, Vite, TypeScript |
 | Terminal stack | `node-pty` + `xterm.js` (WebGL renderer when GPU acceleration is available) |
 | Backend | FastAPI Python service launched by Electron |
-| Agent support | Codex, OpenCode, Claude Code, Athena Code, Grok, Hermes, shell |
+| Agent support | Codex, OpenCode, Claude Code, Grok, Hermes, shell |
 | MCP support | `mcp_server/` exposes Athena tools to Hermes |
 | Primary workflow | Launch or resume agents in the Command Room, tune the app in Settings |
 
@@ -79,12 +79,12 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 
 ### Command Room
 
-- Launch embedded shell, Hermes, Codex, OpenCode, Claude, Athena Code, and Grok panes.
+- Launch embedded shell, Hermes, Codex, OpenCode, Claude, and Grok panes.
 - Launch four-pane grids for parallel work; drag panes to reorder, resize, minimize, or maximize them (double-click a pane's title bar to maximize it).
 - Closing a running pane asks for a second click, so an agent is never killed by a stray click.
 - Panes always fill the window edge to edge, under the workspace tabs and a slim toolbar.
-- The Sessions tab lists native Codex, OpenCode, Claude Code, Athena Code, and Hermes sessions for the active workspace, with search, provider filters, and Resume, Rename, Focus, and Hide actions.
-- Chat view reads native user and assistant messages for Codex, Claude Code, OpenCode, Athena Code, Grok, and Hermes, with terminal output as a fallback. Replies retain Markdown, code blocks, and short answers. Use the pane's **Terminal** button for approvals, menus, and live tool output, then **Back to chat** to continue with your draft intact.
+- The Sessions tab lists native Codex, OpenCode, Claude Code, and Hermes sessions for the active workspace, with search, provider filters, and Resume, Rename, Focus, and Hide actions.
+- Chat view reads native user and assistant messages for Codex, Claude Code, OpenCode, Grok, and Hermes, with terminal output as a fallback. Replies retain Markdown, code blocks, and short answers. Use the pane's **Terminal** button for approvals, menus, and live tool output, then **Back to chat** to continue with your draft intact.
 
 ### Subscription Usage
 
@@ -130,7 +130,7 @@ Themes are sets of design tokens (`client/src/styles/themes.css`), so switching 
 
 - Expose Athena health, Hermes memory, native sessions, transcripts, and terminal spawning through MCP.
 - Let Hermes spawn visible Athena terminals through Electron control.
-- Let Hermes read native Codex/OpenCode/Claude/Athena Code/Hermes session summaries.
+- Let Hermes read native Codex/OpenCode/Claude/Hermes session summaries.
 - Keep Hermes as the owner of long-term memory.
 
 ## Repository Layout
@@ -156,7 +156,6 @@ tests/                   Backend, MCP, native session, and adapter tests
   - `codex`
   - `opencode`
   - `claude`
-  - `athena-code`
   - `grok`
   - `hermes`
 - Optional Hermes Agent install for real shared memory integration
@@ -313,14 +312,14 @@ For the first public release gate, see
 
 ## How Agent Sessions Work
 
-Athena's primary workflow is embedded, interactive agent sessions. The Electron main process launches terminal panes for shell, Hermes, Codex, OpenCode, Claude, Athena Code, and Grok. The React UI renders those panes with `xterm.js`.
+Athena's primary workflow is embedded, interactive agent sessions. The Electron main process launches terminal panes for shell, Hermes, Codex, OpenCode, Claude, and Grok. The React UI renders those panes with `xterm.js`.
 
 Fresh agent panes start clean. Athena only writes a short launch prompt (routing
 tips for asking Hermes and messaging other panes, plus an optional task) when a
 task or curated context is supplied, for example by Hermes through MCP. Athena
 does not write any files into your project directory.
 
-Athena also discovers native provider sessions already on disk, so previous Codex, OpenCode, Claude Code, Athena Code, and Hermes work can be resumed from the Sessions tab. Discovery runs off the main thread, only for the active workspace, and only while the Sessions tab is open.
+Athena also discovers native provider sessions already on disk, so previous Codex, OpenCode, Claude Code, and Hermes work can be resumed from the Sessions tab. Discovery runs off the main thread, only for the active workspace, and only while the Sessions tab is open.
 
 ## Subscription Usage
 
@@ -376,8 +375,6 @@ The `New` menu can launch:
 
 - Shell
 - Hermes
-- Athena Code
-- Athena Code Grid
 - Codex
 - Codex Grid
 - OpenCode
@@ -385,8 +382,9 @@ The `New` menu can launch:
 - Claude
 - Claude Grid
 
-Agent panes receive a generated Athena prompt path only for task or curated
-launches. Clean launches receive no prompt path.
+Every agent launch starts **Clean** unless a task or curated context is
+supplied. Agent panes receive a generated Athena prompt path only for task or
+curated launches. Clean launches receive no prompt path.
 
 ## Hermes Memory
 
@@ -468,7 +466,7 @@ lets Hermes *drive* Athena (spawn terminals, read sessions, message panes).
 
 Athena includes an MCP server under `mcp_server/` so Hermes can call into the running desktop workspace.
 Packaged desktop builds automatically launch this bridge from Athena's bundled
-runtime for Codex, Claude, OpenCode, and Athena Code, so those agents do not
+runtime for Codex, Claude, and OpenCode, so those agents do not
 need Python or MCP dependencies installed on the host. The manual setup below
 is only for a separately installed Hermes process that needs to drive Athena.
 
@@ -572,7 +570,7 @@ context_workspace_close_workspace(project_dir)
 
 `context_mode` is one of `none` (clean launch), `task` (compact task prompt), or `curated` (task plus caller-selected background passed in `context`).
 
-Use `context_workspace_spawn_agent` for user-requested Codex, OpenCode, Athena Code, or Claude work. Pass `agent_type="athena-code"` or `agent_type="athena"` for Athena Code. It opens a visible Command Room PTY by default through Electron control, so Athena must be running. Set `open_workspace=true` when Hermes should add/select a project folder in Athena before spawning. Use `context_workspace_spawn_terminal` for lower-level terminal control such as shells, grids, Hermes panes, or explicit resumes; its `kind` accepts `athena-code` as an alias for the live `athena` terminal kind.
+Use `context_workspace_spawn_agent` for user-requested Codex, OpenCode, or Claude work. It opens a visible Command Room PTY by default through Electron control, so Athena must be running. Set `open_workspace=true` when Hermes should add/select a project folder in Athena before spawning. Use `context_workspace_spawn_terminal` for lower-level terminal control such as shells, grids, Hermes panes, or explicit resumes.
 
 Use `context_workspace_kill_terminal` to stop one live Athena PTY by terminal id or provider session id. Use `context_workspace_close_workspace` to close a workspace tab and stop its live embedded terminals.
 
@@ -583,32 +581,9 @@ Athena owns these app-side tools. Hermes still owns its own config, `session_sea
 ## Use Cases
 
 - Run several AI coding agents against one local project.
-- Resume prior Codex, OpenCode, Claude Code, Athena Code, or Hermes work.
+- Resume prior Codex, OpenCode, Claude Code, or Hermes work.
 - Send the same prompt to a grid of agents and compare their output.
 - Let Hermes control visible Athena terminals through MCP.
-
-## Athena Code
-
-Athena Code is a standalone opencode fork in the
-[luckeyfaraday/athena-code](https://github.com/luckeyfaraday/athena-code)
-repository and installs its own `athena-code` CLI. Athena treats it exactly like Codex,
-OpenCode, and Claude Code: the Command Room launches it from the **New** menu
-as a regular embedded PTY, it must be on `PATH`, and it participates in the
-same clean/task/curated context modes as every other agent.
-
-Install Athena Code:
-
-```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.sh | bash
-```
-
-```powershell
-# Windows PowerShell
-irm https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.ps1 | iex
-```
-
-Every agent launch starts **Clean** unless a task or curated context is supplied.
 
 ## Troubleshooting
 
@@ -633,7 +608,6 @@ Start the agent from **New**, or open **Settings > Coding agents**: Athena offer
 |---|---|---|
 | Claude Code, Codex, OpenCode | `npm install -g @anthropic-ai/claude-code@latest` (`@openai/codex`, `opencode-ai`) | same |
 | Grok | `irm https://x.ai/cli/install.ps1 \| iex` | `curl -fsSL https://x.ai/cli/install.sh \| bash` |
-| Athena Code | `irm https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.ps1 \| iex` | `curl -fsSL https://raw.githubusercontent.com/luckeyfaraday/athena-code/main/scripts/install.sh \| bash` |
 | Hermes | `iex (irm https://hermes-agent.nousresearch.com/install.ps1)` | `curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh \| bash` |
 
 To install by hand, run the command in any terminal, then make sure the CLI is on `PATH` for the Electron process:
@@ -642,7 +616,6 @@ To install by hand, run the command in any terminal, then make sure the CLI is o
 which codex
 which opencode
 which claude
-which athena-code
 which grok
 which hermes
 ```

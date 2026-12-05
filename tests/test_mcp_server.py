@@ -223,7 +223,8 @@ def test_spawn_agent_can_request_workspace_open(monkeypatch: pytest.MonkeyPatch,
     assert calls[0]["open_workspace"] is True
 
 
-def test_spawn_agent_accepts_athena_code_alias(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("agent_type", ["athena", "athena-code", "Athena Code"])
+def test_spawn_agent_rejects_athena_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent_type: str) -> None:
     calls: list[dict[str, object]] = []
 
     async def fake_spawn_terminal(**kwargs: object) -> dict[str, object]:
@@ -232,26 +233,13 @@ def test_spawn_agent_accepts_athena_code_alias(monkeypatch: pytest.MonkeyPatch, 
 
     monkeypatch.setattr(tools, "context_workspace_spawn_terminal", fake_spawn_terminal)
 
-    result = asyncio.run(tools.context_workspace_spawn_agent(str(tmp_path), "Review MCP routing", agent_type="athena-code"))
+    with pytest.raises(ValueError, match="Unsupported agent type"):
+        asyncio.run(tools.context_workspace_spawn_agent(str(tmp_path), "Review MCP routing", agent_type=agent_type))
 
-    assert result["mode"] == "visible_terminal"
-    assert calls == [
-        {
-            "project_dir": str(tmp_path),
-            "kind": "athena",
-            "count": 1,
-            "title": "Athena Code: Review MCP routing",
-            "session_label": "New",
-            "task": "Review MCP routing",
-            "context_mode": "task",
-            "context": None,
-            "open_workspace": False,
-            "model": None,
-        }
-    ]
+    assert calls == []
 
 
-def test_spawn_terminal_normalizes_athena_code_kind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_spawn_terminal_rejects_athena_code_kind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls: list[tuple[str, dict[str, object]]] = []
 
     class FakeElectronClient:
@@ -261,27 +249,10 @@ def test_spawn_terminal_normalizes_athena_code_kind(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(tools, "ContextWorkspaceElectronClient", FakeElectronClient)
 
-    result = asyncio.run(tools.context_workspace_spawn_terminal(str(tmp_path), kind="Athena Code"))
+    with pytest.raises(ValueError, match="Unsupported agent type"):
+        asyncio.run(tools.context_workspace_spawn_terminal(str(tmp_path), kind="Athena Code"))
 
-    assert result["sessions"] == [{"id": "terminal-1"}]
-    assert calls == [
-        (
-            "/terminals/spawn",
-            {
-                "project_dir": str(tmp_path),
-                "kind": "athena",
-                "count": 1,
-                "title": None,
-                "task": None,
-                "resume_session_id": None,
-                "session_label": None,
-                "context_mode": None,
-                "context": None,
-                "open_workspace": False,
-                "model": None,
-            },
-        )
-    ]
+    assert calls == []
 
 
 def test_open_workspace_posts_to_electron_control(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

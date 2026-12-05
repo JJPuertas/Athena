@@ -193,7 +193,6 @@ export type AgentScanCounters = {
 
 export type AgentSessionScannerOptions = {
   homeDir?: string;
-  athenaHome?: string;
   queryDatabase?: typeof querySqlite;
   listHermes?: (workspace: string) => Promise<HermesIndexedSession[]>;
   /** How long one Codex directory listing is shared between workspaces. */
@@ -224,7 +223,6 @@ type ClaudeFileMetadata = {
  */
 export class AgentSessionScanner {
   private readonly homeDir: string | null;
-  private readonly athenaHome: string | null;
   private readonly queryDatabase: typeof querySqlite;
   private readonly listHermesDefault: (workspace: string) => Promise<HermesIndexedSession[]>;
   private readonly claudeFiles = new FileMetadataCache<ClaudeFileMetadata>(CLAUDE_FILE_CACHE_MAX_ENTRIES);
@@ -234,7 +232,6 @@ export class AgentSessionScanner {
 
   constructor(options: AgentSessionScannerOptions = {}) {
     this.homeDir = options.homeDir ?? null;
-    this.athenaHome = options.athenaHome ?? null;
     this.queryDatabase = options.queryDatabase ?? querySqlite;
     this.listHermesDefault = options.listHermes ?? (async () => []);
     this.codexListing = memoizeAsyncWithTtl(
@@ -253,15 +250,14 @@ export class AgentSessionScanner {
     listHermes: (workspace: string) => Promise<HermesIndexedSession[]> = this.listHermesDefault,
   ): Promise<AgentSession[]> {
     const resolvedWorkspace = path.resolve(workspace);
-    const [codex, opencode, athena, claude, hermes, grok] = await Promise.all([
+    const [codex, opencode, claude, hermes, grok] = await Promise.all([
       this.readCodexSessions(resolvedWorkspace),
       this.readOpenCodeSessions(resolvedWorkspace),
-      this.readAthenaSessions(resolvedWorkspace),
       this.readClaudeSessions(resolvedWorkspace),
       readHermesSessions(resolvedWorkspace, listHermes),
       this.readGrokSessions(resolvedWorkspace),
     ]);
-    return mergeSessions([...codex, ...opencode, ...athena, ...claude, ...hermes, ...grok]);
+    return mergeSessions([...codex, ...opencode, ...claude, ...hermes, ...grok]);
   }
 
   private home(): string {
@@ -434,49 +430,6 @@ export class AgentSessionScanner {
         pid: null,
         resumeCommand: id ? `opencode ${quoteShellArg(workspace)} --session ${quoteShellArg(id)}` : null,
         metadata: {},
-      };
-    }).filter((session) => Boolean(session.id));
-  }
-
-  private async readAthenaSessions(workspace: string): Promise<AgentSession[]> {
-    const athenaHome = this.athenaHome ?? (process.env.ATHENA_CODE_HOME || path.join(this.home(), ".athena-code"));
-    const dbPath = path.join(athenaHome, "context", "sessions.db");
-    if (!fs.existsSync(dbPath) || !await sqliteUserVersion(this.queryDatabase, dbPath, 2)) return [];
-    const workspaceFilter = workspaceSqlFilter("m.workspace", workspace);
-    const rows = await this.queryDatabase(dbPath, [
-      "select m.session_id, m.workspace,",
-      "(select text from messages first_user where first_user.agent = 'athena'",
-      "and first_user.session_id = m.session_id and first_user.workspace = m.workspace",
-      "and first_user.role = 'user' order by first_user.id asc limit 1),",
-      "min(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end),",
-      "max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end), count(*)",
-      "from messages m",
-      `where m.agent = 'athena' and ${workspaceFilter.sql}`,
-      "group by m.session_id, m.workspace",
-      "order by (max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end) is null),",
-      "max(case when ts glob '[12][0-9][0-9][0-9]-*' then ts end) desc, max(id) desc",
-      `limit ${MAX_PROVIDER_ROWS}`,
-    ].join(" "), workspaceFilter.params);
-    return rows.filter((row) => sameOrDescendantPath(stringValue(row[1]) || workspace, workspace)).map((row): AgentSession => {
-      const id = stringValue(row[0]);
-      const sessionWorkspace = stringValue(row[1]) || workspace;
-      const createdAt = nullableString(row[3]) ?? new Date(0).toISOString();
-      const updatedAt = nullableString(row[4]) ?? createdAt;
-      return {
-        id,
-        provider: "athena",
-        title: cleanSessionTitle(nullableString(row[2])) || "Athena Code session",
-        workspace: sessionWorkspace,
-        branch: null,
-        model: null,
-        agent: "Athena Code",
-        createdAt,
-        updatedAt,
-        status: "historical",
-        terminalId: null,
-        pid: null,
-        resumeCommand: id ? `athena-code --session ${quoteShellArg(id)} ${quoteShellArg(sessionWorkspace)}` : null,
-        metadata: { turns: stringValue(row[5]) },
       };
     }).filter((session) => Boolean(session.id));
   }
@@ -852,19 +805,6 @@ export function combineScanDiagnostics(
   };
 }
 
-const warnedSessionIndexes = new Set<string>();
-
-async function sqliteUserVersion(queryDatabase: typeof querySqlite, dbPath: string, minimum: number): Promise<boolean> {
-  const rows = await queryDatabase(dbPath, "pragma user_version", []);
-  const version = rows[0]?.[0];
-  if (typeof version === "number" && version >= minimum) return true;
-  if (!warnedSessionIndexes.has(dbPath)) {
-    warnedSessionIndexes.add(dbPath);
-    console.warn(`Skipping agent session index ${dbPath}: sqlite user_version ${String(version)} is below ${minimum}.`);
-  }
-  return false;
-}
-
 function mergeSessions(sessions: AgentSession[]): AgentSession[] {
   const byKey = new Map<string, AgentSession>();
   for (const session of sessions) {
@@ -900,7 +840,7 @@ function mergeSessions(sessions: AgentSession[]): AgentSession[] {
 }
 
 function isAgentKind(kind: string): kind is AgentSessionProvider {
-  return kind === "codex" || kind === "opencode" || kind === "athena" || kind === "claude" || kind === "hermes" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
 }
 
 function samePath(left: string, right: string): boolean {

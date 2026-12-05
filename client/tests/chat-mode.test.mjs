@@ -8,7 +8,7 @@ import {
 } from "../src/chat-mode.ts";
 
 test("all agent prompts use bracketed paste followed by a separate enter", () => {
-  for (const kind of ["codex", "claude", "opencode", "athena", "hermes", "grok"]) {
+  for (const kind of ["codex", "claude", "opencode", "hermes", "grok"]) {
     assert.deepEqual(promptWritesForKind(kind, "review the diff\nkeep the formatting"), ["\x1b[200~review the diff\nkeep the formatting\x1b[201~", "\r"]);
   }
 });

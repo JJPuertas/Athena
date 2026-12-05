@@ -127,7 +127,6 @@ async function writeFile(filePath, contents) {
 function scannerFor(home, overrides = {}) {
   return new AgentSessionScanner({
     homeDir: home,
-    athenaHome: path.join(home, ".athena-code"),
     queryDatabase: async () => [],
     codexListingShareMs: 0,
     ...overrides,
@@ -137,6 +136,16 @@ function scannerFor(home, overrides = {}) {
 function delta(after, before) {
   return Object.fromEntries(Object.keys(after).map((key) => [key, after[key] - before[key]]));
 }
+
+test("agent session scanner leaves an Athena Code index alone", async (t) => {
+  const home = await scannerHome(t);
+  await writeFile(path.join(home, ".athena-code", "context", "sessions.db"), "");
+  const queried = [];
+  const scanner = scannerFor(home, { queryDatabase: async (dbPath) => { queried.push(dbPath); return []; } });
+
+  assert.deepEqual(await scanner.list(path.join(home, "work", "project")), []);
+  assert.deepEqual(queried.filter((dbPath) => dbPath.includes(".athena-code")), []);
+});
 
 test("agent session scanner never re-reads a session file whose mtime and size are unchanged", async (t) => {
   const home = await scannerHome(t);

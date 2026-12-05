@@ -102,12 +102,11 @@ const launchOptions: readonly LaunchOption[] = [
   { kind: "claude", label: "Claude Code", detail: "Anthropic's coding agent" },
   { kind: "codex", label: "Codex", detail: "OpenAI's coding agent" },
   { kind: "opencode", label: "OpenCode", detail: "Open-source coding agent" },
-  { kind: "athena", label: "Athena Code", detail: "The Athena Code CLI" },
   { kind: "grok", label: "Grok", detail: "The Grok Build CLI" },
   { kind: "hermes", label: "Hermes", detail: "Long-term memory; can drive Athena over MCP" },
 ];
 
-const sessionProviders: readonly AgentSession["provider"][] = ["claude", "codex", "opencode", "athena", "grok", "hermes"];
+const sessionProviders: readonly AgentSession["provider"][] = ["claude", "codex", "opencode", "grok", "hermes"];
 const gridSize = 4;
 const dragThresholdPx = 4;
 const closeConfirmMs = 2_500;
@@ -987,7 +986,7 @@ function SessionsEmptyState({
     <div className="agentSessionsEmpty">
       <History size={28} />
       <strong>No agent sessions yet</strong>
-      <span>Sessions from Claude Code, Codex, OpenCode, Athena Code, Grok and Hermes in this workspace show up here, ready to resume.</span>
+      <span>Sessions from Claude Code, Codex, OpenCode, Grok and Hermes in this workspace show up here, ready to resume.</span>
     </div>
   );
 }
