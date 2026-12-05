@@ -298,6 +298,9 @@ test("a new task opens a worker with the right kind, title and a handoff that po
   assert.equal(spawn.workspace, workspace);
   assert.equal(spawn.kind, "codex");
   assert.equal(spawn.title, "Codex · review");
+  // The mailbox's replies folder, as the worker sees it from the workspace it runs in.
+  assert.equal(spawn.repliesPath, `.athena/orchestrator/${path.basename(paths.dir)}/replies`);
+  assert.equal(path.resolve(workspace, spawn.repliesPath), paths.repliesDir);
   const taskPath = path.join(paths.tasksDir, "01-codex-review.md");
   const replyPath = path.join(paths.repliesDir, "01-codex-review.md");
   assert.ok(spawn.task.includes(taskPath), spawn.task);
@@ -755,6 +758,7 @@ test("a changed model or effort restarts the worker on its own conversation, the
   assert.deepEqual({ ...restart, workspace: undefined }, {
     workspace: undefined, kind: "codex", title: "Codex · review", task: null, model: "gpt-x", effort: "xhigh",
     sessionLabel: "gpt-x · xhigh", resumeSessionId: first.providerSessionId,
+    repliesPath: host.spawned[0].repliesPath,
   });
   // ATHENA closed it: no "closed before replying" reply for the task it had not answered.
   await engine.paneExited(first.id);

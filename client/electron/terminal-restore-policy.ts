@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import { isOrchestratorId } from "./orchestrator.js";
-import { isAgentEffort, type AgentEffort } from "./terminal-launch.js";
+import { isAgentEffort, isOrchestratorRepliesPath, type AgentEffort } from "./terminal-launch.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -24,7 +24,8 @@ export type RestorableTerminal = {
 };
 
 export type OrchestratorRestoreState = { id: string; enabled: boolean };
-export type LaunchSettings = { model: string | null; effort: AgentEffort };
+// repliesPath: a Claude orchestrator worker's replies folder (terminal-launch's isOrchestratorRepliesPath).
+export type LaunchSettings = { model: string | null; effort: AgentEffort; repliesPath?: string };
 
 const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
 
@@ -50,7 +51,13 @@ export function restorableTerminalFromJson(value: unknown): RestorableTerminal |
   return {
     ...entry,
     ...(isOrchestratorRestoreState(orchestrator) ? { orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : {}),
-    ...(isLaunchSettings(launchSettings) ? { launchSettings: { model: launchSettings.model, effort: launchSettings.effort } } : {}),
+    ...(isLaunchSettings(launchSettings) ? {
+      launchSettings: {
+        model: launchSettings.model,
+        effort: launchSettings.effort,
+        ...(isOrchestratorRepliesPath(launchSettings.repliesPath) ? { repliesPath: launchSettings.repliesPath } : {}),
+      },
+    } : {}),
   };
 }
 

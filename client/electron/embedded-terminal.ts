@@ -113,7 +113,7 @@ import {
   type TerminalStreamAttachSnapshot,
   type TerminalStreamDelivery,
 } from "./terminal-output-stream.js";
-import { agentConfig, classifyAgentProcess, isAgentEffort, terminalLaunch, type AgentEffort } from "./terminal-launch.js";
+import { agentConfig, classifyAgentProcess, isAgentEffort, isOrchestratorRepliesPath, terminalLaunch, type AgentEffort } from "./terminal-launch.js";
 import {
   AGENT_CLIS,
   agentCliStatus,
@@ -167,6 +167,9 @@ export type EmbeddedTerminalSpawnOptions = {
   // Reasoning effort, for Claude, Codex and Gemini panes (other agents have none). A pane launched with one keeps its
   // model and effort when it is restored.
   effort?: AgentEffort;
+  // An orchestrator worker's replies folder, relative to the workspace. A Claude worker is launched able to write
+  // there without asking; the other agents ignore it.
+  repliesPath?: string;
   controlSource?: string;
   // A visible pane that installs, updates, or cleans up an agent CLI and exits with the command's status. The command
   // comes from agent-cli.ts, never from the caller. Such panes are not restored on the next start.
@@ -549,7 +552,11 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
             contextMode: "none",
             controlSource: "restore",
             // Only panes launched with an effort (orchestrator workers) saved these; others restore as before.
-            ...(entry.launchSettings ? { model: entry.launchSettings.model ?? undefined, effort: entry.launchSettings.effort } : {}),
+            ...(entry.launchSettings ? {
+              model: entry.launchSettings.model ?? undefined,
+              effort: entry.launchSettings.effort,
+              ...(entry.launchSettings.repliesPath ? { repliesPath: entry.launchSettings.repliesPath } : {}),
+            } : {}),
           }, { orchestrator: entry.orchestrator });
           if (session.status === "running") {
             launched = 1;
@@ -831,6 +838,8 @@ export async function spawnEmbeddedTerminal(
   if (options.effort !== undefined && !isAgentEffort(options.effort)) throw new Error(`Unknown effort level: ${String(options.effort)}`);
   // Agents without an effort setting ignore it.
   const effort = options.effort && (kind === "claude" || kind === "codex" || kind === "gemini") ? options.effort : null;
+  if (options.repliesPath !== undefined && !isOrchestratorRepliesPath(options.repliesPath)) throw new Error(`Not an orchestrator replies folder: ${String(options.repliesPath)}`);
+  const repliesPath = effort && kind === "claude" ? options.repliesPath ?? null : null;
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
@@ -855,7 +864,7 @@ export async function spawnEmbeddedTerminal(
     ? randomUUID()
     : null;
   const setupLaunch = setup ? await resolveAgentSetupLaunch(setup.agent, setup.action, cwd) : null;
-  const launch = setupLaunch ?? terminalLaunch(kind, cwd, promptPath, options.resumeSessionId, mcpWiring.launch, assignedSessionId, options.model, effort);
+  const launch = setupLaunch ?? terminalLaunch(kind, cwd, promptPath, options.resumeSessionId, mcpWiring.launch, assignedSessionId, options.model, effort, repliesPath);
   const sessionLabel = options.sessionLabel ?? defaultSessionLabel(kind, options.resumeSessionId ?? assignedSessionId ?? undefined);
   const providerSessionId = isAgentKind(kind) ? options.providerSessionId ?? options.resumeSessionId ?? assignedSessionId : null;
   const restoreEntry: RestorableTerminal = {
@@ -868,7 +877,7 @@ export async function spawnEmbeddedTerminal(
     resumeSessionId: isAgentKind(kind) ? options.resumeSessionId ?? providerSessionId : null,
     createdAt: new Date().toISOString(),
     ...(restored.orchestrator && supportsOrchestrator(kind) ? { orchestrator: { ...restored.orchestrator } } : {}),
-    ...(effort ? { launchSettings: { model: options.model ?? null, effort } } : {}),
+    ...(effort ? { launchSettings: { model: options.model ?? null, effort, ...(repliesPath ? { repliesPath } : {}) } } : {}),
   };
 
   const session: EmbeddedTerminalSession = {
@@ -1046,6 +1055,7 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
       ...(launch.resumeSessionId ? { resumeSessionId: launch.resumeSessionId } : {}),
       ...(launch.model ? { model: launch.model } : {}),
       effort: launch.effort,
+      repliesPath: launch.repliesPath,
       sessionLabel: launch.sessionLabel,
       controlSource: "orchestrator",
     });

@@ -136,6 +136,9 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         launchResumePowerShellCommand("claude", folder, "s-1", null, builderShell, "opus", "low"),
         launchResumePowerShellCommand("gemini", folder, "c-1", null, builderShell, null, "medium"),
         launchResumePowerShellCommand("codex", folder, "r-1", null, builderShell, "gpt-x", "xhigh"),
+        // An orchestrator worker: the grant for its replies folder reaches Claude whole, ahead of the other flags.
+        launchPowerShellCommand("claude", folder, prompt, null, null, "opus", builderShell, "high", ".athena/orchestrator/0a1b2c3d/replies"),
+        launchResumePowerShellCommand("claude", folder, "s-1", null, builderShell, null, "low", ".athena/orchestrator/0a1b2c3d/replies"),
       ]), [
         ["--model", "opus", "--effort", "high", text],
         ["--model", "gemini-4-neon-high", "--effort", "xhigh", "--prompt-interactive", text],
@@ -143,6 +146,8 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         ["--model", "opus", "--effort", "low", "--resume", "s-1"],
         ["--effort", "medium", "--conversation", "c-1"],
         ["-c", "shell_environment_policy.inherit=all", "resume", "--model", "gpt-x", "-c", 'model_reasoning_effort="xhigh"', "--cd", folder, "r-1"],
+        ["--allowedTools", "Edit(.athena/orchestrator/0a1b2c3d/replies/**)", "--model", "opus", "--effort", "high", text],
+        ["--allowedTools", "Edit(.athena/orchestrator/0a1b2c3d/replies/**)", "--effort", "low", "--resume", "s-1"],
       ]);
     });
     await t.test("Codex's quoted effort override survives a custom PowerShell launcher", () => {

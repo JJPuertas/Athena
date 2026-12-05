@@ -6,6 +6,7 @@ import {
   agentConfig,
   classifyAgentProcess,
   isAgentEffort,
+  isOrchestratorRepliesPath,
   launchCommand,
   launchHermesPowerShellCommand,
   launchPowerShellCommand,
@@ -497,4 +498,42 @@ test("a hostile model value stays quoted in every settings position", () => {
     launchCommand("gemini", "/ws", null, null, null, hostile, "high"),
     launchResumeCommand("claude", "/ws", "s-1", null, hostile, "high"),
   ]) assert.ok(command.includes(`--model ${quoteShell(hostile)}`), command);
+});
+
+const REPLIES = ".athena/orchestrator/0a1b2c3d/replies";
+const REPLIES_GRANT = "Edit(.athena/orchestrator/0a1b2c3d/replies/**)";
+
+test("a Claude orchestrator worker is launched able to write in its replies folder without asking", () => {
+  const ws = "/home/dev/project";
+  assert.ok(launchCommand("claude", ws, "/tmp/p.md", null, null, "opus", "high", REPLIES).includes(
+    `claude --allowedTools '${REPLIES_GRANT}' --model 'opus' --effort 'high' "$(cat '/tmp/p.md')"`));
+  assert.ok(launchResumeCommand("claude", ws, "s-1", null, "opus", "high", REPLIES).includes(
+    `claude --allowedTools '${REPLIES_GRANT}' --model 'opus' --effort 'high' --resume 's-1'`));
+  assert.ok(launchPowerShellCommand("claude", "C:/ws", null, null, null, null, "powershell.exe", "low", REPLIES).includes(
+    `$modelArgs = @('--allowedTools', '${REPLIES_GRANT}', '--effort', 'low')`));
+  assert.ok(launchResumePowerShellCommand("claude", "C:/ws", "s-1", null, "pwsh.exe", "opus", "xhigh", REPLIES).includes(
+    `$modelArgs = @('--allowedTools', '${REPLIES_GRANT}', '--model', 'opus', '--effort', 'xhigh')`));
+  const resumed = terminalLaunch("claude", ws, null, "s-1", null, null, "opus", "high", REPLIES);
+  assert.ok(resumed.args.join(" ").includes(REPLIES_GRANT));
+});
+
+test("the replies grant is Claude's alone, and always has a flag after it", () => {
+  const ws = "/home/dev/project";
+  // Codex and Gemini have no such flag, and write their replies under their own approval settings.
+  for (const kind of ["codex", "gemini"]) {
+    assert.equal(launchCommand(kind, ws, null, null, null, null, "low", REPLIES).includes("allowedTools"), false, kind);
+    assert.equal(launchPowerShellCommand(kind, "C:/ws", null, null, null, null, "pwsh.exe", "low", REPLIES).includes("allowedTools"), false, kind);
+  }
+  // --allowedTools takes every value up to the next flag: without the effort after it, it would swallow the task.
+  assert.equal(launchCommand("claude", ws, "/tmp/p.md", null, null, null, null, REPLIES).includes("allowedTools"), false);
+});
+
+test("only the replies folder of an orchestrator mailbox can be granted", () => {
+  assert.equal(isOrchestratorRepliesPath(REPLIES), true);
+  for (const invalid of ["**", ".athena", ".athena/orchestrator/0a1b2c3d", ".athena/orchestrator/0a1b2c3d/replies/..",
+    ".athena/orchestrator/../../replies", ".athena/orchestrator/XYZ/replies", "/home/dev/.athena/orchestrator/0a1b2c3d/replies",
+    ".athena\\orchestrator\\0a1b2c3d\\replies", `${REPLIES})`, `${REPLIES} Bash`, "", null, 7]) {
+    assert.equal(isOrchestratorRepliesPath(invalid), false, String(invalid));
+    assert.equal(launchCommand("claude", "/ws", null, null, null, null, "low", invalid).includes("allowedTools"), false, String(invalid));
+  }
 });

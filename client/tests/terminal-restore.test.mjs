@@ -76,6 +76,16 @@ test("a worker's model and effort come back with its restore entry; a malformed 
   }
 });
 
+test("a Claude worker's replies folder comes back with its settings; anything else in its place is dropped", () => {
+  const replies = ".athena/orchestrator/0a1b2c3d/replies";
+  const saved = entry("claude-3", "claude", "/home/dev/project", { launchSettings: { model: "opus", effort: "high", repliesPath: replies } });
+  assert.deepEqual(restorableTerminalFromJson(JSON.parse(JSON.stringify(saved))), saved);
+  for (const invalid of ["**", "../replies", 7, null]) {
+    const loaded = restorableTerminalFromJson({ ...entry("claude-4", "claude"), launchSettings: { model: "opus", effort: "high", repliesPath: invalid } });
+    assert.deepEqual(loaded.launchSettings, { model: "opus", effort: "high" }, String(invalid));
+  }
+});
+
 test("a malformed orchestrator field is dropped without losing the pane", () => {
   for (const orchestrator of [{ id: "../escape", enabled: true }, { id: "0a1b2c3d" }, "on", null]) {
     const loaded = restorableTerminalFromJson({ ...entry("gemini-1", "gemini"), orchestrator });

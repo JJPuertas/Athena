@@ -202,6 +202,10 @@ export type OrchestratorPane = {
   providerSessionId?: string | null;
 };
 
+function workspaceRelative(workspace: string, target: string): string {
+  return path.relative(path.resolve(workspace), target).split(path.sep).join("/");
+}
+
 export type OrchestratorWorkerLaunch = {
   kind: OrchestratorAgentKind;
   title: string;
@@ -212,6 +216,9 @@ export type OrchestratorWorkerLaunch = {
   effort: AgentEffort;
   sessionLabel: string;
   resumeSessionId: string | null;
+  // The mailbox's replies folder as the worker sees it from the workspace it runs in, with forward slashes. A
+  // Claude worker is launched able to write there without asking.
+  repliesPath: string;
 };
 
 export type OrchestratorMessageState = "pending" | "delivered" | "failed" | "unknown";
@@ -623,6 +630,7 @@ export class OrchestratorEngine {
         effort: settings.effort,
         sessionLabel: settingsLabel(settings),
         resumeSessionId: null,
+        repliesPath: workspaceRelative(mailbox.workspace, mailbox.paths.repliesDir),
       });
       pass.panes.push(pane);
       pass.launched = true;
@@ -656,6 +664,7 @@ export class OrchestratorEngine {
         effort: settings.effort,
         sessionLabel: settingsLabel(settings),
         resumeSessionId: existing.providerSessionId ?? null,
+        repliesPath: workspaceRelative(mailbox.workspace, mailbox.paths.repliesDir),
       });
       pass.panes.push(pane);
       pass.launched = true;
