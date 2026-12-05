@@ -9,7 +9,12 @@ import { memoizeAsyncWithTtl } from "./ttl-cache.js";
 import {
   boundedRecentJsonlFiles,
   claudeProjectPathCandidates,
+  GEMINI_HISTORY_TAIL_BYTES,
+  geminiCliHome,
+  geminiConversationExists,
+  parseGeminiHistoryLines,
   readLeadingLines,
+  readTrailingLines,
   type RecentJsonlFile,
 } from "./terminal-restore-policy.js";
 import { sessionIndexClient } from "./session-index-client.js";
@@ -250,14 +255,15 @@ export class AgentSessionScanner {
     listHermes: (workspace: string) => Promise<HermesIndexedSession[]> = this.listHermesDefault,
   ): Promise<AgentSession[]> {
     const resolvedWorkspace = path.resolve(workspace);
-    const [codex, opencode, claude, hermes, grok] = await Promise.all([
+    const [codex, opencode, claude, hermes, grok, gemini] = await Promise.all([
       this.readCodexSessions(resolvedWorkspace),
       this.readOpenCodeSessions(resolvedWorkspace),
       this.readClaudeSessions(resolvedWorkspace),
       readHermesSessions(resolvedWorkspace, listHermes),
       this.readGrokSessions(resolvedWorkspace),
+      this.readGeminiSessions(resolvedWorkspace),
     ]);
-    return mergeSessions([...codex, ...opencode, ...claude, ...hermes, ...grok]);
+    return mergeSessions([...codex, ...opencode, ...claude, ...hermes, ...grok, ...gemini]);
   }
 
   private home(): string {
@@ -465,6 +471,56 @@ export class AgentSessionScanner {
         if (session) sessions.push(session);
         if (sessions.length >= MAX_PROVIDER_ROWS) return sessions;
       }
+    }
+    return sessions;
+  }
+
+  // The Antigravity CLI (agy) behind Gemini logs every prompt to
+  // ~/.gemini/antigravity-cli/history.jsonl with its folder and conversation
+  // id. One session per conversation seen from this workspace (or a folder
+  // inside it) in the tail of that log, titled by its first prompt, and only
+  // while agy still keeps the conversation's database. The databases
+  // themselves are never read.
+  private async readGeminiSessions(workspace: string): Promise<AgentSession[]> {
+    const cliHome = geminiCliHome(this.home());
+    let lines: string[];
+    try {
+      ({ lines } = await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES));
+    } catch {
+      return [];
+    }
+    const conversations = new Map<string, { workspace: string; title: string | null; createdMs: number; updatedMs: number }>();
+    for (const entry of parseGeminiHistoryLines(lines)) {
+      if (!entry.conversationId || !entry.workspace || !sameOrDescendantPath(entry.workspace, workspace)) continue;
+      const prompt = entry.slashCommand ? null : entry.display;
+      const known = conversations.get(entry.conversationId);
+      if (!known) {
+        conversations.set(entry.conversationId, { workspace: entry.workspace, title: prompt, createdMs: entry.timestampMs, updatedMs: entry.timestampMs });
+        continue;
+      }
+      known.title ??= prompt;
+      known.updatedMs = Math.max(known.updatedMs, entry.timestampMs);
+    }
+    const sessions: AgentSession[] = [];
+    for (const [id, conversation] of conversations) {
+      if (!await geminiConversationExists(cliHome, id)) continue;
+      sessions.push({
+        id,
+        provider: "gemini",
+        title: cleanSessionTitle(conversation.title) || "Gemini session",
+        workspace: conversation.workspace,
+        branch: null,
+        model: null,
+        agent: null,
+        createdAt: new Date(conversation.createdMs).toISOString(),
+        updatedAt: new Date(conversation.updatedMs).toISOString(),
+        status: "historical",
+        terminalId: null,
+        pid: null,
+        resumeCommand: `agy --conversation ${quoteShellArg(id)}`,
+        metadata: {},
+      });
+      if (sessions.length >= MAX_PROVIDER_ROWS) break;
     }
     return sessions;
   }
@@ -840,7 +896,7 @@ function mergeSessions(sessions: AgentSession[]): AgentSession[] {
 }
 
 function isAgentKind(kind: string): kind is AgentSessionProvider {
-  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok" || kind === "gemini";
 }
 
 function samePath(left: string, right: string): boolean {

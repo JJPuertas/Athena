@@ -147,6 +147,44 @@ test("agent session scanner leaves an Athena Code index alone", async (t) => {
   assert.deepEqual(queried.filter((dbPath) => dbPath.includes(".athena-code")), []);
 });
 
+test("agent session scanner lists Gemini conversations from agy's history while their databases exist", async (t) => {
+  const home = await scannerHome(t);
+  const workspace = path.join(home, "work", "project");
+  const cliHome = path.join(home, ".gemini", "antigravity-cli");
+  const at = (offset) => 1_796_000_000_000 + offset;
+  const prompt = (conversationId, folder, offset, display, extra = {}) => ({
+    display, timestamp: at(offset), workspace: folder, ...(conversationId ? { conversationId } : {}), ...extra,
+  });
+  await writeFile(path.join(cliHome, "history.jsonl"), jsonl([
+    prompt(null, workspace, 1_000, "/model", { type: "slash_command" }),
+    prompt("conv-a", workspace, 2_000, "/model", { type: "slash_command" }),
+    prompt("conv-a", workspace, 3_000, "Fix the flaky upload test\nand keep the retries"),
+    prompt("conv-other", path.join(home, "work", "other"), 3_500, "Somewhere else"),
+    prompt("conv-b", path.join(workspace, "client"), 4_000, "Review the client"),
+    prompt("conv-a", workspace, 5_000, "And the docs"),
+    prompt("conv-gone", workspace, 6_000, "Removed later with agy conversations clean"),
+  ]));
+  for (const id of ["conv-a", "conv-b", "conv-other"]) await writeFile(path.join(cliHome, "conversations", `${id}.db`), "");
+
+  const gemini = (await scannerFor(home).list(workspace)).filter((session) => session.provider === "gemini");
+  assert.deepEqual(gemini.map((session) => session.id), ["conv-a", "conv-b"]);
+  const [first, second] = gemini;
+  assert.equal(first.title, "Fix the flaky upload test");
+  assert.equal(first.workspace, workspace);
+  assert.equal(first.createdAt, new Date(at(2_000)).toISOString());
+  assert.equal(first.updatedAt, new Date(at(5_000)).toISOString());
+  assert.equal(first.status, "historical");
+  assert.equal(first.resumeCommand, `agy --conversation "conv-a"`);
+  assert.equal(second.title, "Review the client");
+  assert.equal(second.workspace, path.join(workspace, "client"));
+});
+
+test("live Gemini panes show up among the workspace's agent sessions", () => {
+  const session = liveTerminalAgentSession(terminalSession({ kind: "gemini", providerSessionId: "78975f09-2398-4f17-b7de-af739a55c4c3" }));
+  assert.equal(session.provider, "gemini");
+  assert.equal(session.id, "78975f09-2398-4f17-b7de-af739a55c4c3");
+});
+
 test("agent session scanner never re-reads a session file whose mtime and size are unchanged", async (t) => {
   const home = await scannerHome(t);
   const workspace = path.join(home, "work", "project");
