@@ -14,6 +14,7 @@ import {
   newOrchestratorId,
   orchestratorMailboxPaths,
   orchestratorWorkerTitle,
+  parseTaskContent,
   parseTaskFileName,
   supportsOrchestrator,
 } from "../dist-electron/orchestrator.js";
@@ -32,33 +33,52 @@ function newWorkspace() {
   return workspace;
 }
 
-function fakeHost(workspace, overrides = {}) {
+const TITLES = { codex: "Codex", claude: "Claude", gemini: "Gemini" };
+let messageCount = 0;
+
+function fakeHost(workspace, overrides = {}, orchestratorKind = "claude") {
   const host = {
     clock: START,
     panes: [],
     spawned: [],
+    closed: [],
     messages: [],
     installed: new Set(["codex", "claude", "gemini"]),
+    geminiModels: ["gemini-4-neon-high\tGemini 4 Neon (High)", "gemini-4-carbon-low\tGemini 4 Carbon (Low)"],
     messageStates: new Map(),
     spawnError: null,
+    // Whether a new worker's provider session id is known (Claude assigns one at launch; Codex and Gemini later).
+    sessionIds: true,
     nextWorker: 1,
     listPanes: () => host.panes.map((pane) => ({ ...pane })),
     agentInstalled: async (kind) => host.installed.has(kind),
+    listAgentModels: async (kind) => {
+      if (kind !== "gemini") return null;
+      if (host.geminiModels instanceof Error) throw host.geminiModels;
+      return host.geminiModels;
+    },
     spawnWorker: async (spawnWorkspace, request) => {
       if (host.spawnError) throw new Error(host.spawnError);
+      const number = host.nextWorker++;
       const pane = {
-        id: `worker-${host.nextWorker++}`,
+        id: `worker-${number}`,
         kind: request.kind,
         title: request.title,
         workspace: spawnWorkspace,
         createdAt: new Date(host.clock).toISOString(),
+        providerSessionId: request.resumeSessionId ?? (host.sessionIds ? `session-${number}` : null),
       };
       host.spawned.push({ workspace: spawnWorkspace, ...request });
       host.panes.push(pane);
       return { ...pane };
     },
+    closeWorker: async (paneId) => {
+      host.closed.push(paneId);
+      host.panes = host.panes.filter((pane) => pane.id !== paneId);
+    },
     sendMessage: async (paneId, text) => {
-      const id = `msg-${host.messages.length + 1}`;
+      messageCount += 1;
+      const id = `msg-${messageCount}`;
       host.messages.push({ id, paneId, text });
       return id;
     },
@@ -66,7 +86,14 @@ function fakeHost(workspace, overrides = {}) {
     now: () => host.clock,
     ...overrides,
   };
-  host.orchestrator = { id: "orch-1", kind: "claude", title: "Claude", workspace, createdAt: new Date(START - 60_000).toISOString() };
+  host.orchestrator = {
+    id: "orch-1",
+    kind: orchestratorKind,
+    title: TITLES[orchestratorKind],
+    workspace,
+    createdAt: new Date(START - 60_000).toISOString(),
+    providerSessionId: null,
+  };
   host.panes.push(host.orchestrator);
   return host;
 }
@@ -103,8 +130,21 @@ async function scans(engine, host, count = 2, stepMs = ORCHESTRATOR_POLL_MS) {
   }
 }
 
-function writeTask(paths, name, text = "Review the parser module and list any bugs you find.") {
+const PROMPT = "Review the parser module and list any bugs you find.";
+
+/** A task file: the header lines, a `---` line, then the prompt. */
+function taskText(prompt = PROMPT, header = {}) {
+  const fields = { model: "default", effort: "medium", ...header };
+  const lines = Object.entries(fields).filter(([, value]) => value != null).map(([key, value]) => `${key}: ${value}`);
+  return [...lines, "---", prompt].join("\n");
+}
+
+function writeTask(paths, name, text = taskText()) {
   fs.writeFileSync(path.join(paths.tasksDir, name), text, "utf8");
+}
+
+function workerPane(host, title) {
+  return host.panes.find((pane) => pane.title === title);
 }
 
 function writeReply(paths, name, text = "No bugs found.") {
@@ -186,16 +226,13 @@ test("enabling creates the mailbox, its README and one activation message", asyn
   assert.equal(readState(paths).id, MAILBOX_ID);
 
   const readme = fs.readFileSync(paths.readmePath, "utf8");
-  assert.ok(readme.split("\n").length <= 42, `README has ${readme.split("\n").length} lines`);
-  assert.ok(readme.includes(paths.tasksDir));
-  assert.ok(readme.includes(paths.repliesDir));
-  assert.match(readme, /NN-<agent>-<name>\.md/);
-  assert.match(readme, /self-contained/);
-  assert.match(readme, /same worker/);
-  assert.match(readme, /At most 4/);
-  assert.match(readme, /permission/);
-  assert.match(readme, /Installed now: codex, claude\./);
-  assert.match(readme, /Not installed: gemini\./);
+  assert.ok(readme.split("\n").length <= 66, `README has ${readme.split("\n").length} lines`);
+  for (const text of [paths.tasksDir, paths.repliesDir, "NN-<agent>-<name>.md", "self-contained", "same worker", "At most 8",
+    "permission", "model: ", "effort: ", "---", "low|medium|high|xhigh|max", "cheap, fast model", "strongest model",
+    "fresh: true", "context-from:", "stop: true", "`fable`", "user's Codex configuration", "Not installed now: gemini"]) {
+    assert.ok(readme.includes(text), `README lacks ${text}`);
+  }
+  assert.doesNotMatch(readme, /agy models/, "no Gemini model list when Gemini is not installed");
 
   const sent = messagesTo(host, "orch-1");
   assert.equal(sent.length, 1);
@@ -241,7 +278,7 @@ test("a task counts only when non-empty and unchanged across two passes", async 
   await scans(engine, host, 3);
   assert.equal(host.spawned.length, 0, "an empty task is never dispatched");
 
-  writeTask(paths, "01-codex-review.md", "Review the parser");
+  writeTask(paths, "01-codex-review.md", taskText("Review the parser"));
   await scans(engine, host, 1);
   assert.equal(host.spawned.length, 0, "first sight is not enough");
   fs.appendFileSync(path.join(paths.tasksDir, "01-codex-review.md"), " module and list any bugs.");
@@ -253,7 +290,7 @@ test("a task counts only when non-empty and unchanged across two passes", async 
 
 test("a new task opens a worker with the right kind, title and a handoff that points at files", async () => {
   const { engine, host, paths, workspace } = await setup();
-  writeTask(paths, "01-codex-review.md", "UNIQUE-PROMPT-BODY: review the parser.");
+  writeTask(paths, "01-codex-review.md", taskText("UNIQUE-PROMPT-BODY: review the parser."));
   await scans(engine, host);
 
   assert.equal(host.spawned.length, 1);
@@ -287,7 +324,7 @@ test("a later task for the same worker goes to its running pane as a message", a
   assert.equal(host.spawned.length, 1);
   const worker = host.panes.find((pane) => pane.title === "Claude · tests");
 
-  writeTask(paths, "02-CLAUDE-Tests.md", "Now add a test for the empty input case.");
+  writeTask(paths, "02-CLAUDE-Tests.md", taskText("Now add a test for the empty input case."));
   // A pane that has only just opened is still starting its agent: wait before typing into it.
   await scans(engine, host, 2);
   assert.equal(messagesTo(host, worker.id).length, 0);
@@ -303,27 +340,27 @@ test("a later task for the same worker goes to its running pane as a message", a
   assert.equal(messagesTo(host, worker.id).length, 1);
 });
 
-test("a task that would need a fifth worker gets a reply written by ATHENA", async () => {
+test("a task that would need a ninth worker gets a reply written by ATHENA", async () => {
   const { engine, host, paths } = await setup();
-  const names = ["review", "tests", "docs", "lint", "bench"];
+  const names = ["review", "tests", "docs", "lint", "bench", "types", "build", "perf", "audit"];
   names.forEach((name, index) => writeTask(paths, `0${index + 1}-codex-${name}.md`));
-  await scans(engine, host, 12);
+  await scans(engine, host, 14);
 
-  assert.equal(ORCHESTRATOR_MAX_WORKERS, 4);
-  assert.deepEqual(host.spawned.map((spawn) => spawn.title), ["Codex · review", "Codex · tests", "Codex · docs", "Codex · lint"]);
-  const reply = fs.readFileSync(path.join(paths.repliesDir, "05-codex-bench.md"), "utf8");
+  assert.equal(ORCHESTRATOR_MAX_WORKERS, 8);
+  assert.deepEqual(host.spawned.map((spawn) => spawn.title), names.slice(0, 8).map((name) => `Codex · ${name}`));
+  const reply = fs.readFileSync(path.join(paths.repliesDir, "09-codex-audit.md"), "utf8");
   assert.match(reply, /ATHENA/);
-  assert.match(reply, /4/);
-  assert.equal(readState(paths).tasks["05-codex-bench.md"].state, "not-dispatched");
+  assert.match(reply, /8/);
+  assert.equal(readState(paths).tasks["09-codex-audit.md"].state, "not-dispatched");
 
   // That reply is announced like any other.
   const notices = messagesTo(host, "orch-1");
   assert.equal(notices.length, 1);
-  assert.ok(notices[0].text.includes(path.join(paths.repliesDir, "05-codex-bench.md")));
+  assert.ok(notices[0].text.includes(path.join(paths.repliesDir, "09-codex-audit.md")));
 
   // A worker that exits frees its slot.
   host.panes = host.panes.filter((pane) => pane.title !== "Codex · docs");
-  writeTask(paths, "06-gemini-bench.md");
+  writeTask(paths, "10-gemini-bench.md");
   await scans(engine, host, 3);
   assert.equal(host.spawned.at(-1).title, "Gemini · bench");
 });
@@ -637,4 +674,226 @@ test("a worker that never comes back after a restore gets its reply written by A
   const notices = messagesTo(host, "orch-2");
   assert.equal(notices.length, 1);
   assert.ok(notices[0].text.includes("Gemini · docs"));
+});
+
+test("task headers: model, effort and the --- line, CRLF and a BOM accepted", () => {
+  assert.deepEqual(parseTaskContent("model: opus\neffort: high\n---\nFix the bug."), {
+    content: { kind: "work", model: "opus", effort: "high", fresh: false, contextFrom: [], prompt: "Fix the bug." },
+  });
+  const crlf = parseTaskContent("﻿Model: Default\r\nEFFORT: XHigh\r\n\r\n---\r\nLine one\r\n---\r\nLine two\r\n");
+  assert.equal(crlf.content.model, "default");
+  assert.equal(crlf.content.effort, "xhigh");
+  assert.match(crlf.content.prompt, /Line one\n---\nLine two/, "only the first --- line ends the header");
+  assert.equal(parseTaskContent("model: claude-opus-5-5:beta/x.y_z\neffort: low\n---\nGo.").content.model, "claude-opus-5-5:beta/x.y_z");
+  assert.equal(parseTaskContent(`model: ${"m".repeat(80)}\neffort: low\n---\nGo.`).content.model, "m".repeat(80));
+});
+
+test("task headers: each missing line and each bad value is named", () => {
+  const errors = (text) => parseTaskContent(text).errors?.join(" | ") ?? "";
+  assert.match(errors("effort: high\n---\nGo."), /model:/);
+  assert.doesNotMatch(errors("effort: high\n---\nGo."), /effort:/);
+  assert.match(errors("model: opus\n---\nGo."), /effort:/);
+  assert.match(errors("model: opus\neffort: high\nGo."), /---/);
+  assert.match(errors("Just do the review, please."), /---/);
+  assert.match(errors("model: two words\neffort: high\n---\nGo."), /model/);
+  assert.match(errors(`model: ${"m".repeat(81)}\neffort: high\n---\nGo.`), /model/);
+  assert.match(errors("model: -opus\neffort: high\n---\nGo."), /model/);
+  assert.match(errors("model: opus\neffort: extreme\n---\nGo."), /low, medium, high, xhigh or max/);
+  assert.match(errors("model: opus\neffort: high\n---\n   \n"), /prompt/);
+  assert.match(errors("model: opus\neffort: high\ntemperature: 0\n---\nGo."), /temperature/);
+  assert.match(errors("model: opus\nmodel: sonnet\neffort: high\n---\nGo."), /twice/);
+  assert.match(errors("# Review\nmodel: opus\neffort: high\n---\nGo."), /# Review/);
+  assert.match(errors("model: opus\neffort: high\nfresh: maybe\n---\nGo."), /fresh/);
+  assert.match(errors("model: opus\neffort: high\ncontext-from: grok-review\n---\nGo."), /grok-review/);
+});
+
+test("task headers: fresh, context-from and stop", () => {
+  const fresh = parseTaskContent("model: opus\neffort: high\nfresh: TRUE\ncontext-from: codex-review, Gemini-Docs\n---\nTake over.").content;
+  assert.equal(fresh.fresh, true);
+  assert.deepEqual(fresh.contextFrom, ["codex-review", "gemini-docs"]);
+  assert.deepEqual(parseTaskContent("stop: true\n").content, { kind: "stop" });
+  assert.deepEqual(parseTaskContent("stop: true\n---\n").content, { kind: "stop" });
+  assert.deepEqual(parseTaskContent("model: opus\nstop: true\n").content, { kind: "stop" });
+  assert.equal(parseTaskContent("model: opus\neffort: low\nstop: false\n---\nGo.").content.kind, "work");
+});
+
+test("a task whose header is missing a line gets a reply naming it, and no worker", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md", "effort: high\n---\nReview the parser.");
+  writeTask(paths, "02-gemini-docs.md", "model: gemini-4-neon-high\n---\nWrite the docs.");
+  await scans(engine, host, 3);
+  assert.deepEqual(host.spawned, []);
+  assert.match(fs.readFileSync(path.join(paths.repliesDir, "01-codex-review.md"), "utf8"), /model:/);
+  assert.match(fs.readFileSync(path.join(paths.repliesDir, "02-gemini-docs.md"), "utf8"), /effort:/);
+  assert.equal(readState(paths).tasks["01-codex-review.md"].state, "not-dispatched");
+  assert.equal(messagesTo(host, "orch-1").length, 2, "both replies are announced");
+});
+
+test("a new worker launches with the chosen model and effort, shown on its pane", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-claude-design.md", taskText(PROMPT, { model: "fable", effort: "xhigh" }));
+  writeTask(paths, "02-codex-rename.md", taskText(PROMPT, { model: "default", effort: "low" }));
+  await scans(engine, host, 3);
+  assert.deepEqual(host.spawned.map(({ kind, model, effort, sessionLabel, resumeSessionId }) => ({ kind, model, effort, sessionLabel, resumeSessionId })), [
+    { kind: "claude", model: "fable", effort: "xhigh", sessionLabel: "fable · xhigh", resumeSessionId: null },
+    { kind: "codex", model: null, effort: "low", sessionLabel: "default · low", resumeSessionId: null },
+  ]);
+});
+
+test("a changed model or effort restarts the worker on its own conversation, then hands it the task", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md", taskText(PROMPT, { model: "default", effort: "low" }));
+  await scans(engine, host, 2);
+  const first = workerPane(host, "Codex · review");
+  host.clock += 30_000;
+  writeTask(paths, "02-codex-review.md", taskText("Look again, harder.", { model: "gpt-x", effort: "xhigh" }));
+  await scans(engine, host, 2);
+
+  assert.deepEqual(host.closed, [first.id]);
+  assert.equal(host.spawned.length, 2);
+  const restart = host.spawned[1];
+  assert.deepEqual({ ...restart, workspace: undefined }, {
+    workspace: undefined, kind: "codex", title: "Codex · review", task: null, model: "gpt-x", effort: "xhigh",
+    sessionLabel: "gpt-x · xhigh", resumeSessionId: first.providerSessionId,
+  });
+  // ATHENA closed it: no "closed before replying" reply for the task it had not answered.
+  await engine.paneExited(first.id);
+  assert.equal(fs.existsSync(path.join(paths.repliesDir, "01-codex-review.md")), false);
+  assert.equal(readState(paths).tasks["01-codex-review.md"].state, "superseded");
+
+  // The resumed pane gets the task once it has had time to start.
+  const second = workerPane(host, "Codex · review");
+  assert.equal(messagesTo(host, second.id).length, 0);
+  host.clock += 30_000;
+  await scans(engine, host, 1);
+  const handoffs = messagesTo(host, second.id);
+  assert.equal(handoffs.length, 1);
+  assert.ok(handoffs[0].text.includes(path.join(paths.tasksDir, "02-codex-review.md")));
+  assert.equal(host.spawned.length, 2);
+  await scans(engine, host, 3);
+  assert.deepEqual(messagesTo(host, "orch-1"), [], "nothing was reported as a failure");
+});
+
+test("a changed setting without a known session id starts a fresh successor that reads its predecessor's files", async () => {
+  const { engine, host, paths } = await setup();
+  host.sessionIds = false;
+  writeTask(paths, "01-gemini-docs.md", taskText(PROMPT, { model: "gemini-4-carbon-low", effort: "low" }));
+  await scans(engine, host, 2);
+  writeReply(paths, "01-gemini-docs.md");
+  await scans(engine, host, 2);
+  const first = workerPane(host, "Gemini · docs");
+  host.clock += 30_000;
+  writeTask(paths, "02-gemini-docs.md", taskText("Now the API section.", { model: "gemini-4-neon-high", effort: "high" }));
+  await scans(engine, host, 2);
+
+  assert.deepEqual(host.closed, [first.id]);
+  const successor = host.spawned[1];
+  assert.equal(successor.resumeSessionId, null);
+  assert.equal(successor.sessionLabel, "gemini-4-neon-high · high");
+  const order = [
+    path.join(paths.tasksDir, "01-gemini-docs.md"),
+    path.join(paths.repliesDir, "01-gemini-docs.md"),
+    path.join(paths.tasksDir, "02-gemini-docs.md"),
+  ].map((file) => successor.task.indexOf(file));
+  assert.ok(order.every((index) => index >= 0), successor.task);
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "earlier work first, then the task");
+});
+
+test("fresh: true replaces a running worker; the successor reads the earlier tasks and replies in order", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  writeReply(paths, "01-codex-review.md");
+  host.clock += 30_000;
+  writeTask(paths, "02-codex-review.md");
+  await scans(engine, host, 3);
+  writeReply(paths, "02-codex-review.md");
+  await scans(engine, host, 2);
+  const first = workerPane(host, "Codex · review");
+  writeTask(paths, "03-codex-review.md", taskText("Start over from the replies.", { model: "default", effort: "medium", fresh: "true" }));
+  await scans(engine, host, 2);
+
+  assert.deepEqual(host.closed, [first.id]);
+  const successor = host.spawned.at(-1);
+  assert.equal(successor.resumeSessionId, null, "a fresh conversation");
+  const files = [
+    path.join(paths.tasksDir, "01-codex-review.md"), path.join(paths.repliesDir, "01-codex-review.md"),
+    path.join(paths.tasksDir, "02-codex-review.md"), path.join(paths.repliesDir, "02-codex-review.md"),
+    path.join(paths.tasksDir, "03-codex-review.md"),
+  ].map((file) => successor.task.indexOf(file));
+  assert.ok(files.every((index) => index >= 0), successor.task);
+  assert.deepEqual([...files].sort((a, b) => a - b), files);
+  await engine.paneExited(first.id);
+  await scans(engine, host, 2);
+  assert.equal(messagesTo(host, "orch-1").length, 2, "only the two real replies were announced");
+});
+
+test("context-from lists another worker's files first, so another agent can take over", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  writeReply(paths, "01-codex-review.md");
+  writeTask(paths, "02-claude-fix.md", taskText("Fix what the review found.", { model: "opus", effort: "high", "context-from": "codex-review" }));
+  writeTask(paths, "03-gemini-docs.md", taskText(PROMPT, { model: "default", effort: "low", "context-from": "codex-nobody" }));
+  await scans(engine, host, 4);
+
+  const claude = host.spawned.find((spawn) => spawn.kind === "claude");
+  const files = [
+    path.join(paths.tasksDir, "01-codex-review.md"), path.join(paths.repliesDir, "01-codex-review.md"),
+    path.join(paths.tasksDir, "02-claude-fix.md"),
+  ].map((file) => claude.task.indexOf(file));
+  assert.ok(files.every((index) => index >= 0), claude.task);
+  assert.deepEqual([...files].sort((a, b) => a - b), files);
+  assert.equal(host.spawned.some((spawn) => spawn.kind === "gemini"), false);
+  assert.match(fs.readFileSync(path.join(paths.repliesDir, "03-gemini-docs.md"), "utf8"), /codex-nobody/);
+});
+
+test("stop: true closes the worker, confirms it in the reply and frees its slot", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  const worker = workerPane(host, "Codex · review");
+  writeTask(paths, "02-codex-review.md", "stop: true\n");
+  writeTask(paths, "03-gemini-docs.md", "stop: true\n");
+  await scans(engine, host, 2);
+
+  assert.deepEqual(host.closed, [worker.id]);
+  await engine.paneExited(worker.id);
+  assert.equal(fs.existsSync(path.join(paths.repliesDir, "01-codex-review.md")), false, "no reply for the dropped task");
+  assert.match(fs.readFileSync(path.join(paths.repliesDir, "02-codex-review.md"), "utf8"), /closed/);
+  assert.match(fs.readFileSync(path.join(paths.repliesDir, "03-gemini-docs.md"), "utf8"), /not running/);
+  await scans(engine, host, 2);
+  assert.equal(messagesTo(host, "orch-1").length, 2, "both stop replies are announced");
+  assert.equal(readState(paths).tasks["02-codex-review.md"].state, "stopped");
+});
+
+for (const [orchestratorKind, others] of [["codex", ["claude", "gemini"]], ["claude", ["codex", "gemini"]], ["gemini", ["codex", "claude"]]]) {
+  test(`a ${orchestratorKind} orchestrator calls ${others.join(" and ")}`, async () => {
+    const workspace = newWorkspace();
+    const { engine, host, paths } = await setup({ workspace, host: fakeHost(workspace, {}, orchestratorKind) });
+    writeTask(paths, `01-${others[0]}-review.md`);
+    writeTask(paths, `02-${others[1]}-tests.md`);
+    await scans(engine, host, 3);
+    assert.deepEqual(host.spawned.map((spawn) => spawn.kind), others);
+    assert.ok(host.spawned[0].task.includes(`the ${TITLES[orchestratorKind]} pane "${TITLES[orchestratorKind]}"`));
+    const readme = fs.readFileSync(paths.readmePath, "utf8");
+    assert.ok(readme.includes(`You can call ${others[0]} and ${others[1]}, and also ${orchestratorKind} (your own kind).`), readme);
+  });
+}
+
+test("the README lists what each installed agent can run, Gemini's models included", async () => {
+  const { paths } = await setup();
+  const readme = fs.readFileSync(paths.readmePath, "utf8");
+  assert.match(readme, /`gemini-4-neon-high` \(Gemini 4 Neon \(High\)\)/);
+  assert.match(readme, /`gemini-4-carbon-low` \(Gemini 4 Carbon \(Low\)\)/);
+  assert.match(readme, /`fable`, `opus`, `sonnet`/);
+  assert.ok(readme.split("\n").length <= 66, `README has ${readme.split("\n").length} lines`);
+
+  const workspace = newWorkspace();
+  const host = fakeHost(workspace);
+  host.geminiModels = new Error("agy timed out");
+  const failed = await setup({ workspace, host });
+  const withoutList = fs.readFileSync(failed.paths.readmePath, "utf8");
+  assert.doesNotMatch(withoutList, /gemini-4-neon-high/);
+  assert.match(withoutList, /- gemini: /);
 });

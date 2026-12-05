@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import { isOrchestratorId } from "./orchestrator.js";
+import { isAgentEffort, type AgentEffort } from "./terminal-launch.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -17,9 +18,13 @@ export type RestorableTerminal = {
   // Present once the pane has used orchestrator mode: its mailbox id (kept while the mode is off, so turning it on
   // again reuses the mailbox) and whether the mode was on.
   orchestrator?: OrchestratorRestoreState;
+  // Present on panes launched with an effort (orchestrator workers): their model and effort, so a restart resumes
+  // them with the same settings. Panes launched without one keep restoring as before.
+  launchSettings?: LaunchSettings;
 };
 
 export type OrchestratorRestoreState = { id: string; enabled: boolean };
+export type LaunchSettings = { model: string | null; effort: AgentEffort };
 
 const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
 
@@ -40,9 +45,19 @@ export function restorableTerminalFromJson(value: unknown): RestorableTerminal |
     && (item.providerSessionId == null || typeof item.providerSessionId === "string")
     && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
   if (!valid) return null;
-  if (!Object.hasOwn(item, "orchestrator")) return item as RestorableTerminal;
-  const { orchestrator, ...entry } = item as RestorableTerminal;
-  return isOrchestratorRestoreState(orchestrator) ? { ...entry, orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : entry;
+  if (!Object.hasOwn(item, "orchestrator") && !Object.hasOwn(item, "launchSettings")) return item as RestorableTerminal;
+  const { orchestrator, launchSettings, ...entry } = item as RestorableTerminal;
+  return {
+    ...entry,
+    ...(isOrchestratorRestoreState(orchestrator) ? { orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : {}),
+    ...(isLaunchSettings(launchSettings) ? { launchSettings: { model: launchSettings.model, effort: launchSettings.effort } } : {}),
+  };
+}
+
+function isLaunchSettings(value: unknown): value is LaunchSettings {
+  if (!value || typeof value !== "object") return false;
+  const settings = value as Partial<LaunchSettings>;
+  return (settings.model === null || typeof settings.model === "string") && isAgentEffort(settings.effort);
 }
 
 function isOrchestratorRestoreState(value: unknown): value is OrchestratorRestoreState {

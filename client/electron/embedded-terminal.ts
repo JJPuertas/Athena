@@ -88,9 +88,9 @@ import {
   ORCHESTRATOR_UNSUPPORTED_MESSAGE,
   OrchestratorEngine,
   supportsOrchestrator,
-  type OrchestratorAgentKind,
   type OrchestratorMessageState,
   type OrchestratorPane,
+  type OrchestratorWorkerLaunch,
 } from "./orchestrator.js";
 import { defaultTerminalTitle as defaultTitle } from "./terminal-titles.js";
 import { sanitizedTerminalEnv } from "./terminal-env.js";
@@ -113,8 +113,16 @@ import {
   type TerminalStreamAttachSnapshot,
   type TerminalStreamDelivery,
 } from "./terminal-output-stream.js";
-import { agentConfig, classifyAgentProcess, terminalLaunch } from "./terminal-launch.js";
-import { AGENT_CLIS, agentCliStatus, isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
+import { agentConfig, classifyAgentProcess, isAgentEffort, terminalLaunch, type AgentEffort } from "./terminal-launch.js";
+import {
+  AGENT_CLIS,
+  agentCliStatus,
+  isAgentCliKind,
+  listAgentModels,
+  resolveAgentSetupLaunch,
+  type AgentCliKind,
+  type AgentSetupAction,
+} from "./agent-cli.js";
 import { buildSessionClosure } from "./closed-sessions.js";
 import {
   defaultPythonExecutable,
@@ -156,6 +164,9 @@ export type EmbeddedTerminalSpawnOptions = {
   contextMode?: AgentContextMode;
   contextText?: string;
   model?: string;
+  // Reasoning effort, for Claude, Codex and Gemini panes (other agents have none). A pane launched with one keeps its
+  // model and effort when it is restored.
+  effort?: AgentEffort;
   controlSource?: string;
   // A visible pane that installs, updates, or cleans up an agent CLI and exits with the command's status. The command
   // comes from agent-cli.ts, never from the caller. Such panes are not restored on the next start.
@@ -263,7 +274,9 @@ const terminalAttention = new TerminalAttentionTracker((event) => {
 const orchestrators = new OrchestratorEngine({
   listPanes: () => listEmbeddedTerminals().map(orchestratorPane),
   agentInstalled: async (kind) => (await agentCliStatus(kind)).installed,
+  listAgentModels: (kind) => listAgentModels(kind),
   spawnWorker: spawnOrchestratorWorker,
+  closeWorker: closeOrchestratorWorker,
   sendMessage: async (paneId, text) => {
     const { message } = await sendAgentMessage({ to: paneId, text, source: ORCHESTRATOR_MESSAGE_SOURCE, waitWhileTargetRuns: true });
     if (message.status === "failed") throw new Error(message.error ?? "The message could not be delivered.");
@@ -535,6 +548,8 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
             providerSessionId: resumeSessionId ? entry.providerSessionId ?? resumeSessionId : undefined,
             contextMode: "none",
             controlSource: "restore",
+            // Only panes launched with an effort (orchestrator workers) saved these; others restore as before.
+            ...(entry.launchSettings ? { model: entry.launchSettings.model ?? undefined, effort: entry.launchSettings.effort } : {}),
           }, { orchestrator: entry.orchestrator });
           if (session.status === "running") {
             launched = 1;
@@ -813,6 +828,9 @@ export async function spawnEmbeddedTerminal(
 
   const setup = normalizeSetupRequest(options.setup);
   const kind = setup ? "shell" : options.kind ?? "shell";
+  if (options.effort !== undefined && !isAgentEffort(options.effort)) throw new Error(`Unknown effort level: ${String(options.effort)}`);
+  // Agents without an effort setting ignore it.
+  const effort = options.effort && (kind === "claude" || kind === "codex" || kind === "gemini") ? options.effort : null;
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
@@ -837,7 +855,7 @@ export async function spawnEmbeddedTerminal(
     ? randomUUID()
     : null;
   const setupLaunch = setup ? await resolveAgentSetupLaunch(setup.agent, setup.action, cwd) : null;
-  const launch = setupLaunch ?? terminalLaunch(kind, cwd, promptPath, options.resumeSessionId, mcpWiring.launch, assignedSessionId, options.model);
+  const launch = setupLaunch ?? terminalLaunch(kind, cwd, promptPath, options.resumeSessionId, mcpWiring.launch, assignedSessionId, options.model, effort);
   const sessionLabel = options.sessionLabel ?? defaultSessionLabel(kind, options.resumeSessionId ?? assignedSessionId ?? undefined);
   const providerSessionId = isAgentKind(kind) ? options.providerSessionId ?? options.resumeSessionId ?? assignedSessionId : null;
   const restoreEntry: RestorableTerminal = {
@@ -850,6 +868,7 @@ export async function spawnEmbeddedTerminal(
     resumeSessionId: isAgentKind(kind) ? options.resumeSessionId ?? providerSessionId : null,
     createdAt: new Date().toISOString(),
     ...(restored.orchestrator && supportsOrchestrator(kind) ? { orchestrator: { ...restored.orchestrator } } : {}),
+    ...(effort ? { launchSettings: { model: options.model ?? null, effort } } : {}),
   };
 
   const session: EmbeddedTerminalSession = {
@@ -1012,20 +1031,22 @@ async function resumeOrchestrator(id: string): Promise<void> {
   entry.session = { ...entry.session, orchestrator: true };
 }
 
-// Workers open like any other agent pane, launch task included, and pass the same memory admission.
-async function spawnOrchestratorWorker(
-  workspace: string,
-  request: { kind: OrchestratorAgentKind; title: string; task: string },
-): Promise<OrchestratorPane> {
-  const admission = reserveLaunchAdmission({ source: "internal", kind: request.kind, count: 1 });
+// Workers open like any other agent pane, with the model and effort their task chose, and pass the same memory
+// admission. A new worker gets its task at launch; a restarted one reopens its own conversation and gets the task
+// as a message. The pane label shows `<model> · <effort>`, and survives the session id being discovered.
+async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWorkerLaunch): Promise<OrchestratorPane> {
+  const admission = reserveLaunchAdmission({ source: "internal", kind: launch.kind, count: 1 });
   if (!admission.granted) throw new Error(admission.message);
   let launched = 0;
   try {
     const session = await spawnEmbeddedTerminal(workspace, {
-      kind: request.kind,
-      title: request.title,
-      task: request.task,
-      contextMode: "task",
+      kind: launch.kind,
+      title: launch.title,
+      ...(launch.task ? { task: launch.task, contextMode: "task" as const } : { contextMode: "none" as const }),
+      ...(launch.resumeSessionId ? { resumeSessionId: launch.resumeSessionId } : {}),
+      ...(launch.model ? { model: launch.model } : {}),
+      effort: launch.effort,
+      sessionLabel: launch.sessionLabel,
       controlSource: "orchestrator",
     });
     if (session.status !== "running") throw new Error(session.error ?? `Failed to launch ${session.title}.`);
@@ -1036,8 +1057,42 @@ async function spawnOrchestratorWorker(
   }
 }
 
+// How long a restart waits for the closed worker's process to exit before reopening its conversation anyway.
+const ORCHESTRATOR_WORKER_EXIT_TIMEOUT_MS = 10_000;
+
+// Closes a worker pane for a restart, a replacement or a stop, and resolves once its process has exited, so a
+// reopened conversation never runs beside the old process.
+async function closeOrchestratorWorker(id: string): Promise<void> {
+  if (!terminals.has(id)) return;
+  const exited = new Promise<void>((resolve) => {
+    const onExit = (event: { id: string }) => {
+      if (event.id === id) finish();
+    };
+    const timer = setTimeout(() => {
+      console.warn(`[Athena] Worker ${id} did not confirm its exit; continuing.`);
+      finish();
+    }, ORCHESTRATOR_WORKER_EXIT_TIMEOUT_MS);
+    timer.unref?.();
+    function finish(): void {
+      clearTimeout(timer);
+      ptyHost.removeListener("exit", onExit);
+      resolve();
+    }
+    ptyHost.on("exit", onExit);
+  });
+  await killEmbeddedTerminal(id);
+  await exited;
+}
+
 function orchestratorPane(session: EmbeddedTerminalSession): OrchestratorPane {
-  return { id: session.id, kind: session.kind, title: session.title, workspace: session.workspace, createdAt: session.createdAt };
+  return {
+    id: session.id,
+    kind: session.kind,
+    title: session.title,
+    workspace: session.workspace,
+    createdAt: session.createdAt,
+    providerSessionId: session.providerSessionId,
+  };
 }
 
 function orchestratorMessageState(status: AgentMessageStatus | null): OrchestratorMessageState {

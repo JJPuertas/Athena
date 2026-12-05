@@ -176,6 +176,31 @@ export async function agentCliStatuses(): Promise<AgentCliStatus[]> {
   return Promise.all((Object.keys(AGENT_CLIS) as AgentCliKind[]).map((kind) => agentCliStatus(kind, env)));
 }
 
+// The models an agent offers, as `id<TAB>label` lines: only the Antigravity CLI behind Gemini lists them
+// (`agy models`). Null when the agent has no such list, the CLI is missing, or it does not answer in time.
+export async function listAgentModels(kind: AgentCliKind, timeoutMs = 15_000): Promise<string[] | null> {
+  if (kind !== "gemini") return null;
+  const env = sanitizedTerminalEnv();
+  const executable = await resolveExecutable(AGENT_CLIS.gemini.executable, env);
+  if (!executable) return null;
+  const options = { env, timeout: timeoutMs, windowsHide: true, encoding: "utf8" as const, maxBuffer: 1_000_000 };
+  try {
+    // A native agy runs directly; a script launcher on Windows goes through PowerShell, as in the panes.
+    const { stdout } = !isWindows || /\.exe$/i.test(executable)
+      ? await execFileAsync(executable, ["models"], options)
+      : await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `& ${quotePowerShell(executable)} models`], options);
+    const models = parseAgentModelList(stdout);
+    return models.length > 0 ? models : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The `id<TAB>label` lines of `agy models`; progress and blank lines are dropped. */
+export function parseAgentModelList(stdout: string): string[] {
+  return stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^\S+\t\S/.test(line));
+}
+
 export type PrivateAgentCopies = {
   prefix: string;
   kinds: AgentCliKind[];

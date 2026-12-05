@@ -2,20 +2,23 @@
 // mailbox of files inside its workspace, and ATHENA carries them.
 //
 //   <workspace>/.athena/orchestrator/<id>/
-//     tasks/NN-<agent>-<name>.md   written by the orchestrator: one prompt per file
+//     tasks/NN-<agent>-<name>.md   written by the orchestrator: a header (model, effort...), `---`, the prompt
 //     replies/<same name>          written by the worker (or by ATHENA when no worker can answer)
 //     README.md                    the protocol, for the orchestrator agent
 //     status.md                    every task with its worker, state and reply path
 //     state.json                   what ATHENA already did, so a restart repeats nothing
 //
-// The same files work for Codex, Claude and Gemini (Gemini panes have no per-session MCP tools). ATHENA polls the
-// mailboxes, opens a visible worker pane per task (or messages the worker that already has that name), and tells the
-// orchestrator when a reply is ready. This module holds no PTY or Electron state: it reaches panes through a small
-// host interface, which embedded-terminal.ts implements.
+// The same files work for Codex, Claude and Gemini (Gemini panes have no per-session MCP tools), and any of the
+// three can call the others. ATHENA polls the mailboxes; opens a visible worker pane per new <agent>-<name> with the
+// model and effort the task chose, messages the running worker for a later task with the same settings, restarts it
+// on its own conversation when the settings change, and tells the orchestrator when a reply is ready. This module
+// holds no PTY or Electron state: it reaches panes through a small host interface, which embedded-terminal.ts
+// implements.
 
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AGENT_EFFORTS, isAgentEffort, type AgentEffort } from "./terminal-launch.js";
 import { defaultTerminalTitle } from "./terminal-titles.js";
 
 export type OrchestratorAgentKind = "codex" | "claude" | "gemini";
@@ -23,7 +26,8 @@ export type OrchestratorAgentKind = "codex" | "claude" | "gemini";
 export const ORCHESTRATOR_AGENT_KINDS: readonly OrchestratorAgentKind[] = ["codex", "claude", "gemini"];
 export const ORCHESTRATOR_UNSUPPORTED_MESSAGE = "Orchestrator mode is available for Codex, Claude and Gemini panes.";
 export const ORCHESTRATOR_MESSAGE_SOURCE = "athena-orchestrator";
-export const ORCHESTRATOR_MAX_WORKERS = 4;
+// Not a spending cap: it only stops a runaway loop of new workers.
+export const ORCHESTRATOR_MAX_WORKERS = 8;
 export const ORCHESTRATOR_POLL_MS = 1_500;
 // A pane that has just opened is still starting its agent CLI, and input typed into it then can be lost.
 export const ORCHESTRATOR_FOLLOW_UP_GRACE_MS = 10_000;
@@ -32,7 +36,12 @@ export const ORCHESTRATOR_FOLLOW_UP_GRACE_MS = 10_000;
 export const ORCHESTRATOR_MISSING_WORKER_GRACE_MS = 120_000;
 
 const TASK_FILE_PATTERN = /^(\d{2,})-(codex|claude|gemini)-([a-z0-9][a-z0-9-]{0,39})\.md$/i;
+const WORKER_KEY_PATTERN = /^(codex|claude|gemini)-([a-z0-9][a-z0-9-]{0,39})$/i;
 const MAILBOX_ID_PATTERN = /^[0-9a-f]{8}$/;
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/;
+const HEADER_LINE_PATTERN = /^([A-Za-z-]+)\s*:\s*(.*)$/;
+const HEADER_KEYS: ReadonlySet<string> = new Set(["model", "effort", "fresh", "context-from", "stop"]);
+const DEFAULT_MODEL = "default";
 
 export type ParsedTaskFile = {
   file: string;
@@ -51,6 +60,88 @@ export function parseTaskFileName(fileName: string): ParsedTaskFile | null {
     agent: match[2].toLowerCase() as OrchestratorAgentKind,
     name: match[3].toLowerCase(),
   };
+}
+
+export type TaskContent =
+  | { kind: "work"; model: string; effort: AgentEffort; fresh: boolean; contextFrom: string[]; prompt: string }
+  | { kind: "stop" };
+
+export type TaskContentResult = { content: TaskContent; errors?: undefined } | { content?: undefined; errors: string[] };
+
+const NO_SEPARATOR = "there is no line that is exactly --- after the header: start the file with the model: and effort: lines, then a line ---, then the prompt";
+
+/**
+ * A task file's content: header lines `key: value` (model, effort, and optionally fresh, context-from, stop), a line
+ * that is exactly `---`, then the prompt. Keys are case-insensitive; CRLF line ends and a UTF-8 BOM are accepted. A
+ * stop task needs only `stop: true`. Anything else that does not fit is an error, never a guess.
+ */
+export function parseTaskContent(text: string): TaskContentResult {
+  const lines = text.replace(/^﻿/, "").split(/\r?\n/);
+  const separator = lines.findIndex((line) => line.trimEnd() === "---");
+  const errors: string[] = [];
+  const fields = new Map<string, string>();
+  let malformed = false;
+  for (const raw of separator >= 0 ? lines.slice(0, separator) : lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const match = HEADER_LINE_PATTERN.exec(line);
+    if (!match) {
+      malformed = true;
+      errors.push(`the header line "${clip(line)}" is not "key: value"`);
+      continue;
+    }
+    const key = match[1].toLowerCase();
+    if (!HEADER_KEYS.has(key)) errors.push(`"${clip(key)}:" is not a header line ATHENA knows (model, effort, fresh, context-from, stop)`);
+    else if (fields.has(key)) errors.push(`the ${key}: line appears twice`);
+    else fields.set(key, match[2].trim());
+  }
+  // Without a --- line, text that is not all header lines is a prompt written without its header.
+  if (separator < 0 && malformed) return { errors: [NO_SEPARATOR] };
+
+  const stop = booleanField(fields, "stop", errors);
+  const fresh = booleanField(fields, "fresh", errors);
+  const contextFrom: string[] = [];
+  for (const entry of (fields.get("context-from") ?? "").split(",").map((item) => item.trim()).filter(Boolean)) {
+    if (WORKER_KEY_PATTERN.test(entry)) contextFrom.push(entry.toLowerCase());
+    else errors.push(`context-from: "${clip(entry)}" is not <agent>-<name> (agent codex, claude or gemini)`);
+  }
+  if (stop) return errors.length > 0 ? { errors } : { content: { kind: "stop" } };
+
+  if (separator < 0) errors.push(NO_SEPARATOR);
+  const model = fields.get("model");
+  if (model === undefined) errors.push("the model: line is missing");
+  else if (model.toLowerCase() !== DEFAULT_MODEL && !MODEL_PATTERN.test(model)) {
+    errors.push(`model "${clip(model)}" is not valid: write default or a model id of letters, digits and . _ : / - (up to 80 characters, starting with a letter or digit)`);
+  }
+  const effort = fields.get("effort")?.toLowerCase();
+  if (effort === undefined) errors.push("the effort: line is missing");
+  else if (!isAgentEffort(effort)) errors.push(`effort "${clip(effort)}" is not valid: write low, medium, high, xhigh or max`);
+  const prompt = separator >= 0 ? lines.slice(separator + 1).join("\n").trim() : "";
+  if (separator >= 0 && !prompt) errors.push("the prompt after the --- line is empty");
+  if (errors.length > 0 || model === undefined || !isAgentEffort(effort)) return { errors };
+  return {
+    content: {
+      kind: "work",
+      model: model.toLowerCase() === DEFAULT_MODEL ? DEFAULT_MODEL : model,
+      effort,
+      fresh,
+      contextFrom,
+      prompt,
+    },
+  };
+}
+
+function booleanField(fields: Map<string, string>, key: string, errors: string[]): boolean {
+  const value = fields.get(key);
+  if (value === undefined) return false;
+  if (/^true$/i.test(value)) return true;
+  if (/^false$/i.test(value)) return false;
+  errors.push(`${key}: must be true or false, not "${clip(value)}"`);
+  return false;
+}
+
+function clip(text: string): string {
+  return text.length > 60 ? `${text.slice(0, 57)}...` : text;
 }
 
 export function supportsOrchestrator(kind: string): kind is OrchestratorAgentKind {
@@ -107,6 +198,20 @@ export type OrchestratorPane = {
   title: string;
   workspace: string;
   createdAt: string;
+  // The agent's own conversation id, once known; a restart resumes it.
+  providerSessionId?: string | null;
+};
+
+export type OrchestratorWorkerLaunch = {
+  kind: OrchestratorAgentKind;
+  title: string;
+  // The handoff given at launch; null for a worker resumed on its conversation, which gets its task as a message.
+  task: string | null;
+  // null runs the agent's own configured model.
+  model: string | null;
+  effort: AgentEffort;
+  sessionLabel: string;
+  resumeSessionId: string | null;
 };
 
 export type OrchestratorMessageState = "pending" | "delivered" | "failed" | "unknown";
@@ -115,8 +220,12 @@ export type OrchestratorHost = {
   /** The panes that are running now. */
   listPanes(): OrchestratorPane[];
   agentInstalled(kind: OrchestratorAgentKind): Promise<boolean>;
+  /** The models an agent offers, one `id<TAB>label` per line, or null when it has no such list. */
+  listAgentModels(kind: OrchestratorAgentKind): Promise<string[] | null>;
   /** Opens a visible worker pane; throws when it could not start. */
-  spawnWorker(workspace: string, request: { kind: OrchestratorAgentKind; title: string; task: string }): Promise<OrchestratorPane>;
+  spawnWorker(workspace: string, launch: OrchestratorWorkerLaunch): Promise<OrchestratorPane>;
+  /** Closes a worker pane and resolves once its process has exited. */
+  closeWorker(paneId: string): Promise<void>;
   /** Sends a pane a message that waits while the pane is busy, as long as it runs. Returns the message id. */
   sendMessage(paneId: string, text: string): Promise<string | null>;
   messageState(messageId: string): OrchestratorMessageState;
@@ -135,7 +244,16 @@ export type OrchestratorEngineOptions = {
 
 export type OrchestratorAttentionEvent = { id: string; reason: string };
 
-type TaskState = "dispatched" | "replied" | "not-dispatched" | "worker-exited" | "already-answered";
+type TaskState =
+  | "dispatched"
+  | "replied"
+  | "not-dispatched"
+  | "worker-exited"
+  | "already-answered"
+  // ATHENA closed the worker (a restart, a replacement, a stop) before it replied: no reply comes.
+  | "superseded"
+  // A stop task, carried out; ATHENA wrote its reply.
+  | "stopped";
 
 type TaskRecord = {
   agent: OrchestratorAgentKind;
@@ -143,18 +261,25 @@ type TaskRecord = {
   worker: string;
   state: TaskState;
   at: string;
+  model: string | null;
+  effort: AgentEffort | null;
   // A follow-up handed over as a message; a new worker gets its task at launch and has none.
   handoffMessageId: string | null;
   workerPaneId: string | null;
   announcedAt: string | null;
   announceMessageId: string | null;
   noReplyNoticeAt: string | null;
+  supersededBy: string | null;
 };
+
+type WorkerSettings = { model: string; effort: AgentEffort };
 
 type MailboxState = {
   version: 1;
   id: string;
   tasks: Record<string, TaskRecord>;
+  // What each worker (`<agent>-<name>`) was last launched with.
+  workers: Record<string, WorkerSettings>;
   ignored: string[];
 };
 
@@ -166,7 +291,7 @@ type Mailbox = {
   state: MailboxState;
   enabledAt: number;
   observed: Map<string, FileObservation>;
-  // Valid, stable tasks waiting for their turn (one new worker per pass, a just-opened worker).
+  // Valid, stable tasks waiting for their turn (one launch per pass, a just-opened worker).
   waiting: Set<string>;
   // Tasks whose worker finished a turn after receiving them; checked for a reply on the next pass.
   turnsEnded: Set<string>;
@@ -176,6 +301,7 @@ type Mailbox = {
 
 type DispatchOutcome = "done" | "spawned" | "waiting";
 type SendResult = { ok: boolean; id: string | null };
+type Pass = { panes: OrchestratorPane[]; launched: boolean };
 
 /**
  * Carries tasks and replies for every pane in orchestrator mode. One shared, unref'd timer polls the mailboxes while
@@ -183,6 +309,8 @@ type SendResult = { ok: boolean; id: string | null };
  */
 export class OrchestratorEngine {
   private readonly mailboxes = new Map<string, Mailbox>();
+  // Worker panes ATHENA is closing itself: their exit is no news for their orchestrator.
+  private readonly closedByAthena = new Set<string>();
   private readonly pollMs: number;
   private readonly maxWorkers: number;
   private readonly followUpGraceMs: number;
@@ -314,6 +442,8 @@ export class OrchestratorEngine {
 
   private async paneExitedNow(paneId: string): Promise<void> {
     if (this.mailboxes.delete(paneId)) this.stopTimerIfIdle();
+    // ATHENA closed it itself: whatever it had not answered was already settled then.
+    if (this.closedByAthena.delete(paneId)) return;
     for (const mailbox of this.mailboxes.values()) {
       for (const [file, task] of Object.entries(mailbox.state.tasks)) {
         if (task.state !== "dispatched" || task.announcedAt || task.workerPaneId !== paneId) continue;
@@ -360,12 +490,13 @@ export class OrchestratorEngine {
     const panes = this.host.listPanes();
     const self = panes.find((pane) => pane.id === mailbox.pane.id);
     if (self) mailbox.pane = { ...self };
-    await this.dispatchNewTasks(mailbox, panes);
-    await this.followTasks(mailbox, panes);
+    const pass: Pass = { panes, launched: false };
+    await this.dispatchNewTasks(mailbox, pass);
+    await this.followTasks(mailbox, pass.panes);
     await this.persist(mailbox);
   }
 
-  private async dispatchNewTasks(mailbox: Mailbox, panes: OrchestratorPane[]): Promise<void> {
+  private async dispatchNewTasks(mailbox: Mailbox, pass: Pass): Promise<void> {
     const { state, paths } = mailbox;
     const present = new Set<string>();
     const ready: ParsedTaskFile[] = [];
@@ -392,90 +523,253 @@ export class OrchestratorEngine {
 
     ready.sort((left, right) => left.number - right.number || left.file.localeCompare(right.file));
     mailbox.waiting.clear();
-    let spawned = false;
     for (const task of ready) {
-      const outcome = await this.dispatch(mailbox, task, panes, spawned);
-      if (outcome === "spawned") spawned = true;
-      else if (outcome === "waiting") mailbox.waiting.add(task.file);
+      if (await this.dispatch(mailbox, task, pass) === "waiting") mailbox.waiting.add(task.file);
     }
     if (ignored.length > 0) await this.send(mailbox.pane.id, ignoredTasksMessage(ignored, paths.tasksDir));
   }
 
-  private async dispatch(mailbox: Mailbox, task: ParsedTaskFile, panes: OrchestratorPane[], spawnedThisPass: boolean): Promise<DispatchOutcome> {
-    const now = this.host.now();
+  private async dispatch(mailbox: Mailbox, task: ParsedTaskFile, pass: Pass): Promise<DispatchOutcome> {
     const taskPath = path.join(mailbox.paths.tasksDir, task.file);
     const replyPath = path.join(mailbox.paths.repliesDir, task.file);
     const worker = orchestratorWorkerTitle(task.agent, task.name);
-    const record = (state: TaskState, fields: Partial<TaskRecord> = {}) => {
-      mailbox.state.tasks[task.file] = {
-        agent: task.agent,
-        name: task.name,
-        worker,
-        state,
-        at: new Date(now).toISOString(),
-        handoffMessageId: null,
-        workerPaneId: null,
-        announcedAt: null,
-        announceMessageId: null,
-        noReplyNoticeAt: null,
-        ...fields,
-      };
-      mailbox.dirty = true;
-    };
 
     // Answered before ATHENA knew about it (a state.json lost or from elsewhere): never hand it out again.
     if (await statFile(replyPath)) {
-      record("already-answered", { announcedAt: new Date(now).toISOString() });
+      this.record(mailbox, task, "already-answered", { announcedAt: this.isoNow() });
       return "done";
     }
+    const parsed = parseTaskContent(await readText(taskPath));
+    if (parsed.errors) {
+      await this.refuse(mailbox, task, [
+        `ATHENA did not hand this task over: ${parsed.errors.join("; ")}.`,
+        "",
+        "Write a new task file that starts like this:",
+        "",
+        "    model: <model id or alias, or default>",
+        "    effort: <low|medium|high|xhigh|max>",
+        "    ---",
+        "    <the prompt>",
+      ].join("\n"));
+      return "done";
+    }
+    const content = parsed.content;
+    const existing = this.findRunningWorker(mailbox, pass.panes, task.agent, worker);
+    if (content.kind === "stop") return this.stopWorker(mailbox, task, existing, pass);
 
-    const existing = panes.find((pane) => pane.id !== mailbox.pane.id && pane.kind === task.agent && pane.title === worker
-      && samePath(pane.workspace, mailbox.workspace));
-    if (existing) {
-      const openedAt = Date.parse(existing.createdAt);
-      if (Number.isFinite(openedAt) && now - openedAt < this.followUpGraceMs) return "waiting";
-      const sent = await this.send(existing.id, followUpMessage(mailbox.pane, taskPath, replyPath));
-      if (!sent.ok) {
-        await this.writeAthenaReply(replyPath, `ATHENA could not hand this task to the worker "${worker}". Write a new task file to try again.`);
-        record("not-dispatched");
+    const context = this.contextFiles(mailbox, content.contextFrom);
+    if (context.missing.length > 0) {
+      await this.refuse(mailbox, task, `ATHENA did not hand this task over: context-from names ${context.missing.join(", ")}, which has no tasks in this mailbox.`);
+      return "done";
+    }
+    const settings: WorkerSettings = { model: content.model, effort: content.effort };
+    if (existing && !content.fresh) {
+      if (this.justOpened(existing)) return "waiting";
+      const current = mailbox.state.workers[workerKey(task.agent, task.name)];
+      // A pane ATHENA did not launch (no recorded settings) is only ever messaged, never closed.
+      if (!current || sameSettings(current, settings)) {
+        const sent = await this.send(existing.id, followUpMessage(mailbox.pane, taskPath, replyPath, context.files));
+        if (!sent.ok) {
+          await this.refuse(mailbox, task, `ATHENA could not hand this task to the worker "${worker}". Write a new task file to try again.`);
+          return "done";
+        }
+        this.record(mailbox, task, "dispatched", { handoffMessageId: sent.id, workerPaneId: existing.id, ...settings });
         return "done";
       }
-      record("dispatched", { handoffMessageId: sent.id, workerPaneId: existing.id });
-      return "done";
+      if (pass.launched) return "waiting";
+      if (existing.providerSessionId) return this.restartWorker(mailbox, task, existing, settings, pass);
+      // Its conversation cannot be found yet: a successor takes over, reading what it did.
+      return this.startWorker(mailbox, task, settings, context.files, pass, existing, true);
     }
+    return this.startWorker(mailbox, task, settings, context.files, pass, content.fresh ? existing : null, content.fresh);
+  }
 
-    // New workers open one per pass, so heavy agent launches do not start all at once.
-    if (spawnedThisPass) return "waiting";
-    if (this.runningWorkerCount(mailbox, panes) >= this.maxWorkers) {
-      await this.writeAthenaReply(replyPath, [
+  // A new worker pane for the task, given the task at launch. With `withPredecessor`, the handoff first lists the
+  // earlier tasks and replies of the same name; `replacing` is the running pane it takes over from.
+  private async startWorker(
+    mailbox: Mailbox,
+    task: ParsedTaskFile,
+    settings: WorkerSettings,
+    contextFiles: string[],
+    pass: Pass,
+    replacing: OrchestratorPane | null,
+    withPredecessor: boolean,
+  ): Promise<DispatchOutcome> {
+    const worker = orchestratorWorkerTitle(task.agent, task.name);
+    // Agent launches are heavy: one per pass.
+    if (pass.launched) return "waiting";
+    if (this.runningWorkerCount(mailbox, pass.panes, replacing?.id ?? null) >= this.maxWorkers) {
+      await this.refuse(mailbox, task, [
         `ATHENA did not start a worker for this task: "${worker}" would be one more worker, and an orchestrator can have`,
-        `at most ${this.maxWorkers} running at once. Give the task to a running worker (same <agent>-<name> in the file name)`,
-        "or ask the user to close a worker pane, then write a new task file.",
+        `at most ${this.maxWorkers} running at once. Give the task to a running worker (same <agent>-<name> in the file name),`,
+        "or stop one you no longer need with a task whose header is `stop: true`, then write a new task file.",
       ].join(" "));
-      record("not-dispatched");
       return "done";
     }
     if (!await this.agentInstalled(task.agent)) {
-      await this.writeAthenaReply(replyPath, `ATHENA did not start a worker for this task: the ${defaultTerminalTitle(task.agent)} CLI is not installed on this machine. Give the task to another agent, or ask the user to install it.`);
-      record("not-dispatched");
+      await this.refuse(mailbox, task, `ATHENA did not start a worker for this task: the ${defaultTerminalTitle(task.agent)} CLI is not installed on this machine. Give the task to another agent, or ask the user to install it.`);
       return "done";
     }
+    const earlier = withPredecessor ? this.workFiles(mailbox, task.agent, task.name) : [];
+    if (replacing) await this.closeWorker(mailbox, replacing, task.file, pass);
+    const taskPath = path.join(mailbox.paths.tasksDir, task.file);
+    const replyPath = path.join(mailbox.paths.repliesDir, task.file);
     try {
-      const pane = await this.host.spawnWorker(mailbox.workspace, { kind: task.agent, title: worker, task: workerHandoff(mailbox.pane, taskPath, replyPath) });
-      panes.push(pane);
-      record("dispatched", { workerPaneId: pane.id });
+      const pane = await this.host.spawnWorker(mailbox.workspace, {
+        kind: task.agent,
+        title: worker,
+        task: workerHandoff(mailbox.pane, taskPath, replyPath, [...earlier, ...contextFiles]),
+        model: launchModel(settings),
+        effort: settings.effort,
+        sessionLabel: settingsLabel(settings),
+        resumeSessionId: null,
+      });
+      pass.panes.push(pane);
+      pass.launched = true;
+      mailbox.state.workers[workerKey(task.agent, task.name)] = settings;
+      this.record(mailbox, task, "dispatched", { workerPaneId: pane.id, ...settings });
       return "spawned";
     } catch (error) {
-      await this.writeAthenaReply(replyPath, `ATHENA could not start the worker "${worker}": ${errorText(error)}. Write a new task file to try again.`);
-      record("not-dispatched");
+      delete mailbox.state.workers[workerKey(task.agent, task.name)];
+      await this.refuse(mailbox, task, `ATHENA could not start the worker "${worker}": ${errorText(error)}. Write a new task file to try again.`);
       return "done";
     }
+  }
+
+  // The worker's settings changed: reopen its own conversation with the new ones. The task is handed over as a
+  // message once the reopened pane has had time to start, like any later task.
+  private async restartWorker(
+    mailbox: Mailbox,
+    task: ParsedTaskFile,
+    existing: OrchestratorPane,
+    settings: WorkerSettings,
+    pass: Pass,
+  ): Promise<DispatchOutcome> {
+    const worker = orchestratorWorkerTitle(task.agent, task.name);
+    await this.closeWorker(mailbox, existing, task.file, pass);
+    try {
+      const pane = await this.host.spawnWorker(mailbox.workspace, {
+        kind: task.agent,
+        title: worker,
+        task: null,
+        model: launchModel(settings),
+        effort: settings.effort,
+        sessionLabel: settingsLabel(settings),
+        resumeSessionId: existing.providerSessionId ?? null,
+      });
+      pass.panes.push(pane);
+      pass.launched = true;
+      mailbox.state.workers[workerKey(task.agent, task.name)] = settings;
+      mailbox.dirty = true;
+      return "waiting";
+    } catch (error) {
+      delete mailbox.state.workers[workerKey(task.agent, task.name)];
+      await this.refuse(mailbox, task, `ATHENA closed the worker "${worker}" to restart it with the new model or effort, but could not reopen it: ${errorText(error)}. Write a new task file to try again.`);
+      return "done";
+    }
+  }
+
+  private async stopWorker(mailbox: Mailbox, task: ParsedTaskFile, existing: OrchestratorPane | null, pass: Pass): Promise<DispatchOutcome> {
+    const worker = orchestratorWorkerTitle(task.agent, task.name);
+    const replyPath = path.join(mailbox.paths.repliesDir, task.file);
+    let text = `The worker "${worker}" was not running, so there was nothing to stop.`;
+    if (existing) {
+      const dropped = await this.closeWorker(mailbox, existing, task.file, pass);
+      text = `ATHENA closed the worker "${worker}" as this task asked; its slot is free.`
+        + (dropped.length > 0 ? ` It had not answered ${dropped.join(", ")}: those tasks get no reply.` : "");
+    }
+    delete mailbox.state.workers[workerKey(task.agent, task.name)];
+    await this.writeAthenaReply(replyPath, text);
+    this.record(mailbox, task, "stopped");
+    return "done";
+  }
+
+  // ATHENA closes a worker itself (a restart, a replacement, a stop). The tasks it had not answered are dropped
+  // without a reply, and its exit is not reported as the worker giving up. Returns the dropped task files.
+  private async closeWorker(mailbox: Mailbox, pane: OrchestratorPane, cause: string, pass: Pass): Promise<string[]> {
+    this.closedByAthena.add(pane.id);
+    const dropped: string[] = [];
+    for (const [file, task] of Object.entries(mailbox.state.tasks)) {
+      if (task.state !== "dispatched" || task.announcedAt) continue;
+      if (task.workerPaneId !== pane.id && !(task.agent === pane.kind && task.worker === pane.title)) continue;
+      // A reply already on disk is still announced.
+      if ((await statFile(path.join(mailbox.paths.repliesDir, file)))?.size) continue;
+      task.state = "superseded";
+      task.supersededBy = cause;
+      mailbox.turnsEnded.delete(file);
+      dropped.push(file);
+    }
+    mailbox.dirty = true;
+    try {
+      await this.host.closeWorker(pane.id);
+    } catch (error) {
+      this.log(`Could not close the worker ${pane.title}.`, error);
+    }
+    const index = pass.panes.findIndex((candidate) => candidate.id === pane.id);
+    if (index >= 0) pass.panes.splice(index, 1);
+    return dropped;
+  }
+
+  private record(mailbox: Mailbox, task: ParsedTaskFile, state: TaskState, fields: Partial<TaskRecord> = {}): void {
+    mailbox.state.tasks[task.file] = {
+      agent: task.agent,
+      name: task.name,
+      worker: orchestratorWorkerTitle(task.agent, task.name),
+      state,
+      at: this.isoNow(),
+      model: null,
+      effort: null,
+      handoffMessageId: null,
+      workerPaneId: null,
+      announcedAt: null,
+      announceMessageId: null,
+      noReplyNoticeAt: null,
+      supersededBy: null,
+      ...fields,
+    };
+    mailbox.dirty = true;
+  }
+
+  // The task cannot be handed over: ATHENA writes its reply, which is then announced like any other.
+  private async refuse(mailbox: Mailbox, task: ParsedTaskFile, text: string): Promise<void> {
+    await this.writeAthenaReply(path.join(mailbox.paths.repliesDir, task.file), text);
+    this.record(mailbox, task, "not-dispatched");
+  }
+
+  private justOpened(pane: OrchestratorPane): boolean {
+    const openedAt = Date.parse(pane.createdAt);
+    return Number.isFinite(openedAt) && this.host.now() - openedAt < this.followUpGraceMs;
+  }
+
+  // The task and reply files of a worker's earlier tasks, oldest first: the context a successor reads.
+  private workFiles(mailbox: Mailbox, agent: OrchestratorAgentKind, name: string): string[] {
+    const files: Array<{ number: number; paths: string[] }> = [];
+    for (const [file, task] of Object.entries(mailbox.state.tasks)) {
+      if (task.agent !== agent || task.name !== name || task.state === "not-dispatched" || task.state === "stopped") continue;
+      const paths = [path.join(mailbox.paths.tasksDir, file)];
+      const replyPath = path.join(mailbox.paths.repliesDir, file);
+      if (fileHasContent(replyPath)) paths.push(replyPath);
+      files.push({ number: parseTaskFileName(file)?.number ?? 0, paths });
+    }
+    return files.sort((left, right) => left.number - right.number).flatMap((entry) => entry.paths);
+  }
+
+  private contextFiles(mailbox: Mailbox, keys: string[]): { files: string[]; missing: string[] } {
+    const files: string[] = [];
+    const missing: string[] = [];
+    for (const key of keys) {
+      const match = WORKER_KEY_PATTERN.exec(key);
+      const found = match ? this.workFiles(mailbox, match[1] as OrchestratorAgentKind, match[2]) : [];
+      if (found.length === 0) missing.push(key);
+      files.push(...found);
+    }
+    return { files, missing };
   }
 
   private async followTasks(mailbox: Mailbox, panes: OrchestratorPane[]): Promise<void> {
     const now = this.host.now();
     for (const [file, task] of Object.entries(mailbox.state.tasks)) {
-      if (task.announcedAt || task.state === "already-answered") continue;
+      if (task.announcedAt || task.state === "already-answered" || task.state === "superseded") continue;
       const replyPath = path.join(mailbox.paths.repliesDir, file);
       if (task.state === "dispatched") {
         const worker = this.findWorker(mailbox, panes, task);
@@ -509,20 +803,32 @@ export class OrchestratorEngine {
     }
   }
 
+  private findRunningWorker(mailbox: Mailbox, panes: OrchestratorPane[], agent: OrchestratorAgentKind, title: string): OrchestratorPane | null {
+    return panes.find((pane) => pane.id !== mailbox.pane.id && pane.kind === agent && pane.title === title
+      && samePath(pane.workspace, mailbox.workspace)) ?? null;
+  }
+
   private findWorker(mailbox: Mailbox, panes: OrchestratorPane[], task: TaskRecord): OrchestratorPane | null {
     const others = panes.filter((pane) => pane.id !== mailbox.pane.id);
     return others.find((pane) => pane.id === task.workerPaneId)
-      ?? others.find((pane) => pane.kind === task.agent && pane.title === task.worker && samePath(pane.workspace, mailbox.workspace))
-      ?? null;
+      ?? this.findRunningWorker(mailbox, panes, task.agent, task.worker);
   }
 
-  private runningWorkerCount(mailbox: Mailbox, panes: OrchestratorPane[]): number {
+  private runningWorkerCount(mailbox: Mailbox, panes: OrchestratorPane[], excludeId: string | null): number {
     const running = new Set<string>();
     for (const task of Object.values(mailbox.state.tasks)) {
-      if (task.state === "already-answered" || task.state === "not-dispatched") continue;
+      if (task.state === "already-answered" || task.state === "not-dispatched" || task.state === "stopped") continue;
       const worker = this.findWorker(mailbox, panes, task);
       if (worker) running.add(worker.id);
     }
+    for (const key of Object.keys(mailbox.state.workers)) {
+      const match = WORKER_KEY_PATTERN.exec(key);
+      if (!match) continue;
+      const agent = match[1] as OrchestratorAgentKind;
+      const worker = this.findRunningWorker(mailbox, panes, agent, orchestratorWorkerTitle(agent, match[2]));
+      if (worker) running.add(worker.id);
+    }
+    if (excludeId) running.delete(excludeId);
     return running.size;
   }
 
@@ -571,6 +877,10 @@ export class OrchestratorEngine {
     }
   }
 
+  private isoNow(): string {
+    return new Date(this.host.now()).toISOString();
+  }
+
   private async persist(mailbox: Mailbox): Promise<void> {
     const status = statusDocument(mailbox, this.maxWorkers);
     if (!mailbox.dirty && status === mailbox.lastStatus) return;
@@ -587,11 +897,37 @@ export class OrchestratorEngine {
   }
 
   private async readme(mailbox: Mailbox): Promise<string> {
-    const installed = await Promise.all(ORCHESTRATOR_AGENT_KINDS.map(async (kind) => [kind, await this.agentInstalled(kind)] as const));
-    return readmeDocument(mailbox.paths, mailbox.workspace, this.maxWorkers,
-      installed.filter(([, yes]) => yes).map(([kind]) => kind),
-      installed.filter(([, yes]) => !yes).map(([kind]) => kind));
+    const own = mailbox.pane.kind as OrchestratorAgentKind;
+    const installed: OrchestratorAgentKind[] = [];
+    const missing: OrchestratorAgentKind[] = [];
+    for (const kind of ORCHESTRATOR_AGENT_KINDS) (await this.agentInstalled(kind) ? installed : missing).push(kind);
+    let geminiModels: string[] | null = null;
+    if (installed.includes("gemini")) {
+      try {
+        geminiModels = await this.host.listAgentModels("gemini");
+      } catch (error) {
+        this.log("Could not list the Gemini models.", error);
+      }
+    }
+    return readmeDocument({ paths: mailbox.paths, workspace: mailbox.workspace, maxWorkers: this.maxWorkers, own, installed, missing, geminiModels });
   }
+}
+
+function workerKey(agent: OrchestratorAgentKind, name: string): string {
+  return `${agent}-${name}`;
+}
+
+function sameSettings(left: WorkerSettings, right: WorkerSettings): boolean {
+  return left.model === right.model && left.effort === right.effort;
+}
+
+function launchModel(settings: WorkerSettings): string | null {
+  return settings.model === DEFAULT_MODEL ? null : settings.model;
+}
+
+/** What a worker's pane shows next to its title: `<model> · <effort>`. */
+function settingsLabel(settings: WorkerSettings): string {
+  return `${settings.model} · ${settings.effort}`;
 }
 
 function activationMessage(paths: OrchestratorMailboxPaths): string {
@@ -622,18 +958,25 @@ function ignoredTasksMessage(files: string[], tasksDir: string): string {
   ].join(" ");
 }
 
-function workerHandoff(orchestrator: OrchestratorPane, taskPath: string, replyPath: string): string {
+function contextLines(files: string[]): string[] {
+  return files.length > 0 ? ["Before the task, read this earlier work, in order:", ...files.map((file) => `- ${file}`)] : [];
+}
+
+function workerHandoff(orchestrator: OrchestratorPane, taskPath: string, replyPath: string, context: string[]): string {
   return [
     `You are a worker for an orchestrator agent: the ${agentLabel(orchestrator.kind)} pane "${orchestrator.title}" in ATHENA, working in this same folder. It sent you a task.`,
+    ...contextLines(context),
     `Read the task in: ${taskPath}`,
     `Do it, then write your complete answer to: ${replyPath}`,
     "The orchestrator reads only that reply file, not your terminal, so put everything it needs there. If you cannot finish, write in that same file what you did and why you stopped.",
   ].join("\n");
 }
 
-function followUpMessage(orchestrator: OrchestratorPane, taskPath: string, replyPath: string): string {
+function followUpMessage(orchestrator: OrchestratorPane, taskPath: string, replyPath: string, context: string[]): string {
   return [
-    `New task from your orchestrator, the ${agentLabel(orchestrator.kind)} pane "${orchestrator.title}". Read it in: ${taskPath}`,
+    `New task from your orchestrator, the ${agentLabel(orchestrator.kind)} pane "${orchestrator.title}".`,
+    ...contextLines(context),
+    `Read it in: ${taskPath}`,
     `Then write your complete answer to: ${replyPath}`,
     "The orchestrator reads only that file; if you cannot finish, write in that same file what you did and why you stopped.",
   ].join("\n");
@@ -647,32 +990,65 @@ function workerMissingReply(worker: string): string {
   return `The worker "${worker}" is no longer open, so this task will not be answered; ATHENA wrote this instead. Write a new task file to try again; it opens a new worker.`;
 }
 
-function readmeDocument(
-  paths: OrchestratorMailboxPaths,
-  workspace: string,
-  maxWorkers: number,
-  installed: OrchestratorAgentKind[],
-  missing: OrchestratorAgentKind[],
-): string {
-  const availability = [
-    `Installed now: ${installed.length > 0 ? installed.join(", ") : "none"}.`,
-    missing.length > 0 ? ` Not installed: ${missing.join(", ")}.` : "",
-  ].join("");
+type ReadmeInput = {
+  paths: OrchestratorMailboxPaths;
+  workspace: string;
+  maxWorkers: number;
+  own: OrchestratorAgentKind;
+  installed: OrchestratorAgentKind[];
+  missing: OrchestratorAgentKind[];
+  geminiModels: string[] | null;
+};
+
+function readmeDocument(input: ReadmeInput): string {
+  const { paths, own, installed, missing } = input;
+  // The other two agents first: calling them is the point; the orchestrator's own kind comes last.
+  const [first, second] = ORCHESTRATOR_AGENT_KINDS.filter((kind) => kind !== own);
+  const choices: Record<OrchestratorAgentKind, string> = {
+    claude: "- claude: an alias such as `fable`, `opus`, `sonnet`, or a full model name.",
+    codex: "- codex: any model name Codex accepts; `default` is the model in the user's Codex configuration.",
+    gemini: geminiChoices(input.geminiModels),
+  };
   return [
     "# ATHENA orchestrator mode",
     "",
-    `You are the orchestrator. ATHENA, the app running your terminal, opens other AI coding agents (workers) as visible panes in this same folder (${workspace}), hands them your tasks and brings back their replies.`,
+    `You are the orchestrator. ATHENA, the app running your terminal, opens other AI coding agents (workers) as visible panes in this same folder (${input.workspace}), hands them your tasks and brings back their replies. You can call ${first} and ${second}, and also ${own} (your own kind).`,
     "",
     "## Give a task",
     "",
-    `1. Write the prompt to a new file in: ${paths.tasksDir}`,
-    "2. Name it `NN-<agent>-<name>.md`, for example `01-codex-review.md`:",
+    `1. Write a new file in: ${paths.tasksDir}`,
+    `2. Name it \`NN-<agent>-<name>.md\`, for example \`01-${first}-review.md\`:`,
     "   - `NN`: two or more digits; use a new, higher number for every task.",
-    "   - `<agent>`: `codex`, `claude` or `gemini`.",
+    `   - \`<agent>\`: \`${first}\`, \`${second}\` or \`${own}\`.`,
     "   - `<name>`: a short worker name: lowercase letters, digits and hyphens, up to 40 characters.",
-    "3. The file content is the whole prompt. The worker does not see your conversation, so make it self-contained: the goal, the files involved, the constraints and what the answer must contain.",
+    "3. Start the file with this header, then a line that is exactly `---`, then the prompt:",
     "",
-    "Write each task file once and do not edit it afterwards. A later task with the same `<agent>-<name>` goes to the same worker, which keeps its conversation; a new name opens a new worker.",
+    "       model: <model id or alias, or default>",
+    "       effort: <low|medium|high|xhigh|max>",
+    "       ---",
+    "       <the prompt>",
+    "",
+    "The prompt is all the worker gets: it does not see your conversation, so make it self-contained (the goal, the files involved, the constraints and what the answer must contain). Write each task file once and do not edit it afterwards.",
+    "",
+    "## Choose the model and effort on purpose",
+    "",
+    "Every task that starts or continues work needs both lines; without them ATHENA answers the task itself instead of handing it over. Choose them for the work at hand: a cheap, fast model and `low` effort for mechanical work (renames, formatting, simple lookups); the strongest model and `high` or `xhigh` effort for design, hard bugs and reviews. `default` keeps the agent's own configured model.",
+    "",
+    ...ORCHESTRATOR_AGENT_KINDS.filter((kind) => installed.includes(kind)).map((kind) => choices[kind]),
+    `- effort, for every agent: ${AGENT_EFFORTS.map((level) => `\`${level}\``).join(", ")}.`,
+    ...(missing.length > 0 ? [`- Not installed now: ${missing.join(", ")}. A task for it gets a reply from ATHENA instead of a worker.`] : []),
+    "",
+    "## Workers",
+    "",
+    "- A later task with the same `<agent>-<name>` goes to the same worker. With the same model and effort, it continues the worker's conversation.",
+    "- With a different model or effort, ATHENA restarts that worker with the new settings and keeps its conversation: this is how you raise a worker's model or effort.",
+    "- Optional header lines, before the `---`:",
+    "  - `fresh: true` closes the worker and starts a new one with the same name, which first reads that name's earlier tasks and replies.",
+    "  - `context-from: <agent>-<name>` (several, comma separated) makes the worker first read those workers' tasks and replies, so another agent can take over their work.",
+    "  - `stop: true` closes the worker and frees its slot; that task needs no model, effort or prompt.",
+    "- Restarting, replacing or stopping a worker drops the tasks it has not answered yet: they get no reply.",
+    `- At most ${input.maxWorkers} workers running at once. A task that would need another one gets a reply from ATHENA instead; stop a worker you no longer need.`,
+    "- Workers ask the user for their own permissions in their panes; nothing is approved for them in advance.",
     "",
     "## Get the reply",
     "",
@@ -680,15 +1056,19 @@ function readmeDocument(
     "- ATHENA sends you a message when a reply is ready, or when a worker stops without writing one. Do not poll: when you have nothing else to do, end your turn, and the message arrives as your next input.",
     "- If ATHENA cannot hand over a task, it writes that reply itself, saying why.",
     `- ${paths.statusPath} lists every task with its worker, state and reply path.`,
-    "",
-    "## Limits",
-    "",
-    `- At most ${maxWorkers} workers running at once. A task that would need another worker gets a reply from ATHENA instead; reuse a running worker or ask the user to close one.`,
-    "- Workers ask the user for their own permissions in their panes; nothing is approved for them in advance.",
-    `- Agent CLIs: ${availability}`,
     "- Files in the tasks folder whose names do not follow the pattern are ignored, and you are told once.",
     "",
   ].join("\n");
+}
+
+function geminiChoices(models: string[] | null): string {
+  const listed = (models ?? []).map((line) => {
+    const [id, label] = line.split("\t").map((part) => part.trim());
+    return id ? (label ? `\`${id}\` (${label})` : `\`${id}\``) : "";
+  }).filter(Boolean);
+  return listed.length > 0
+    ? `- gemini: one of these model ids (from \`agy models\`): ${listed.join(", ")}.`
+    : "- gemini: a model id the Antigravity CLI accepts, or `default`.";
 }
 
 function statusDocument(mailbox: Mailbox, maxWorkers: number): string {
@@ -724,17 +1104,22 @@ function statusRow(file: string, worker: string, state: string, replyPath: strin
 }
 
 function taskStateLabel(task: TaskRecord): string {
+  const settings = task.model && task.effort ? ` (${task.model} · ${task.effort})` : "";
   switch (task.state) {
     case "dispatched":
-      return task.noReplyNoticeAt ? "working; a turn ended without a reply" : "working";
+      return `${task.noReplyNoticeAt ? "working; a turn ended without a reply" : "working"}${settings}`;
     case "replied":
-      return "replied";
+      return `replied${settings}`;
     case "not-dispatched":
       return task.announcedAt ? "not handed over (ATHENA replied)" : "not handed over";
     case "worker-exited":
       return "worker gone (ATHENA replied)";
     case "already-answered":
       return "answered before";
+    case "superseded":
+      return `dropped, no reply: the worker was closed for ${task.supersededBy ?? "a later task"}`;
+    case "stopped":
+      return "worker stopped (ATHENA replied)";
   }
 }
 
@@ -761,6 +1146,23 @@ async function statFile(filePath: string): Promise<fs.Stats | null> {
     return stat.isFile() ? stat : null;
   } catch {
     return null;
+  }
+}
+
+function fileHasContent(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function readText(filePath: string): Promise<string> {
+  try {
+    return await fs.promises.readFile(filePath, "utf8");
+  } catch {
+    return "";
   }
 }
 
@@ -798,7 +1200,7 @@ async function writeFileReplacing(filePath: string, content: string): Promise<vo
 }
 
 async function readMailboxState(statePath: string, id: string): Promise<MailboxState> {
-  const fresh: MailboxState = { version: 1, id, tasks: {}, ignored: [] };
+  const fresh: MailboxState = { version: 1, id, tasks: {}, workers: {}, ignored: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(await fs.promises.readFile(statePath, "utf8"));
@@ -814,11 +1216,21 @@ async function readMailboxState(statePath: string, id: string): Promise<MailboxS
       if (task) tasks[file] = task;
     }
   }
+  const workers: Record<string, WorkerSettings> = {};
+  if (saved.workers && typeof saved.workers === "object") {
+    for (const [key, value] of Object.entries(saved.workers)) {
+      const settings = value as Partial<WorkerSettings> | null;
+      if (!WORKER_KEY_PATTERN.test(key) || !settings || typeof settings.model !== "string" || !isAgentEffort(settings.effort)) continue;
+      workers[key] = { model: settings.model, effort: settings.effort };
+    }
+  }
   const ignored = Array.isArray(saved.ignored) ? saved.ignored.filter((file): file is string => typeof file === "string") : [];
-  return { version: 1, id, tasks, ignored };
+  return { version: 1, id, tasks, workers, ignored };
 }
 
-const TASK_STATES: ReadonlySet<string> = new Set(["dispatched", "replied", "not-dispatched", "worker-exited", "already-answered"]);
+const TASK_STATES: ReadonlySet<string> = new Set([
+  "dispatched", "replied", "not-dispatched", "worker-exited", "already-answered", "superseded", "stopped",
+]);
 
 function taskRecordFromJson(value: unknown): TaskRecord | null {
   if (!value || typeof value !== "object") return null;
@@ -832,10 +1244,13 @@ function taskRecordFromJson(value: unknown): TaskRecord | null {
     worker: item.worker,
     state: item.state as TaskState,
     at: text("at") ?? new Date(0).toISOString(),
+    model: text("model"),
+    effort: isAgentEffort(item.effort) ? item.effort : null,
     handoffMessageId: text("handoffMessageId"),
     workerPaneId: text("workerPaneId"),
     announcedAt: text("announcedAt"),
     announceMessageId: text("announceMessageId"),
     noReplyNoticeAt: text("noReplyNoticeAt"),
+    supersededBy: text("supersededBy"),
   };
 }
