@@ -953,14 +953,17 @@ def _gemini_workspace_paths(workspace_uris: Any) -> list[str]:
     for uri in uris:
         if not isinstance(uri, str):
             continue
-        parsed = urlparse(uri)
+        try:
+            parsed = urlparse(uri)
+        except ValueError:
+            continue
         if parsed.scheme != "file":
             continue
         path = unquote(parsed.path)
-        if re.match(r"^/[A-Za-z]:", path):
-            path = path[1:]
-        if parsed.netloc:
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
             path = f"//{parsed.netloc}{path}"
+        elif re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
         paths.append(path.replace("/", "\\") if os.name == "nt" else path)
     return paths
 
@@ -1536,7 +1539,11 @@ def _query_sqlite(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> list
 
 def _iter_sqlite(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> Generator[tuple[Any, ...], None, None]:
     try:
-        connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.25)
+        uri = db_path.absolute().as_uri()
+        # SQLite expects an empty URI authority, even for a Windows UNC path.
+        if not uri.startswith("file:///"):
+            uri = uri.replace("file://", "file:////", 1)
+        connection = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=0.25)
         try:
             yield from connection.execute(sql, params)
         finally:

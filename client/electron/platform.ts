@@ -149,7 +149,8 @@ export function quoteShell(value: string): string {
 }
 
 export function quotePowerShell(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
+  // PowerShell's lexer also treats U+2018 through U+201B as single quotes.
+  return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 }
 
 // nvm installs each Node version's bin -- and the global CLIs linked into it

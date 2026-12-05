@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   agentConfig,
+  classifyAgentProcess,
   launchCommand,
   launchHermesPowerShellCommand,
   launchPowerShellCommand,
@@ -12,6 +13,16 @@ import {
   terminalLaunch,
 } from "../dist-electron/terminal-launch.js";
 import { quoteShell } from "../dist-electron/platform.js";
+
+test("the Gemini process diagnostic matches the executable, including when a task mentions another agent", () => {
+  for (const [command, kind] of [
+    ["/usr/bin/opencode run revisar agy hoy", "opencode"],
+    ["/opt/hermes/bin/hermes revisar agy hoy", "hermes"],
+    ["bash -lc 'echo agy hoy'", null],
+    ["/usr/local/bin/agy revisar codex hoy", "gemini"],
+    ["agy", "gemini"],
+  ]) assert.equal(classifyAgentProcess(command), kind, command);
+});
 
 // quoteShell wraps a value in single quotes and escapes embedded single quotes
 // as '\'' . A dangerous payload must therefore never appear unescaped.
@@ -263,23 +274,23 @@ test("launchCommand treats Gemini as a PATH-installed agent", () => {
   assert.match(resume, /agy --conversation 'c1'/);
 });
 
-test("PowerShell gemini builders splat the prompt, the model and the conversation id", () => {
+test("PowerShell gemini builders assemble the prompt, model and conversation argv", () => {
   const fresh = launchPowerShellCommand("gemini", "C:\\ws", "C:\\tmp\\p.md", null);
   assert.match(fresh, /\$agentCommand = 'agy'/);
   assert.match(fresh, /Set-Location -LiteralPath \$workspace/);
-  assert.match(fresh, /\$agentArgs = \$modelArgs \+ @\('--prompt-interactive', \$prompt\); & \$agentCommand @agentArgs$/);
+  assert.match(fresh, /\$agentArgs = \$modelArgs \+ @\('--prompt-interactive', \$prompt\)/);
   assert.match(fresh, /winget install --id Google\.AntigravityCLI -e/);
 
   const bare = launchPowerShellCommand("gemini", "C:\\ws", null, null);
   assert.match(bare, /\$modelArgs = @\(\)/);
-  assert.match(bare, /\$agentArgs = @\(\) \+ \$modelArgs; & \$agentCommand @agentArgs$/);
+  assert.match(bare, /\$agentArgs = @\(\) \+ \$modelArgs/);
 
   const model = launchPowerShellCommand("gemini", "C:\\ws", null, null, null, "gemini-4-neon-high");
   assert.match(model, /\$modelArgs = @\('--model', 'gemini-4-neon-high'\)/);
 
   const resume = launchResumePowerShellCommand("gemini", "C:\\ws", "c'1");
   assert.match(resume, /\$sessionId = 'c''1'/);
-  assert.match(resume, /\$agentArgs = @\('--conversation', \$sessionId\); & \$agentCommand @agentArgs$/);
+  assert.match(resume, /\$agentArgs = @\('--conversation', \$sessionId\)/);
 });
 
 test("Gemini panes never skip agy's permission prompts, like the other agents", () => {
@@ -305,30 +316,20 @@ test("PowerShell builders pass values through quotePowerShell, not raw interpola
   assert.match(command, /\$modelArgs = @\(\)/);
 });
 
-test("Windows PowerShell codex builder preserves TOML quotes through the npm shim", () => {
-  const command = launchPowerShellCommand("codex", "C:\\ws", "C:\\tmp\\p.md", {
-    codexConfigArgs: [`mcp_servers.context_workspace.command="python3"`],
-  }, null, null, "powershell.exe");
-  assert.match(command, /\$mcpConfigArgs = @\('-c', 'mcp_servers\.context_workspace\.command=\\"python3\\"'\)/);
-});
-
-test("PowerShell 7 codex builder relies on standard native argument forwarding", () => {
-  const command = launchPowerShellCommand("codex", "C:\\ws", null, {
-    codexConfigArgs: [`mcp_servers.context_workspace.args=["C:\\\\app\\\\server.py"]`],
-  }, null, null, "pwsh.exe");
-  assert.match(command, /mcp_servers\.context_workspace\.args=\["C:\\\\app\\\\server\.py"\]/);
-  assert.doesNotMatch(command, /args=\[\\"/);
-});
-
-test("PowerShell builder escapes embedded double-quotes in the prompt for the native arg hop", () => {
-  // Windows PowerShell 5.1 does not escape embedded double-quotes when building a native
-  // command line, so npm agent shims (codex.ps1 / claude) that re-forward $args to node would
-  // otherwise shatter a quote-containing prompt into multiple argv tokens (e.g. a stray
-  // "hermes" subcommand). The prompt must be read with embedded `"` pre-escaped as `\"`.
-  for (const kind of ["codex", "claude", "opencode", "gemini"]) {
-    const command = launchPowerShellCommand(kind, "C:\\ws", "C:\\tmp\\p.md", null);
-    assert.match(command, /\$prompt = \(Get-Content -LiteralPath \$promptPath -Raw\)\.Replace\('"', '\\"'\)/);
+test("PowerShell builders keep Codex TOML values intact until native argument serialization", () => {
+  for (const shell of ["powershell.exe", "pwsh.exe"]) {
+    const override = 'mcp_servers.context_workspace.command="python3"';
+    const command = launchPowerShellCommand("codex", "C:\\ws", null, { codexConfigArgs: [override] }, null, null, shell);
+    assert.ok(command.includes(`$mcpConfigArgs = @('-c', '${override}')`));
   }
+});
+
+test("PowerShell OpenCode and Grok builders put the task on one line, like their bash builders", () => {
+  const flatten = "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim()";
+  const opencode = launchPowerShellCommand("opencode", "C:\\ws", "C:\\tmp\\p.md", null);
+  assert.ok(opencode.includes(`${flatten}; $agentArgs = $modelArgs + @('--prompt', $agentPrompt, $workspace)`));
+  const grok = launchPowerShellCommand("grok", "C:\\ws", "C:\\tmp\\p.md", null);
+  assert.ok(grok.includes(`${flatten}; $agentArgs = $modelArgs + @('--cwd', $workspace, $agentPrompt)`));
 });
 
 test("PowerShell resume builder quotes the session id", () => {
@@ -404,7 +405,7 @@ test("Hermes PowerShell builder launches native hermes without WSL", () => {
   assert.match(resume, /\$workspace = 'C:\\ws'/);
   assert.match(resume, /Set-Location -LiteralPath \$workspace/);
   assert.match(resume, /Get-Command hermes -ErrorAction SilentlyContinue/);
-  assert.match(resume, /& hermes --resume \$sessionId/);
+  assert.match(resume, /\$agentArgs = @\('--resume', \$sessionId\)/);
   assert.match(resume, /\$sessionId = 'h-1'/);
 
   const fresh = launchHermesPowerShellCommand("C:\\ws");
