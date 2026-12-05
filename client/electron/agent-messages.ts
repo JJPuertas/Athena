@@ -159,6 +159,18 @@ export function queuedAgentMessagesForTerminal(terminalId: string): AgentMessage
     .sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
 }
 
+export type AgentMessageHold = "busy" | "awaiting-user";
+
+/**
+ * Why a message cannot be typed into its target right now, or null when it can. A target that is asking the user
+ * something (to trust a folder, to approve a command) comes first: the Enter that submits the message would answer
+ * the question in the user's place.
+ */
+export function agentMessageHold(target: { active: boolean; awaitsUser: string | null }): AgentMessageHold | null {
+  if (target.awaitsUser) return "awaiting-user";
+  return target.active ? "busy" : null;
+}
+
 /**
  * Fail a terminal's queued messages that have waited longer than `maxAgeMs` for an idle window. Messages sent with
  * `waitWhileTargetRuns` are kept: they wait as long as their target keeps running, and fail only when it stops.

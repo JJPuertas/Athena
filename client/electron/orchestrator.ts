@@ -302,6 +302,8 @@ type Mailbox = {
   waiting: Set<string>;
   // Tasks whose worker finished a turn after receiving them; checked for a reply on the next pass.
   turnsEnded: Set<string>;
+  // Tasks whose worker stopped to ask the user something; the orchestrator is told on the next pass.
+  askingUser: Set<string>;
   dirty: boolean;
   lastStatus: string | null;
 };
@@ -364,14 +366,21 @@ export class OrchestratorEngine {
     return this.serially(() => this.paneExitedNow(paneId));
   }
 
-  /** Attention events from the panes; a worker finishing a turn may have stopped without writing its reply. */
+  /**
+   * Attention events from the panes. A worker that finishes a turn may have stopped without writing its reply; one
+   * that stops to ask the user something (to trust the folder, to approve a command) will not go on until the user
+   * answers in its pane.
+   */
   noteAttention(event: OrchestratorAttentionEvent): void {
-    if (event.reason !== "turn-complete") return;
+    const asking = WORKER_QUESTION_REASONS.has(event.reason);
+    if (event.reason !== "turn-complete" && !asking) return;
     for (const mailbox of this.mailboxes.values()) {
       for (const [file, task] of Object.entries(mailbox.state.tasks)) {
         if (task.state !== "dispatched" || task.announcedAt || task.noReplyNoticeAt) continue;
-        if (task.workerPaneId !== event.id || !this.handoffDelivered(task)) continue;
-        mailbox.turnsEnded.add(file);
+        if (task.workerPaneId !== event.id) continue;
+        // A question can come before the worker has read its handoff; a finished turn only counts after it.
+        if (asking) mailbox.askingUser.add(file);
+        else if (this.handoffDelivered(task)) mailbox.turnsEnded.add(file);
       }
     }
   }
@@ -428,6 +437,7 @@ export class OrchestratorEngine {
       observed: new Map(),
       waiting: new Set(),
       turnsEnded: new Set(),
+      askingUser: new Set(),
       dirty: true,
       lastStatus: null,
     };
@@ -706,6 +716,7 @@ export class OrchestratorEngine {
       task.state = "superseded";
       task.supersededBy = cause;
       mailbox.turnsEnded.delete(file);
+      mailbox.askingUser.delete(file);
       dropped.push(file);
     }
     mailbox.dirty = true;
@@ -798,13 +809,16 @@ export class OrchestratorEngine {
         if (task.state === "dispatched") task.state = "replied";
         mailbox.observed.delete(key);
         mailbox.turnsEnded.delete(file);
+        mailbox.askingUser.delete(file);
         mailbox.dirty = true;
         continue;
       }
-      if (task.state === "dispatched" && mailbox.turnsEnded.delete(file) && !task.noReplyNoticeAt) {
+      const asking = mailbox.askingUser.delete(file);
+      const ended = mailbox.turnsEnded.delete(file);
+      if (task.state === "dispatched" && (asking || ended) && !task.noReplyNoticeAt) {
         // The worker may have written its reply as its turn ended; that one is announced when it settles.
         if ((await statFile(replyPath))?.size) continue;
-        const sent = await this.send(mailbox.pane.id, noReplyMessage(task.worker, replyPath));
+        const sent = await this.send(mailbox.pane.id, asking ? askingUserMessage(task.worker, file) : noReplyMessage(task.worker, replyPath));
         if (!sent.ok) continue;
         task.noReplyNoticeAt = new Date(now).toISOString();
         mailbox.dirty = true;
@@ -848,6 +862,7 @@ export class OrchestratorEngine {
     await this.writeAthenaReply(replyPath, text);
     task.state = "worker-exited";
     mailbox.turnsEnded.delete(file);
+    mailbox.askingUser.delete(file);
     mailbox.dirty = true;
   }
 
@@ -953,6 +968,13 @@ function deactivationMessage(): string {
 
 function replyReadyMessage(worker: string, file: string, replyPath: string): string {
   return `ATHENA orchestrator: the reply to ${file} (${worker}) is ready. Read it in ${replyPath}`;
+}
+
+// Prompts a worker can stop at, as the attention tracker names them.
+const WORKER_QUESTION_REASONS: ReadonlySet<string> = new Set(["approval", "question", "trust", "yes-no"]);
+
+function askingUserMessage(worker: string, file: string): string {
+  return `ATHENA orchestrator: ${worker} is asking the user a question in its pane (for example, whether to trust this folder) and will not go on with ${file} until the user answers there. Only the user can answer it. ATHENA holds anything you send to ${worker} until then, and tells you when the reply appears.`;
 }
 
 function noReplyMessage(worker: string, replyPath: string): string {

@@ -89,6 +89,11 @@ const AGENT_PROMPT_PATTERNS: Array<{ pattern: RegExp; reason: TerminalAttentionR
   // Folder trust before an agent starts (Claude Code, Codex).
   { pattern: /\byes, i trust this folder\b/i, reason: "trust", message: TRUST_MESSAGE },
   { pattern: /\btrust this folder\?/i, reason: "trust", message: TRUST_MESSAGE },
+  // Codex 0.174's folder trust ("1. Trust and continue"). The Antigravity CLI's, seen on screen with agy 1.5, ends in
+  // "Yes, I trust this folder" like Claude Code's.
+  { pattern: /\btrust and continue\b/i, reason: "trust", message: TRUST_MESSAGE },
+  // Claude Code, when a CLAUDE.md imports a file from outside the working folder.
+  { pattern: /\b(?:allow|disable) external imports\b/i, reason: "approval", message: APPROVAL_MESSAGE },
 ];
 
 // A shell or agent asking y/n: only when the question is the last thing printed.
@@ -374,6 +379,8 @@ type AttentionState = {
   busySince: number | null;
   settleTimer: unknown;
   pendingPrompt: PendingPrompt | null;
+  // The prompt on screen that the user has not answered yet: set when it is confirmed, cleared by input.
+  promptReason: TerminalAttentionReason | null;
   // Kinds already reported since the last input, so redraws and duplicate signals stay quiet.
   reported: Set<TerminalAttentionKind>;
 };
@@ -417,9 +424,20 @@ export class TerminalAttentionTracker {
     const state = this.state(id);
     state.lastInputAt = this.now();
     state.reported.clear();
+    state.promptReason = null;
     this.cancelPrompt(state);
     state.busySince = null;
     if (state.agent) state.armed = true;
+  }
+
+  /**
+   * The prompt the terminal is showing and the user has not answered (approval, question, folder trust, y/n), or
+   * null. It counts from the moment the prompt is seen, before it is confirmed: whoever is about to type into the
+   * terminal must not answer it by accident.
+   */
+  awaitsUser(id: string): TerminalAttentionReason | null {
+    const state = this.states.get(id);
+    return state?.pendingPrompt?.reason ?? state?.promptReason ?? null;
   }
 
   /** Records output; reports through onAttention when a signal is confirmed. */
@@ -476,6 +494,7 @@ export class TerminalAttentionTracker {
         busySince: null,
         settleTimer: null,
         pendingPrompt: null,
+        promptReason: null,
         reported: new Set(),
       };
       this.states.set(id, state);
@@ -529,6 +548,7 @@ export class TerminalAttentionTracker {
       if (this.states.get(id) !== state || state.pendingPrompt !== pending) return;
       state.pendingPrompt = null;
       if (pending.visibleUpdates <= this.timings.promptConfirmMaxUpdates) {
+        state.promptReason = pending.reason;
         this.report(id, state, "action", pending.reason, pending.message);
       }
     }, this.timings.promptConfirmMs);

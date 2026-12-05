@@ -345,3 +345,48 @@ test("exits report once with the exit code, and clearing a terminal cancels its 
   other.tracker.clear("t");
   assert.equal(other.clock.pendingTimers(), 0);
 });
+
+test("the startup questions of today's CLIs are prompts too: Codex's and Gemini's folder trust, Claude Code's external imports", () => {
+  const cases = [
+    // Codex 0.174, opened in a folder it has not seen.
+    ["Your trust decision will be saved. › 1. Trust and continue 2. Back to Agent Command Center enter continue · esc back", "trust"],
+    // The Antigravity CLI 1.5 behind Gemini, as seen on screen.
+    ["Do you trust the contents of this project? Antigravity CLI requires permission to read, edit, and execute files here. > Yes, I trust this folder No, exit", "trust"],
+    // Claude Code 2.1, when a CLAUDE.md imports a file from outside the working folder.
+    ["❯ 1. Yes, allow external imports 2. No, disable external imports", "approval"],
+  ];
+  for (const [text, reason] of cases) assert.equal(matchAttentionPrompt(text)?.reason, reason, text);
+});
+
+const GEMINI_TRUST = "\x1b[5;2HDo you trust the contents of this project?\x1b[7;2H> Yes, I trust this folder\x1b[8;2H  No, exit";
+
+test("a terminal with an unanswered prompt awaits the user, from the moment the prompt is seen until the user types", () => {
+  const { clock, reports, tracker } = trackerFor({ armed: true });
+  assert.equal(tracker.awaitsUser("t"), null);
+  work(clock, tracker, 1_000);
+  assert.equal(tracker.awaitsUser("t"), null, "a working agent awaits nobody");
+
+  tracker.observe("t", GEMINI_TRUST);
+  clock.advance(scanThrottleMs + 10);
+  assert.equal(tracker.awaitsUser("t"), "trust", "already while the prompt is being confirmed");
+  clock.advance(promptLatencyMs);
+  assert.deepEqual(reports.map((report) => report.reason), ["trust"]);
+  assert.equal(tracker.awaitsUser("t"), "trust");
+
+  tracker.noteInput("t", "\x1b[I"); // the terminal reporting focus is not the user answering
+  assert.equal(tracker.awaitsUser("t"), "trust");
+  tracker.noteInput("t", "\r");
+  assert.equal(tracker.awaitsUser("t"), null);
+});
+
+test("a finished turn, a notification or an unknown terminal await nobody", () => {
+  const { clock, reports, tracker } = trackerFor();
+  tracker.noteInput("t", "say hi\r");
+  work(clock, tracker, 3_000);
+  clock.advance(turnSettleMs + 500);
+  assert.deepEqual(reports.map((report) => report.reason), ["turn-complete"]);
+  assert.equal(tracker.awaitsUser("t"), null);
+  tracker.observe("t", "\x1b]9;Claude needs your permission\x07");
+  assert.equal(tracker.awaitsUser("t"), null, "a notification names no prompt on screen");
+  assert.equal(tracker.awaitsUser("missing"), null);
+});
