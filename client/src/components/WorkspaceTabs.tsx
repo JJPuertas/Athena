@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type WheelEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type WheelEvent } from "react";
 import { FolderOpen, FolderPlus, Pencil, X, XCircle } from "lucide-react";
 import type { EmbeddedTerminalSession, WorkspacePath } from "../electron";
 import type { WorkspaceAttention } from "../workspace-attention";
@@ -13,7 +13,6 @@ export function WorkspaceTabs({
   terminalSessions,
   attentionByWorkspace = {},
   className = "",
-  leading,
   addTitle = "Add an existing folder as a workspace",
   emptyText = "No workspace open. Add a project folder to begin.",
   onSelect,
@@ -28,8 +27,6 @@ export function WorkspaceTabs({
   terminalSessions: EmbeddedTerminalSession[];
   attentionByWorkspace?: Record<string, WorkspaceAttention>;
   className?: string;
-  // Shown before the tabs (the machine switcher).
-  leading?: ReactNode;
   addTitle?: string;
   emptyText?: string;
   onSelect: (workspace: WorkspacePath) => void;
@@ -37,7 +34,6 @@ export function WorkspaceTabs({
   onAdd: () => Promise<void>;
   onCreate?: () => Promise<void>;
   onRename?: (workspace: WorkspacePath) => void;
-  // Omitted for another machine's folders, which this machine cannot open.
   onOpenInFiles?: (workspace: WorkspacePath) => void;
 }) {
   const [menu, setMenu] = useState<{ workspace: WorkspacePath; x: number; y: number } | null>(null);
@@ -88,7 +84,7 @@ export function WorkspaceTabs({
   }
 
   function openMenu(workspace: WorkspacePath, x: number, y: number) {
-    // Nothing to offer (a single remote tab): no empty menu.
+    // Nothing to offer: no empty menu.
     if (!onOpenInFiles && !onRename && workspaces.length <= 1) return;
     setMenu({
       workspace,
@@ -98,8 +94,7 @@ export function WorkspaceTabs({
   }
 
   return (
-    <div className={["workspaceTabs", leading ? "withLeading" : "", className].filter(Boolean).join(" ")}>
-      {leading}
+    <div className={["workspaceTabs", className].filter(Boolean).join(" ")}>
       <div className="workspaceTabList" ref={listRef} role="tablist" aria-label="Open workspaces" onWheel={scrollTabs}>
         {workspaces.map((workspace) => {
           const key = workspaceKey(workspace);

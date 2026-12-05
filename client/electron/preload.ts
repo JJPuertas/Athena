@@ -1,15 +1,9 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { NativeChatSnapshot } from "./chat-protocol.js";
 import type { AgentCliKind, AgentCliStatus, PrivateAgentCopies } from "./agent-cli.js";
 import type { AgentSession } from "./agent-sessions.js";
 import type { AttentionActivatePayload, AttentionNotificationRequest } from "./attention-notifications.js";
 import type { BackendState } from "./backend.js";
 import type { ControlState } from "./control-server.js";
-import type { RemoteAccessState } from "./remote-control.js";
-import type { RemoteMachinesState } from "./remote-machines.js";
-import type { RemoteAttention, RemoteSnapshot, RemoteSpawnRequest } from "./remote-client.js";
-import type { RemoteSessionPage } from "./session-index-protocol.js";
-import type { DirectoryListing } from "./remote-fs.js";
 import type { EmbeddedTerminalSession, EmbeddedTerminalSpawnOptions } from "./embedded-terminal.js";
 import type { AthenaLaunchState } from "./launch-state.js";
 import type { WorkspacePath } from "./platform.js";
@@ -134,27 +128,6 @@ export type WorkspaceApi = {
   getControlState: () => Promise<ControlState>;
   checkControlHealth: () => Promise<ControlState>;
   restartControl: () => Promise<ControlState>;
-  getRemoteAccessState: () => Promise<RemoteAccessState>;
-  refreshRemoteAccess: () => Promise<RemoteAccessState>;
-  setRemoteAccessEnabled: (enabled: boolean) => Promise<RemoteAccessState>;
-  setRemoteAccessPort: (port: number) => Promise<RemoteAccessState>;
-  setRemoteAccessTrustOwnDevices: (trust: boolean) => Promise<RemoteAccessState>;
-  regenerateRemoteAccessToken: () => Promise<RemoteAccessState>;
-  getRemoteAccessToken: () => Promise<string>;
-  getRemoteMachines: () => Promise<RemoteMachinesState>;
-  reportWorkspaces: (paths: string[], active: string | null) => void;
-  getRemoteSnapshot: () => Promise<RemoteSnapshot>;
-  refreshRemote: () => Promise<RemoteSnapshot>;
-  spawnRemoteTerminals: (machineId: string, request: RemoteSpawnRequest) => Promise<EmbeddedTerminalSession[]>;
-  listRemoteAgentSessions: (machineId: string, workspace: string, cursor?: string | null) => Promise<RemoteSessionPage>;
-  remoteChatMessages: (id: string) => Promise<NativeChatSnapshot>;
-  listRemoteDirectories: (machineId: string, directory?: string | null) => Promise<DirectoryListing>;
-  openRemoteWorkspace: (machineId: string, workspace: string) => Promise<WorkspacePath>;
-  closeRemoteWorkspace: (machineId: string, workspace: string) => Promise<void>;
-  setRemoteMachineToken: (machineId: string, token: string | null) => Promise<RemoteSnapshot>;
-  onRemoteUpdate: (callback: (snapshot: RemoteSnapshot) => void) => () => void;
-  onRemoteAttention: (callback: (attention: RemoteAttention) => void) => () => void;
-  refreshRemoteMachines: () => Promise<RemoteMachinesState>;
   getLaunchState: () => Promise<AthenaLaunchState | null>;
   clearTerminalRestorePause: () => Promise<AthenaLaunchState>;
   getPreferences: () => Promise<Record<string, string>>;
@@ -306,8 +279,6 @@ const onEmbeddedTerminalAttention = createIpcSubscription<TerminalAttentionEvent
 const onAttentionActivate = createIpcSubscription<AttentionActivatePayload>("attention:activate");
 const onWorkspaceOpen = createIpcSubscription<{ workspace: WorkspacePath; select: boolean }>("workspace:open");
 const onWorkspaceClose = createIpcSubscription<{ workspace: WorkspacePath }>("workspace:close");
-const onRemoteUpdate = createIpcSubscription<RemoteSnapshot>("remote:update");
-const onRemoteAttention = createIpcSubscription<RemoteAttention>("remote:attention");
 
 const api: WorkspaceApi = {
   getBackendState: () => ipcRenderer.invoke("backend:getState"),
@@ -316,27 +287,6 @@ const api: WorkspaceApi = {
   getControlState: () => ipcRenderer.invoke("control:getState"),
   checkControlHealth: () => ipcRenderer.invoke("control:checkHealth"),
   restartControl: () => ipcRenderer.invoke("control:restart"),
-  getRemoteAccessState: () => ipcRenderer.invoke("remoteAccess:getState"),
-  refreshRemoteAccess: () => ipcRenderer.invoke("remoteAccess:refresh"),
-  setRemoteAccessEnabled: (enabled) => ipcRenderer.invoke("remoteAccess:setEnabled", enabled),
-  setRemoteAccessPort: (port) => ipcRenderer.invoke("remoteAccess:setPort", port),
-  setRemoteAccessTrustOwnDevices: (trust) => ipcRenderer.invoke("remoteAccess:setTrustOwnDevices", trust),
-  regenerateRemoteAccessToken: () => ipcRenderer.invoke("remoteAccess:regenerateToken"),
-  getRemoteAccessToken: () => ipcRenderer.invoke("remoteAccess:getToken"),
-  getRemoteMachines: () => ipcRenderer.invoke("remoteMachines:get"),
-  reportWorkspaces: (paths, active) => ipcRenderer.send("workspaces:report", paths, active),
-  getRemoteSnapshot: () => ipcRenderer.invoke("remote:snapshot"),
-  refreshRemote: () => ipcRenderer.invoke("remote:refresh"),
-  spawnRemoteTerminals: (machineId, request) => ipcRenderer.invoke("remote:spawn", machineId, request),
-  listRemoteAgentSessions: (machineId, workspace, cursor) => ipcRenderer.invoke("remote:agentSessions", machineId, workspace, cursor),
-  remoteChatMessages: (id) => ipcRenderer.invoke("remote:chatMessages", id),
-  listRemoteDirectories: (machineId, directory) => ipcRenderer.invoke("remote:listDirectories", machineId, directory ?? null),
-  openRemoteWorkspace: (machineId, workspace) => ipcRenderer.invoke("remote:openWorkspace", machineId, workspace),
-  closeRemoteWorkspace: (machineId, workspace) => ipcRenderer.invoke("remote:closeWorkspace", machineId, workspace),
-  setRemoteMachineToken: (machineId, token) => ipcRenderer.invoke("remote:setToken", machineId, token),
-  onRemoteUpdate,
-  onRemoteAttention,
-  refreshRemoteMachines: () => ipcRenderer.invoke("remoteMachines:refresh"),
   getLaunchState: () => ipcRenderer.invoke("launchState:get"),
   clearTerminalRestorePause: () => ipcRenderer.invoke("launchState:clearTerminalRestorePause"),
   getPreferences: () => ipcRenderer.invoke("preferences:get"),

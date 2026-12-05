@@ -1072,7 +1072,7 @@ async function drainQueuedAgentMessages(terminalId: string): Promise<void> {
 /**
  * Write raw bytes straight to the PTY with no line-submit sequencing. Unlike
  * {@link submitEmbeddedTerminalInput}, nothing is appended — the caller controls
- * every byte. This backs interactive remote input (e.g. mobile xterm onData),
+ * every byte. This backs interactive input from control API clients,
  * where keystrokes, arrows, and control codes must reach the agent TUI verbatim.
  */
 export async function writeEmbeddedTerminalInputRaw(target: string, data: string): Promise<EmbeddedTerminalSession> {
@@ -1277,7 +1277,7 @@ function emitTerminalExit(id: string, exitCode: number | null): void {
         throughSequence: cursor.sequence,
       });
     } catch {
-      // Stream cleanup is owned by the consumer; one failed remote client must
+      // Stream cleanup is owned by the consumer; one failed control client must
       // not interfere with renderer exit delivery or other terminals.
     }
   }
@@ -1953,27 +1953,6 @@ function isSessionDiscoveryKind(kind: EmbeddedTerminalKind): boolean {
   return kind === "claude" || kind === "codex" || kind === "grok" || isOpenCodeKind(kind);
 }
 
-export type EmbeddedTerminalEventListener = (channel: string, payload: unknown) => void;
-const embeddedTerminalEventListeners = new Set<EmbeddedTerminalEventListener>();
-
-/**
- * Observe the session, attention, and exit events sent to renderer windows,
- * e.g. to relay them to a remote Athena over the control server's /events.
- */
-export function onEmbeddedTerminalEvent(listener: EmbeddedTerminalEventListener): () => void {
-  embeddedTerminalEventListeners.add(listener);
-  return () => {
-    embeddedTerminalEventListeners.delete(listener);
-  };
-}
-
 function emit(channel: string, payload: unknown): void {
   broadcastHostEvent(channel, payload);
-  for (const listener of embeddedTerminalEventListeners) {
-    try {
-      listener(channel, payload);
-    } catch {
-      // A failing observer must never break delivery to windows.
-    }
-  }
 }

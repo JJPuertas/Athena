@@ -1,9 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { broadcastHostEvent, hostStatePath, hostVersion } from "./host-runtime.js";
+import { broadcastHostEvent, hostStatePath } from "./host-runtime.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import {
   attachEmbeddedTerminalControlStream,
@@ -12,13 +11,11 @@ import {
   killEmbeddedTerminal,
   listEmbeddedAgentMessages,
   listEmbeddedTerminals,
-  onEmbeddedTerminalEvent,
   renameEmbeddedTerminal,
   resizeEmbeddedTerminal,
   sendAgentMessage,
   spawnEmbeddedTerminal,
   submitEmbeddedTerminalInput,
-  writeEmbeddedTerminal,
   writeEmbeddedTerminalInputRaw,
   type EmbeddedTerminalKind,
   type EmbeddedTerminalSession,
@@ -43,17 +40,7 @@ import {
 } from "./terminal-buffer.js";
 import { parseRawTerminalInputRequest, rawInputPreview } from "./terminal-input.js";
 import { toWorkspacePath, type WorkspacePath } from "./platform.js";
-import { listDirectories } from "./remote-fs.js";
-import { closeHostWorkspace, openHostWorkspace, onReportedWorkspaces, reportedWorkspaces } from "./workspace-registry.js";
 import type { AgentContextMode } from "./agent-context.js";
-import { sessionIndexClient } from "./session-index-client.js";
-import { RemoteSessionHistory, SessionHistoryError } from "./remote-session-history.js";
-import { terminalChatSnapshot } from "./host-chat.js";
-import { listRelayMachines, relayToMachine } from "./machine-relay.js";
-import { RemoteRequestError, requestJson } from "./remote-client.js";
-import { getBackendState } from "./backend.js";
-
-const remoteSessionHistory = new RemoteSessionHistory((workspace) => sessionIndexClient.listAgentSessions(workspace, false));
 
 type ControlState = {
   baseUrl: string | null;
@@ -163,19 +150,13 @@ let state: ControlState = {
 
 export type { ControlState };
 
-/**
- * One way into the control API. The local listener authorizes with the
- * per-launch token; the remote (Tailscale) listener in remote-control.ts brings
- * its own authorizer and source tag and shares every route below.
- */
-export type ControlListener = {
-  source: "local" | "remote";
+/** The one way into the control API: the loopback listener, authorized with the per-launch token. */
+type ControlListener = {
   authorize: (request: IncomingMessage) => ControlAccessDecision | Promise<ControlAccessDecision>;
   onError?: (error: unknown) => void;
 };
 
 const localListener: ControlListener = {
-  source: "local",
   authorize: (request) => evaluateControlAccess(
     {
       host: headerValue(request.headers.host),
@@ -191,7 +172,7 @@ const localListener: ControlListener = {
   },
 };
 
-export function createControlRequestListener(listener: ControlListener): http.RequestListener {
+function createControlRequestListener(listener: ControlListener): http.RequestListener {
   return (request, response) => {
     void handleRequest(request, response, listener);
   };
@@ -342,7 +323,6 @@ function closeControlServer(serverToStop: http.Server, timeoutMs = 1_000): Promi
 }
 
 async function handleRequest(request: IncomingMessage, response: ServerResponse, listener: ControlListener): Promise<void> {
-  const controlSource = listener.source === "remote" ? "remote-control" : "electron-control";
   try {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     if (request.method === "GET" && url.pathname === "/health") {
@@ -354,78 +334,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
       sendJson(response, access.status, { error: access.reason });
       return;
     }
-    if (request.method === "GET" && url.pathname === "/machine") {
-      // Lets a remote Athena label this machine and check it can drive it.
-      sendJson(response, 200, { ...machineInfo(), via: listener.source });
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/events") {
-      streamControlEvents(request, response);
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/machines" && listener.source === "local") {
-      const relayed = await listRelayMachines();
-      sendJson(response, 200, {
-        self: { id: "self", name: os.hostname(), platform: process.platform, homedir: os.homedir() },
-        ...relayed,
-      });
-      return;
-    }
-    if (url.pathname.startsWith("/machines/") && listener.source === "local") {
-      const rest = url.pathname.slice("/machines/".length);
-      const slash = rest.indexOf("/");
-      if (slash <= 0) {
-        sendJson(response, 404, { error: "Use /machines/<id>/<route>." });
-        return;
-      }
-      const machineId = decodeURIComponent(rest.slice(0, slash));
-      const body = request.method === "GET" ? undefined : await readJsonBody(request);
-      const result = await relayToMachine(machineId, request.method ?? "GET", `${rest.slice(slash)}${url.search}`, body);
-      sendJson(response, result.status, result.body);
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/hermes/ask") {
-      // The backend is loopback-only and unauthenticated; this puts Hermes
-      // behind the control API's auth so other machines can ask.
-      const backendUrl = getBackendState().baseUrl;
-      if (!backendUrl) {
-        sendJson(response, 503, { error: "Athena's backend isn't running, so Hermes can't be asked here." });
-        return;
-      }
-      const body = await readJsonBody(request);
-      const seconds = isRecord(body) && typeof body.timeout_seconds === "number" ? Math.min(Math.max(body.timeout_seconds, 1), 600) : 120;
-      try {
-        sendJson(response, 200, await requestJson(`${backendUrl}/hermes/ask`, { method: "POST", body, timeoutMs: (seconds + 5) * 1000 }));
-      } catch (error) {
-        if (error instanceof RemoteRequestError) sendJson(response, error.status || 502, error.body ?? { error: error.message });
-        else sendJson(response, 502, { error: `Hermes did not answer: ${error instanceof Error ? error.message : String(error)}` });
-      }
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/workspaces") {
-      sendJson(response, 200, reportedWorkspaces());
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/fs/dirs") {
-      // Folder names only, for a remote Athena's "open folder" picker.
-      sendJson(response, 200, await listDirectories(url.searchParams.get("path") ?? undefined, {
-        includeHidden: booleanValue(url.searchParams.get("hidden")),
-      }));
-      return;
-    }
     if (request.method === "GET" && url.pathname === "/terminals") {
       sendJson(response, 200, { terminals: listEmbeddedTerminals() });
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/agent-sessions") {
-      const workspace = validatedWorkspacePath(url.searchParams.get("workspace"));
-      const key = process.platform === "win32" ? workspace.toLowerCase() : workspace;
-      try {
-        sendJson(response, 200, await remoteSessionHistory.list(key, url.searchParams.get("cursor")));
-      } catch (error) {
-        if (!(error instanceof SessionHistoryError)) throw error;
-        sendJson(response, error.status, { error: error.message });
-      }
       return;
     }
     if (request.method === "GET" && url.pathname === "/agent-messages") {
@@ -438,13 +348,6 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
       const payload = parseSendAgentMessageRequest(await readJsonBody(request));
       const result = await sendAgentMessage(payload);
       sendJson(response, 200, result);
-      return;
-    }
-    if (request.method === "GET" && url.pathname.startsWith("/terminals/") && url.pathname.endsWith("/chat")) {
-      const target = decodeURIComponent(url.pathname.slice("/terminals/".length, -"/chat".length));
-      const terminal = requireResolvedTerminal(target);
-      try { sendJson(response, 200, await terminalChatSnapshot(terminal)); }
-      catch (error) { sendJson(response, 503, { error: String(error) }); }
       return;
     }
     if (request.method === "GET" && url.pathname.startsWith("/terminals/") && url.pathname.endsWith("/buffer")) {
@@ -507,14 +410,6 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
         throw error;
       });
       sendJson(response, 200, { written: true, terminal: session });
-      return;
-    }
-    if (request.method === "POST" && url.pathname === "/terminals/keys") {
-      // Interactive keystrokes from a remote pane: the same path as typing into
-      // a local pane, without the per-write control-event record /terminals/input keeps.
-      const payload = parseRawTerminalInputRequest(await readJsonBody(request));
-      const terminal = requireResolvedTerminal(payload.target);
-      sendJson(response, 200, { written: true, terminal: await writeEmbeddedTerminal(terminal.id, payload.data) });
       return;
     }
     if (request.method === "POST" && url.pathname === "/terminals/resize") {
@@ -596,7 +491,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
             contextMode: payload.contextMode,
             contextText: payload.contextText,
             model: payload.model,
-            controlSource,
+            controlSource: "electron-control",
           }).catch((error) => {
             recordControlFailure({
               kind: "spawn.failed",
@@ -805,7 +700,6 @@ function parseCloseWorkspaceRequest(body: unknown): { workspace: string } {
 
 function openWorkspaceInRenderer(workspace: string, select: boolean): WorkspacePath {
   const workspacePath = toWorkspacePath(workspace);
-  openHostWorkspace(workspacePath.nativePath, select);
   broadcastHostEvent("workspace:open", { workspace: workspacePath, select });
   return workspacePath;
 }
@@ -815,7 +709,6 @@ async function closeWorkspaceInRenderer(workspace: string): Promise<{ closed: tr
   const killed = await Promise.all(listEmbeddedTerminals()
     .filter((terminal) => sameControlPath(terminal.workspace, workspacePath.nativePath))
     .map((terminal) => killEmbeddedTerminal(terminal.id)));
-  closeHostWorkspace(workspacePath.nativePath);
   broadcastHostEvent("workspace:close", { workspace: workspacePath });
   return { closed: true, workspace: workspacePath, killed };
 }
@@ -1002,74 +895,6 @@ function streamEmbeddedTerminal(
   heartbeat = setInterval(() => response.write(": keep-alive\n\n"), SSE_HEARTBEAT_INTERVAL_MS);
   heartbeat.unref?.();
 
-  request.on("close", cleanup);
-  response.on("close", cleanup);
-  response.on("error", cleanup);
-}
-
-function machineInfo(): { hostname: string; platform: NodeJS.Platform; arch: string; version: string; homedir: string } {
-  return {
-    hostname: os.hostname(),
-    platform: process.platform,
-    arch: process.arch,
-    version: hostVersion(),
-    homedir: os.homedir(),
-  };
-}
-
-const EVENT_CHANNELS: Record<string, string> = {
-  "embedded-terminal:session": "session",
-  "embedded-terminal:attention": "attention",
-  "embedded-terminal:exit": "exit",
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Server-Sent Events for a remote Athena watching this machine: a `hello`
- * with every terminal and the open workspace tabs, then `session`, `attention`,
- * `exit`, and `workspaces` as they happen. Payloads are JSON.
- */
-function streamControlEvents(request: IncomingMessage, response: ServerResponse): void {
-  response.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-store, no-transform",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-  });
-  let closed = false;
-  const send = (event: string, payload: unknown): void => {
-    if (closed) return;
-    if (response.writableLength > SSE_MAX_BACKLOG_BYTES) {
-      cleanup();
-      response.destroy(new Error("Event stream backpressure exceeded."));
-      return;
-    }
-    try {
-      response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
-    } catch {
-      cleanup();
-    }
-  };
-  const removeTerminalEvents = onEmbeddedTerminalEvent((channel, payload) => {
-    const event = EVENT_CHANNELS[channel];
-    if (event) send(event, payload);
-  });
-  const removeWorkspaceEvents = onReportedWorkspaces((workspaces) => send("workspaces", workspaces));
-  const heartbeat = setInterval(() => {
-    if (!closed) response.write(": keep-alive\n\n");
-  }, SSE_HEARTBEAT_INTERVAL_MS);
-  heartbeat.unref?.();
-  function cleanup(): void {
-    if (closed) return;
-    closed = true;
-    clearInterval(heartbeat);
-    removeTerminalEvents();
-    removeWorkspaceEvents();
-  }
-  send("hello", { machine: machineInfo(), terminals: listEmbeddedTerminals(), ...reportedWorkspaces() });
   request.on("close", cleanup);
   response.on("close", cleanup);
   response.on("error", cleanup);

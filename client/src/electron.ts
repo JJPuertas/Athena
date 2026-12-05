@@ -1,7 +1,4 @@
 import type { BackendStatus, ElectronControlStatus } from "./api";
-import type { NativeChatSnapshot } from "../electron/chat-protocol";
-import type { RemoteSessionPage } from "../electron/session-index-protocol";
-export type { RemoteSessionPage } from "../electron/session-index-protocol";
 import type { TerminalAttentionEvent } from "./workspace-attention";
 
 export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "athena" | "grok";
@@ -211,99 +208,6 @@ export type TerminalControlState = {
   attentionReason: string | null;
 };
 
-// Mirrors RemoteAccessState in electron/remote-control.ts.
-export type RemoteAccessState = {
-  enabled: boolean;
-  port: number;
-  urls: string[];
-  dnsUrl: string | null;
-  trustOwnDevices: boolean;
-  tailscale: {
-    detected: boolean;
-    backendState: string | null;
-    dnsName: string | null;
-    hostName: string | null;
-    account: string | null;
-  };
-  hasToken: boolean;
-  errors: string[];
-  lastRequest: {
-    at: string;
-    peer: string;
-    device: string | null;
-    via: "account" | "token";
-    method: string;
-    path: string;
-  } | null;
-  lastRejected: { at: string; peer: string; device: string | null; status: number; reason: string } | null;
-};
-
-// Mirrors RemoteMachine / RemoteMachinesState in electron/remote-machines.ts.
-export type RemoteMachineStatus = "offline" | "no-athena" | "ready" | "needs-token" | "refused" | "unknown";
-
-export type RemoteMachine = {
-  id: string;
-  name: string;
-  dnsName: string | null;
-  os: string | null;
-  online: boolean;
-  address: string | null;
-  url: string | null;
-  owner: string | null;
-  ownDevice: boolean;
-  status: RemoteMachineStatus;
-  detail: string | null;
-  version: string | null;
-  platform: string | null;
-  homedir: string | null;
-  checkedAt: string | null;
-};
-
-export type RemoteMachinesState = {
-  tailscale: "running" | "stopped" | "unavailable";
-  account: string | null;
-  port: number;
-  machines: RemoteMachine[];
-  refreshedAt: string | null;
-};
-
-// Mirrors RemoteMachineView / RemoteSnapshot / RemoteAttention in electron/remote-client.ts.
-export type RemoteConnectionStatus = "idle" | "connecting" | "connected" | "error";
-
-export type RemoteMachineView = RemoteMachine & {
-  connection: RemoteConnectionStatus;
-  connectionError: string | null;
-  hasToken: boolean;
-  sessions: EmbeddedTerminalSession[];
-  workspaces: WorkspacePath[];
-  activeWorkspace: WorkspacePath | null;
-};
-
-export type RemoteSnapshot = {
-  tailscale: RemoteMachinesState["tailscale"];
-  account: string | null;
-  selfName: string | null;
-  machines: RemoteMachineView[];
-  refreshedAt: string | null;
-};
-
-export type RemoteAttention = {
-  machineId: string;
-  machineName: string;
-  event: TerminalAttentionEvent;
-  session: EmbeddedTerminalSession | null;
-};
-
-export type RemoteSpawnRequest = { workspace: string; kind: EmbeddedTerminalKind; count?: number; title?: string; resumeSessionId?: string; sessionLabel?: string };
-
-export type DirectoryListing = {
-  path: string;
-  parent: string | null;
-  home: string;
-  dirs: Array<{ name: string; path: string }>;
-  truncated: boolean;
-};
-
 export type AthenaLaunchState = {
   pid: number;
   startedAt: string;
@@ -319,27 +223,6 @@ type WorkspaceApi = {
   getControlState: () => Promise<ElectronControlStatus>;
   checkControlHealth: () => Promise<ElectronControlStatus>;
   restartControl: () => Promise<ElectronControlStatus>;
-  getRemoteAccessState: () => Promise<RemoteAccessState>;
-  refreshRemoteAccess: () => Promise<RemoteAccessState>;
-  setRemoteAccessEnabled: (enabled: boolean) => Promise<RemoteAccessState>;
-  setRemoteAccessPort: (port: number) => Promise<RemoteAccessState>;
-  setRemoteAccessTrustOwnDevices: (trust: boolean) => Promise<RemoteAccessState>;
-  regenerateRemoteAccessToken: () => Promise<RemoteAccessState>;
-  getRemoteAccessToken: () => Promise<string>;
-  getRemoteMachines: () => Promise<RemoteMachinesState>;
-  reportWorkspaces: (paths: string[], active: string | null) => void;
-  getRemoteSnapshot: () => Promise<RemoteSnapshot>;
-  refreshRemote: () => Promise<RemoteSnapshot>;
-  spawnRemoteTerminals: (machineId: string, request: RemoteSpawnRequest) => Promise<EmbeddedTerminalSession[]>;
-  listRemoteAgentSessions: (machineId: string, workspace: string, cursor?: string | null) => Promise<RemoteSessionPage>;
-  remoteChatMessages: (id: string) => Promise<NativeChatSnapshot>;
-  listRemoteDirectories: (machineId: string, directory?: string | null) => Promise<DirectoryListing>;
-  openRemoteWorkspace: (machineId: string, workspace: string) => Promise<WorkspacePath>;
-  closeRemoteWorkspace: (machineId: string, workspace: string) => Promise<void>;
-  setRemoteMachineToken: (machineId: string, token: string | null) => Promise<RemoteSnapshot>;
-  onRemoteUpdate: (callback: (snapshot: RemoteSnapshot) => void) => () => void;
-  onRemoteAttention: (callback: (attention: RemoteAttention) => void) => () => void;
-  refreshRemoteMachines: () => Promise<RemoteMachinesState>;
   getLaunchState: () => Promise<AthenaLaunchState | null>;
   clearTerminalRestorePause: () => Promise<AthenaLaunchState>;
   getPreferences: () => Promise<Record<string, string>>;
@@ -404,27 +287,6 @@ const browserFallback: WorkspaceApi = {
   async getControlState() { return fallbackControlState(); },
   async checkControlHealth() { return fallbackControlState(); },
   async restartControl() { return fallbackControlState(); },
-  async getRemoteAccessState() { return fallbackRemoteAccessState(); },
-  async refreshRemoteAccess() { return fallbackRemoteAccessState(); },
-  async setRemoteAccessEnabled() { return fallbackRemoteAccessState(); },
-  async setRemoteAccessPort() { return fallbackRemoteAccessState(); },
-  async setRemoteAccessTrustOwnDevices() { return fallbackRemoteAccessState(); },
-  async regenerateRemoteAccessToken() { return fallbackRemoteAccessState(); },
-  async getRemoteAccessToken() { return ""; },
-  async getRemoteMachines() { return fallbackRemoteMachinesState(); },
-  reportWorkspaces() { return undefined; },
-  async getRemoteSnapshot() { return fallbackRemoteSnapshot(); },
-  async refreshRemote() { return fallbackRemoteSnapshot(); },
-  async spawnRemoteTerminals() { throw new Error("Remote machines need the desktop app."); },
-  async listRemoteAgentSessions() { throw new Error("Remote machines need the desktop app."); },
-  async remoteChatMessages() { throw new Error("Remote machines need the desktop app."); },
-  async listRemoteDirectories() { throw new Error("Remote machines need the desktop app."); },
-  async openRemoteWorkspace() { throw new Error("Remote machines need the desktop app."); },
-  async closeRemoteWorkspace() { throw new Error("Remote machines need the desktop app."); },
-  async setRemoteMachineToken() { return fallbackRemoteSnapshot(); },
-  onRemoteUpdate() { return () => undefined; },
-  onRemoteAttention() { return () => undefined; },
-  async refreshRemoteMachines() { return fallbackRemoteMachinesState(); },
   async getLaunchState() { return null; },
   async clearTerminalRestorePause() {
     return {
@@ -596,29 +458,6 @@ function fallbackControlState(): ElectronControlStatus {
     port: null,
     lastError: "Electron preload is unavailable in browser preview. Run the desktop app for Electron control.",
   };
-}
-
-function fallbackRemoteAccessState(): RemoteAccessState {
-  return {
-    enabled: false,
-    port: 47821,
-    urls: [],
-    dnsUrl: null,
-    trustOwnDevices: false,
-    tailscale: { detected: false, backendState: null, dnsName: null, hostName: null, account: null },
-    hasToken: false,
-    errors: ["Remote access needs the desktop app."],
-    lastRequest: null,
-    lastRejected: null,
-  };
-}
-
-function fallbackRemoteSnapshot(): RemoteSnapshot {
-  return { tailscale: "unavailable", account: null, selfName: null, machines: [], refreshedAt: null };
-}
-
-function fallbackRemoteMachinesState(): RemoteMachinesState {
-  return { tailscale: "unavailable", account: null, port: 47821, machines: [], refreshedAt: null };
 }
 
 export const desktop = window.contextWorkspace ?? browserFallback;

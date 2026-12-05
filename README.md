@@ -85,7 +85,6 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 - Panes always fill the window edge to edge, under the workspace tabs and a slim toolbar.
 - The Sessions tab lists native Codex, OpenCode, Claude Code, Athena Code, and Hermes sessions for the active workspace, with search, provider filters, and Resume, Rename, Focus, and Hide actions.
 - Chat view reads native user and assistant messages for Codex, Claude Code, OpenCode, Athena Code, Grok, and Hermes, with terminal output as a fallback. Replies retain Markdown, code blocks, and short answers. Use the pane's **Terminal** button for approvals, menus, and live tool output, then **Back to chat** to continue with your draft intact.
-- The machine switcher at the start of the tab strip shows another of your computers' terminals in the same Command Room, over Tailscale. See [Working across your machines](#working-across-your-machines).
 
 ### Subscription Usage
 
@@ -124,7 +123,7 @@ Themes are sets of design tokens (`client/src/styles/themes.css`), so switching 
 - Appearance: theme gallery, density, interface mode (terminal or chat), terminal font and size.
 - Workspace, notifications, and terminal restore.
 - Agents: detected agent CLIs with Install and Update, Hermes status and install, and the MCP bridge connect helper.
-- System: graphics mode (auto, safe, accelerated), backend and Electron control status, and [remote access over Tailscale](#remote-access-over-tailscale).
+- System: graphics mode (auto, safe, accelerated), and backend and Electron control status.
 - Diagnostics for terminal throughput, event-loop lag, and agent processes, and a keyboard shortcut reference.
 
 ### Hermes MCP Integration
@@ -346,7 +345,7 @@ another account starts a fresh one, and an account signed out everywhere drops
 its cached numbers. A probe whose home changed accounts mid-flight is discarded.
 
 `GET /usage/accounts` only reads the cache and schedules due probes in the
-background, so the desktop app, Athena Mobile, and any other client share one
+background, so the desktop app and any other client share one
 set of upstream calls: at most one per account per
 `CONTEXT_WORKSPACE_USAGE_REFRESH_SECONDS` (default 300, minimum 60).
 `POST /usage/refresh` (optional `provider` or `account_key`) forces a
@@ -388,95 +387,6 @@ The `New` menu can launch:
 
 Agent panes receive a generated Athena prompt path only for task or curated
 launches. Clean launches receive no prompt path.
-
-## Remote Access Over Tailscale
-
-Athena can let your other machines drive this one over [Tailscale](https://tailscale.com). It's off by
-default. Turn it on in **Settings > System > Remote access**. While it's on, another machine on the same
-tailnet can call this machine's Electron control API: list terminals, stream their output, type into them,
-and launch shells or agents. The terminals and agents run on this machine and see this machine's files; the
-other machine only gets a window into them.
-
-What Athena does when remote access is on:
-
-- It listens only on local addresses confirmed by `tailscale status --json`, on port 47821 by default.
-  The Tailscale CLI must be installed, running and signed in; unavailable or stopped Tailscale leaves
-  the listeners closed. Athena checks every 15 seconds, so it picks up Tailscale starting late or changing
-  address. An address in the same IP range on another VPN or LAN does not qualify.
-- It answers only peers whose source address is on the tailnet, and only when the Host is a Tailscale
-  address or MagicDNS name. Any request with a browser `Origin` header is refused.
-- **Trust my own devices** (off by default): when enabled, a request from another device signed in to the same Tailscale
-  account is let in without a token. Athena asks the local Tailscale client who owns the connecting address
-  (`tailscale whois`). Tagged devices never count as your own, and neither does this machine dialing itself.
-  Leave the setting at **Token only** to require the token from every device.
-- Every other request except `/health` needs the machine's **access token**
-  (`Authorization: Bearer athena_remote_…` or `X-Athena-Control-Token`). The token is persistent, is stored
-  with 0600 permissions in Athena's user-data folder as `remote-access.json`, and is separate from the local
-  per-launch control token. **Regenerate** issues a new token and drops existing connections.
-- After 10 bad tokens in a minute, a peer gets HTTP 429. Settings shows the last accepted and the last
-  rejected request, with the device name and whether it was let in by account or by token.
-
-**Your machines** (Settings > System) lists the other computers on your tailnet and whether each one's Athena
-is ready for this machine: *Ready*, *Needs token*, *Not answering* (Athena closed, remote access off, or a
-firewall), or *Offline*. It checks the same port this machine uses, so keep the port the same everywhere.
-For token-based pairing, copy the host's token from **Remote access**, then paste it into that host's
-**Access token** field under **Your machines** on the viewing computer and click **Save token**.
-**Forget token** removes the saved credential. **Check again** refreshes both this list and the machine switcher.
-
-Try it from another of your machines using the token copied from Settings:
-
-```bash
-export ATHENA_TOKEN='athena_remote_…'
-curl -H "Authorization: Bearer $ATHENA_TOKEN" http://my-desktop.tail1234.ts.net:47821/machine
-curl -H "Authorization: Bearer $ATHENA_TOKEN" http://my-desktop.tail1234.ts.net:47821/terminals
-# After explicitly enabling Trust my own devices, another device on your account can omit the token:
-curl http://my-desktop.tail1234.ts.net:47821/machine
-```
-
-Anyone who can reach the port from one of your devices, or who has the token, can run commands on the machine. Keep the port off
-[Funnel](https://tailscale.com/kb/1223/funnel). For extra safety, add a Tailscale ACL that limits port 47821
-to your own devices. On Windows, allow Athena through Windows Defender Firewall for private networks the
-first time you turn it on.
-
-### Working across your machines
-
-Once another of your computers has Athena running with remote access on, a **machine switcher** appears at
-the start of the workspace tab strip on this one (it stays hidden while there is nothing to switch to). Pick a
-machine and the Command Room shows *that* machine's workspace tabs and terminals:
-
-- Panes are the same live terminals: watch output, type, answer prompts, resize, rename, and close them. Closing
-  a pane stops the process on that machine.
-- **New Shell**, **New**, the launch cards, and the command palette launch agents *on that machine*, in its
-  folder, with its files and its installed CLIs. If an agent isn't installed there, Athena says so.
-- **Sessions** lists that machine's native history for the selected folder. **Resume** opens a pane there
-  in the session's original folder. **Focus** returns to its live pane; Rename and Hide are saved on the
-  viewing device, separately for each machine and workspace. Both devices need a build with remote history.
-- **Add** opens a folder picker that browses that machine's folders (names only). The folder also opens as a
-  tab in that machine's own window, without switching what's on its screen.
-- Terminals started at that machine, or by Hermes or a script there, show up live; so do its tabs.
-- An agent there that needs you (an approval, a question, a finished turn) badges its tab and the switcher, and
-  raises a desktop notification like a local one. Clicking it opens that machine and pane.
-- Everything keeps running on that machine when you switch back, close this window, or put this laptop to sleep.
-
-History loads when you open Sessions or press Refresh, with no background polling. Scans run in the host's
-session-index worker, share a 30-second cache, and return at most 100 sessions / 256 KiB per page. Use
-**Load more sessions** for older results; search filters the loaded rows. The host retains at most eight
-workspace snapshots / 8 MiB of serialized metadata (2 MiB per workspace). A slow or unavailable index
-shows cached history or an error without falling back to scanning in the terminal process.
-
-Remote panes support terminal and chat view. Both machines need a build with
-remote conversation history for native chat messages; older hosts can still
-stream terminals. Images must already be on the remote machine.
-
-### Other machines for local tools
-
-Local control API clients (scripts) can work on your other machines
-through this Athena instead of pairing with each one: `GET /machines` lists them
-with their agents, and `/machines/<id>/<route>` forwards terminals, spawn,
-messages, chat and `/hermes/ask` to that machine with the token Athena already
-holds. Only the local listener offers this, so a remote caller never hops
-through one machine to a third. `POST /hermes/ask` puts each machine's Hermes
-behind the control API's auth, which is how the relay reaches it.
 
 ## Hermes Memory
 

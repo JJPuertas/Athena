@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { flushAgentMessages } from "./agent-messages.js";
 import { installAttentionWindowHandlers } from "./attention-notifications.js";
-import { disposeRemoteClient, flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
+import { flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
 import {
   confirmEmbeddedTerminalRestoreShutdown,
   hasPendingEmbeddedTerminalRestoreAttempts,
@@ -17,7 +17,6 @@ import {
 } from "./embedded-terminal.js";
 import { startBackend, stopBackend } from "./backend.js";
 import { startControlServer, stopControlServer } from "./control-server.js";
-import { startRemoteAccess, stopRemoteAccess } from "./remote-control.js";
 import { normalizeExternalUrl } from "./external-links.js";
 import { beginAthenaLaunch, markAthenaCleanExit, pauseTerminalRestore } from "./launch-state.js";
 import { checkDiskSpace, formatBytes, DISK_WARN_BYTES } from "./disk-guard.js";
@@ -47,8 +46,6 @@ const appRoot = path.resolve(__dirname, "..");
 const developmentProfile = applyDevelopmentProfile(app);
 
 configureHostRuntime({
-  version: () => app.getVersion(),
-  userData: () => app.getPath("userData"),
   broadcast: (channel, payload) => {
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.webContents.send(channel, payload);
@@ -354,10 +351,6 @@ if (singleInstanceLock) {
     void startControlServer().catch((error) => {
       console.error("Electron control server failed to start:", error);
     });
-    // Opt-in (Settings > System > Remote access); a no-op unless enabled.
-    void startRemoteAccess().catch((error) => {
-      console.error("Remote access failed to start:", error);
-    });
     await createWindow();
 
     // "Match system" switches theme live when the OS goes light/dark; keep the
@@ -446,12 +439,10 @@ app.on("before-quit", (event) => {
     viteProc.kill();
     viteProc = null;
   }
-  disposeRemoteClient();
   const shutdown = Promise.all([
     Promise.resolve(prepareEmbeddedTerminalRestoreForQuit()).then(() => true, () => false),
     stopBackend().catch(() => false),
     stopControlServer().catch(() => false),
-    stopRemoteAccess().catch(() => false),
   ]);
   void Promise.race<{ completedBeforeDeadline: boolean; results: boolean[] | null }>([
     shutdown.then((results) => ({ completedBeforeDeadline: true, results })),

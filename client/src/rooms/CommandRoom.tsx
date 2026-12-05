@@ -93,12 +93,6 @@ export type CommandRoomProps = {
   // agent CLIs not on PATH: marked in the launch menus (launching one offers to install it)
   missingAgents?: ReadonlySet<EmbeddedTerminalKind>;
   emptyMark: ReactNode;
-  // Remote history is fetched by its owner on opening/Refresh, never by the local poller.
-  remoteMachine?: { id: string; name: string };
-  sessionHistoryLoading?: boolean;
-  sessionHistoryMessage?: string | null;
-  onLoadMoreSessions?: () => Promise<void>;
-  sessionHistoryActive?: boolean;
 };
 
 type LaunchOption = { kind: EmbeddedTerminalKind; label: string; detail: string };
@@ -158,18 +152,13 @@ export function CommandRoom({
   onAddWorkspace,
   missingAgents,
   emptyMark,
-  remoteMachine,
-  sessionHistoryLoading = false,
-  sessionHistoryMessage,
-  onLoadMoreSessions,
-  sessionHistoryActive = true,
 }: CommandRoomProps) {
   const [paneOrderByWorkspace, setPaneOrderByWorkspace] = useState<Record<string, string[]>>({});
   const [dragState, setDragState] = useState<PaneDragState | null>(null);
   // Falls back to local state when rendered without App (browser harness).
   const [localView, setLocalView] = useState<CommandRoomView>("terminals");
   const activeView: CommandRoomView = view ?? localView;
-  const historyStorageKey = remoteMachine ? `remote:${remoteMachine.id}:${workspace}` : workspace;
+  const historyStorageKey = workspace;
   const [activeSessionProvider, setActiveSessionProvider] = useState<SessionProviderFilter>("all");
   const [sessionQuery, setSessionQuery] = useState("");
   const [deletedSessionKeys, setDeletedSessionKeys] = useState<Set<string>>(() => readDeletedAgentSessions(historyStorageKey));
@@ -273,13 +262,13 @@ export function CommandRoom({
   // Opening it (or a live pane starting/exiting) refreshes anything older
   // than a few seconds; while it stays open, refresh at most once a minute.
   useEffect(() => {
-    if (!sessionHistoryActive || remoteMachine || activeView !== "sessions" || !workspace) return undefined;
+    if (activeView !== "sessions" || !workspace) return undefined;
     void onRefreshAgentSessions(5_000);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void onRefreshAgentSessions();
     }, 60_000);
     return () => window.clearInterval(timer);
-  }, [activeView, workspace, liveSessionSignature, onRefreshAgentSessions, remoteMachine, sessionHistoryActive]);
+  }, [activeView, workspace, liveSessionSignature, onRefreshAgentSessions]);
 
   useEffect(() => {
     const previousSignature = paneSetSignatureByWorkspaceRef.current.get(workspaceOrderKey);
@@ -575,7 +564,6 @@ export function CommandRoom({
               </span>
             )}
           </button>
-          {remoteMachine && <span className="remoteMachineLabel" title={`These terminals run on ${remoteMachine.name}`}>on {remoteMachine.name}</span>}
         </div>
         <div className="commandToolbarActions">
           <div className="segmentedControl viewModeToggle" role="group" aria-label="Pane view">
@@ -741,7 +729,6 @@ export function CommandRoom({
               missingAgents={missingAgents}
               onLaunch={launch}
               onAddWorkspace={onAddWorkspace}
-              machineName={remoteMachine?.name}
             />
           )}
         </div>
@@ -790,15 +777,13 @@ export function CommandRoom({
               type="button"
               className="iconButton outlined sessionRefresh"
               onClick={() => void refreshSessionsNow()}
-              disabled={!workspace || refreshingSessions || sessionHistoryLoading}
+              disabled={!workspace || refreshingSessions}
               aria-label="Refresh sessions"
               title="Rescan native session history"
             >
               <RefreshCw size={13} className={refreshingSessions ? "spinning" : undefined} />
             </button>
           </div>
-          {sessionHistoryLoading && <div className="noticeBar" role="status">Loading session history…</div>}
-          {sessionHistoryMessage && <div className="noticeBar" role="status">{sessionHistoryMessage}</div>}
           <div className="agentSessionList" role="list" aria-label="Agent sessions">
             {filteredAgentSessions.length > 0 && (
               <div className="agentSessionsHeader" aria-hidden="true">
@@ -869,7 +854,7 @@ export function CommandRoom({
                 </div>
               </div>
             ))}
-            {filteredAgentSessions.length === 0 && !sessionHistoryLoading && !sessionHistoryMessage && (
+            {filteredAgentSessions.length === 0 && (
               <SessionsEmptyState
                 hasSessions={visibleAgentSessions.length > 0}
                 query={sessionQuery}
@@ -879,10 +864,6 @@ export function CommandRoom({
               />
             )}
           </div>
-          {onLoadMoreSessions && <div className="buttonRow">
-            <button className="ghostButton" disabled={sessionHistoryLoading} onClick={() => void onLoadMoreSessions()}>Load more sessions</button>
-            <span>Search covers loaded sessions.</span>
-          </div>}
         </div>
       )}
 
@@ -897,7 +878,6 @@ function EmptyStage({
   missingAgents,
   onLaunch,
   onAddWorkspace,
-  machineName,
 }: {
   workspace: string;
   busy: boolean;
@@ -905,24 +885,18 @@ function EmptyStage({
   missingAgents?: ReadonlySet<EmbeddedTerminalKind>;
   onLaunch: (kind: EmbeddedTerminalKind, count: number) => void;
   onAddWorkspace?: () => void;
-  // Set when this is another machine's (empty) Command Room.
-  machineName?: string;
 }) {
   if (!workspace) {
     return (
       <div className="terminalEmptyState">
         <div className="emptyHero">
           {emptyMark}
-          <h2>{machineName ? <>No workspace open on <span>{machineName}</span></> : "No workspace open"}</h2>
-          <p>
-            {machineName
-              ? `Pick a folder on ${machineName}. Agents you start there run on ${machineName}, with its files.`
-              : "Athena runs agents and shells inside a project folder. Open one to get started."}
-          </p>
+          <h2>No workspace open</h2>
+          <p>Athena runs agents and shells inside a project folder. Open one to get started.</p>
         </div>
         {onAddWorkspace && (
           <button type="button" className="primaryButton" onClick={onAddWorkspace}>
-            <FolderOpen size={15} /> {machineName ? `Open a folder on ${machineName}` : "Open a project folder"}
+            <FolderOpen size={15} /> Open a project folder
           </button>
         )}
       </div>
@@ -932,12 +906,8 @@ function EmptyStage({
     <div className="terminalEmptyState">
       <div className="emptyHero">
         {emptyMark}
-        <h2>Start something in <span>{workspaceFolderName(workspace)}</span>{machineName ? <> on <span>{machineName}</span></> : null}</h2>
-        <p>
-          {machineName
-            ? `Every agent runs in a real terminal on ${machineName}, in this folder. You watch and type from here.`
-            : "Every agent runs in a real terminal in this folder. Launch one, or a grid of four to work in parallel."}
-        </p>
+        <h2>Start something in <span>{workspaceFolderName(workspace)}</span></h2>
+        <p>Every agent runs in a real terminal in this folder. Launch one, or a grid of four to work in parallel.</p>
       </div>
       <div className="emptyLaunchGrid">
         {launchOptions.map((option) => {
