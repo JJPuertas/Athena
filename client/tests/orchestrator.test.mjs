@@ -878,6 +878,9 @@ for (const [orchestratorKind, others] of [["codex", ["claude", "gemini"]], ["cla
     assert.ok(host.spawned[0].task.includes(`the ${TITLES[orchestratorKind]} pane "${TITLES[orchestratorKind]}"`));
     const readme = fs.readFileSync(paths.readmePath, "utf8");
     assert.ok(readme.includes(`You can call ${others[0]} and ${others[1]}, and also ${orchestratorKind} (your own kind).`), readme);
+    const choiceOrder = [...others, orchestratorKind].map((kind) => readme.indexOf(`\n- ${kind}: `));
+    assert.ok(choiceOrder.every((index) => index >= 0), readme);
+    assert.deepEqual([...choiceOrder].sort((a, b) => a - b), choiceOrder, "what each agent can run: the other two first");
   });
 }
 

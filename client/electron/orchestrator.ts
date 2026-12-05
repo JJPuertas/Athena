@@ -1034,7 +1034,7 @@ function readmeDocument(input: ReadmeInput): string {
     "",
     "Every task that starts or continues work needs both lines; without them ATHENA answers the task itself instead of handing it over. Choose them for the work at hand: a cheap, fast model and `low` effort for mechanical work (renames, formatting, simple lookups); the strongest model and `high` or `xhigh` effort for design, hard bugs and reviews. `default` keeps the agent's own configured model.",
     "",
-    ...ORCHESTRATOR_AGENT_KINDS.filter((kind) => installed.includes(kind)).map((kind) => choices[kind]),
+    ...[first, second, own].filter((kind) => installed.includes(kind)).map((kind) => choices[kind]),
     `- effort, for every agent: ${AGENT_EFFORTS.map((level) => `\`${level}\``).join(", ")}.`,
     ...(missing.length > 0 ? [`- Not installed now: ${missing.join(", ")}. A task for it gets a reply from ATHENA instead of a worker.`] : []),
     "",
