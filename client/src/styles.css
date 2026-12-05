@@ -446,6 +446,16 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   white-space: nowrap;
 }
 .sidebarWorkspace.active .sidebarWorkspaceName { font-weight: var(--weight-strong); }
+/* A badge that would squeeze the name drops under it, so the name keeps the row. */
+.sidebarWorkspace.hasAttention .sidebarWorkspaceMain {
+  height: auto;
+  min-height: calc(var(--control-h) + 2px);
+  padding-top: 4px;
+  padding-bottom: 4px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+.sidebarWorkspace.hasAttention .sidebarWorkspaceName { max-width: 100%; }
 .sidebarWorkspaceClose {
   width: 22px;
   height: 22px;

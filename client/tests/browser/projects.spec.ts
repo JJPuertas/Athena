@@ -258,3 +258,24 @@ for (const theme of ["classic", "daylight"]) {
     await page.screenshot({ path: `${SHOTS}/focus-sidebar-${theme}.png`, animations: "disabled", clip: { x: 0, y: 0, width: 420, height: 340 } });
   });
 }
+
+test("a badge that would squeeze a workspace name drops under it; a short name keeps it alongside", async ({ page }) => {
+  for (const density of ["default", "compact", "comfortable"]) {
+    // Long name: the badge goes to a second line and the name gets the whole row.
+    await open(page, `scenario=three&view=command&density=${density}`);
+    const longRow = row(page, "northwind");
+    const longName = await longRow.locator(".sidebarWorkspaceName").boundingBox();
+    const longBadge = await longRow.locator(".workspaceAttentionBadge").boundingBox();
+    expect(longBadge!.y).toBeGreaterThanOrEqual(longName!.y + longName!.height - 1);
+    expect(longName!.width).toBeGreaterThan(150);
+    // Short names keep the badge on their line, like the running count.
+    await open(page, `scenario=fifteen&view=command&density=${density}`);
+    for (const name of ["client-portal", "data-pipeline"]) {
+      const shortRow = row(page, name);
+      const nameBox = await shortRow.locator(".sidebarWorkspaceName").boundingBox();
+      const badgeBox = await shortRow.locator(".workspaceAttentionBadge").boundingBox();
+      expect(Math.abs((badgeBox!.y + badgeBox!.height / 2) - (nameBox!.y + nameBox!.height / 2))).toBeLessThan(3);
+      expect(await shortRow.locator(".sidebarWorkspaceName").evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    }
+  }
+});
