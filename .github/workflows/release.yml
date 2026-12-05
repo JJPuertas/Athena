@@ -17,29 +17,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The latest*.yml files are the update feeds electron-updater polls;
-          # in-app updates break if they are missing from the release.
           - label: Linux AppImage
             os: ubuntu-latest
             artifact-name: athena-linux-appimage
             artifact-path: |
               client/release/*.AppImage
-              client/release/latest-linux.yml
           - label: Windows installer
             os: windows-latest
             artifact-name: athena-windows-installer
             artifact-path: |
               client/release/*.exe
-              client/release/*.blockmap
-              client/release/latest.yml
           - label: macOS DMG
             os: macos-latest
             artifact-name: athena-macos-dmg
             artifact-path: |
               client/release/*.dmg
-              client/release/*.zip
-              client/release/*.blockmap
-              client/release/latest-mac.yml
 
     steps:
       - name: Check out repository
@@ -99,7 +91,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - name: Publish after all platform packages and update feeds are uploaded
+      - name: Publish after all platform packages are uploaded
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

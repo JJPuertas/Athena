@@ -24,7 +24,6 @@ import { beginAthenaLaunch, markAthenaCleanExit, pauseTerminalRestore } from "./
 import { checkDiskSpace, formatBytes, DISK_WARN_BYTES } from "./disk-guard.js";
 import { installManagedAgentSkills } from "./agent-skills.js";
 import { installAthenaCli } from "./athena-cli.js";
-import { startAutoUpdates } from "./auto-update.js";
 import {
   beginGraphicsLaunch,
   chooseGraphicsMode,
@@ -374,7 +373,6 @@ if (singleInstanceLock) {
     // Idle until a licensed Jarvis publishes a session on this machine.
     startJarvisCompanion();
     await createWindow();
-    startAutoUpdates();
 
     // "Match system" switches theme live when the OS goes light/dark; keep the
     // native background (seen while resizing) in step with it.
