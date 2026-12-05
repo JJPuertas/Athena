@@ -149,7 +149,7 @@ tests/                   Backend, MCP, native session, and adapter tests
 
 ## Requirements
 
-- Node.js and npm
+- Node.js 22.12 or newer, and npm
 - Python 3.11+ recommended
 - `pip`
 - Optional agent CLIs:

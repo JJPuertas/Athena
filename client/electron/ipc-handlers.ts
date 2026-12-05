@@ -20,6 +20,11 @@ import {
   restartControlServer,
   type ControlState,
 } from "./control-server.js";
+import {
+  WORKSPACE_DIALOG_DIRECTORY_KEY,
+  workspaceDialogDefaultPath,
+  workspaceDialogDirectoryFor,
+} from "./dialog-directory.js";
 import { normalizeExternalUrl } from "./external-links.js";
 import { hostStatePath } from "./host-runtime.js";
 import {
@@ -349,20 +354,24 @@ export function registerIpcHandlers(appRoot: string): void {
   handle("agents:refreshPath", (): Promise<boolean> => refreshPathFromSystem());
   handle("dialog:selectWorkspace", async (): Promise<WorkspacePath | null> => {
     const result = await dialog.showOpenDialog({
+      defaultPath: workspaceDialogDefaultPath(getPreferences()),
       properties: ["openDirectory"],
     });
     const selected = result.canceled ? null : result.filePaths[0] ?? null;
+    if (selected) setPreference(WORKSPACE_DIALOG_DIRECTORY_KEY, workspaceDialogDirectoryFor(selected));
     return selected ? toWorkspacePath(selected) : null;
   });
   handle("dialog:createWorkspaceFolder", async (): Promise<WorkspacePath | null> => {
     const result = await dialog.showSaveDialog({
       title: "Create workspace folder",
       buttonLabel: "Create",
+      defaultPath: workspaceDialogDefaultPath(getPreferences()),
       properties: ["createDirectory"],
     });
     const target = result.canceled ? null : result.filePath ?? null;
     if (!target) return null;
     fs.mkdirSync(target, { recursive: true });
+    setPreference(WORKSPACE_DIALOG_DIRECTORY_KEY, workspaceDialogDirectoryFor(target));
     return toWorkspacePath(target);
   });
 }
