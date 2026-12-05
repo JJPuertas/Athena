@@ -2,7 +2,8 @@
 
 Each probe runs ``agy usage --json`` as a short-lived non-interactive child
 process (``stdin=DEVNULL``) and converts each reported quota bucket from
-``remaining_fraction`` (0..1) into Athena's ``used_percent`` (0..100).
+``remaining_fraction`` (0..1) into Athena's ``used_percent`` (0..100). The
+CLI's own log for that run is sent to the null device.
 
 Antigravity CLI stores Google OAuth tokens in the operating system's native
 keyring (Windows Credential Manager, macOS Keychain, or Linux Secret Service)
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +43,10 @@ from .base import (
 
 DEFAULT_EXECUTABLE = "agy"
 PROBE_TIMEOUT_SECONDS = 15.0
+# A rejected sign-in is held until the identity fingerprint changes. The other CLIs
+# rewrite a credential file when the user signs in again; agy's login lives in the
+# OS keyring, so the fingerprint changes with time instead and the rejection expires.
+AUTH_RETRY_SECONDS = 900.0
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 WINDOW_MINUTES: dict[str, int] = {
     "5h": 300,
@@ -83,12 +89,14 @@ class GeminiUsageAdapter:
         runner: CommandRunner | None = None,
         executable: str | None = None,
         timeout_seconds: float = PROBE_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._home_dir = home_dir
         self._env = env
         self._runner = runner or self._run_command
         self._executable = executable
         self._timeout_seconds = timeout_seconds
+        self._clock = clock
         self._processes: set[subprocess.Popen[str]] = set()
         self._processes_lock = threading.Lock()
         self._closed = False
@@ -113,7 +121,7 @@ class GeminiUsageAdapter:
             provider=self.provider,
             stable_id=None,
             credential_state="ok",
-            credential_fingerprint="",
+            credential_fingerprint=f"keyring:{int(self._clock() // AUTH_RETRY_SECONDS)}",
         )
 
     def signed_out_hint(self, home: ProviderHome) -> str:
@@ -129,7 +137,9 @@ class GeminiUsageAdapter:
             if self._closed:
                 return ProbeResult.failure("unavailable", "Athena is shutting down.")
 
-        argv = [self._executable or DEFAULT_EXECUTABLE, "usage", "--json"]
+        # agy writes a log file per run into its own log folder and never prunes it, so a
+        # probe every few minutes would fill it. --log-file must come before the subcommand.
+        argv = [self._executable or DEFAULT_EXECUTABLE, "--log-file", os.devnull, "usage", "--json"]
         env = dict(self._env if self._env is not None else os.environ)
         try:
             result = self._runner(argv, env, self._timeout_seconds)

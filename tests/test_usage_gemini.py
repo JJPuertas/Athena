@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -366,7 +367,7 @@ def test_probe_classifies_cli_errors_and_malformed_output(
 
     result = adapter.probe(home, adapter.read_identity(home))
 
-    assert seen_argv == [["agy", "usage", "--json"]]
+    assert seen_argv == [["agy", "--log-file", os.devnull, "usage", "--json"]]
     assert not result.ok
     assert result.error_kind == expected_kind
 
@@ -506,3 +507,68 @@ def test_hints_are_concise_english_sentences(tmp_path: Path) -> None:
 
     assert "agy" in adapter.signed_out_hint(home)
     assert "agy" in adapter.expired_hint(home)
+
+
+# ------------------------------------------------- side effects on the CLI
+
+
+def test_probe_keeps_its_cli_log_out_of_the_antigravity_log_folder(tmp_path: Path) -> None:
+    # agy writes a log file per run under ~/.gemini/antigravity-cli/log and never prunes
+    # it; a probe every few minutes would fill that folder. --log-file is a global flag:
+    # agy rejects it after the subcommand.
+    make_antigravity_home(tmp_path)
+    seen: list[list[str]] = []
+
+    def runner(argv: list[str], env: dict[str, str], timeout: float) -> CommandResult:
+        seen.append(argv)
+        return CommandResult(0, json.dumps(gemini_usage_payload()))
+
+    adapter = GeminiUsageAdapter(home_dir=tmp_path, env={}, runner=runner, executable="agy")
+    home = adapter.discover_homes()[0]
+
+    assert adapter.probe(home, adapter.read_identity(home)).ok
+    assert seen == [["agy", "--log-file", os.devnull, "usage", "--json"]]
+
+
+def _settle(service: UsageService) -> dict[str, Any]:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        snapshot = service.snapshot(schedule=False)
+        if not any(record["refreshing"] for record in snapshot["accounts"]):
+            return snapshot
+        time.sleep(0.01)
+    raise AssertionError("usage probes did not settle")
+
+
+def test_a_rejected_sign_in_is_probed_again_later_without_a_credential_file(tmp_path: Path) -> None:
+    # The other adapters hold a rejected login until the CLI rewrites its credential
+    # file. agy keeps its login in the OS keyring, so there is no file to watch: the
+    # rejection has to expire on its own, or the gauge stays broken after signing in.
+    make_antigravity_home(tmp_path)
+    now = [NOW.timestamp()]
+    calls: list[float] = []
+
+    def runner(argv: list[str], env: dict[str, str], timeout: float) -> CommandResult:
+        calls.append(now[0])
+        if len(calls) == 1:
+            return CommandResult(1, "", "authentication required")
+        return CommandResult(0, json.dumps(gemini_usage_payload()))
+
+    adapter = GeminiUsageAdapter(home_dir=tmp_path, env={}, runner=runner, clock=lambda: now[0])
+    service = UsageService([adapter], refresh_interval_seconds=300, clock=lambda: now[0], discovery_ttl_seconds=0)
+    try:
+        assert service.refresh(wait_seconds=5.0)["accounts"][0]["status"] == "expired"
+
+        now[0] += 60  # moments later the rejection still holds: no probe storm
+        service.snapshot()
+        _settle(service)
+        assert len(calls) == 1
+
+        now[0] += 20 * 60  # later it is probed again, and by now the user has signed in
+        service.snapshot()
+        record = _settle(service)["accounts"][0]
+        assert len(calls) == 2
+        assert record["status"] == "ok"
+        assert len(record["windows"]) == 4
+    finally:
+        service.shutdown()
