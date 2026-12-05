@@ -1,8 +1,8 @@
 import type { BackendStatus, ElectronControlStatus } from "./api";
 import type { TerminalAttentionEvent } from "./workspace-attention";
 
-export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok";
-export type AgentSessionProvider = "codex" | "opencode" | "claude" | "hermes" | "grok";
+export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
+export type AgentSessionProvider = "codex" | "opencode" | "claude" | "hermes" | "grok" | "gemini";
 export type WorkspacePath = {
   nativePath: string;
   wslPath: string | null;
@@ -227,10 +227,8 @@ type WorkspaceApi = {
   clearTerminalRestorePause: () => Promise<AthenaLaunchState>;
   getPreferences: () => Promise<Record<string, string>>;
   setPreference: (key: string, value: string) => Promise<Record<string, string>>;
-  removePreference: (key: string) => Promise<Record<string, string>>;
   getGraphicsStatus: () => Promise<GraphicsRuntimeStatus>;
   setGraphicsPreference: (value: GraphicsPreference) => Promise<GraphicsRuntimeStatus>;
-  getDefaultWorkspace: () => Promise<WorkspacePath>;
   toWorkspacePath: (workspace: string) => Promise<WorkspacePath>;
   listEmbeddedTerminals: () => Promise<EmbeddedTerminalSession[]>;
   restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalSession[]>;
@@ -299,7 +297,6 @@ const browserFallback: WorkspaceApi = {
   },
   async getPreferences() { return {}; },
   async setPreference() { return {}; },
-  async removePreference() { return {}; },
   async getGraphicsStatus() {
     return {
       mode: "safe" as const,
@@ -313,7 +310,6 @@ const browserFallback: WorkspaceApi = {
     };
   },
   async setGraphicsPreference() { return this.getGraphicsStatus(); },
-  async getDefaultWorkspace() { return fallbackWorkspacePath(); },
   async toWorkspacePath(workspace: string) { return toFallbackWorkspacePath(workspace); },
   async listEmbeddedTerminals() { return []; },
   async restoreEmbeddedTerminals() { return []; },
@@ -408,7 +404,7 @@ const browserFallback: WorkspaceApi = {
   },
   // The browser preview cannot look at the machine: report every agent as installed.
   async getAgentClis() {
-    const kinds: AgentCliKind[] = ["claude", "codex", "opencode", "hermes", "grok"];
+    const kinds: AgentCliKind[] = ["claude", "codex", "opencode", "hermes", "grok", "gemini"];
     return { agents: await Promise.all(kinds.map((kind) => this.checkAgentCli(kind))), privateCopies: null };
   },
   async checkAgentCli(kind: AgentCliKind) {
@@ -480,5 +476,6 @@ function fallbackTerminalTitle(kind: EmbeddedTerminalKind): string {
   if (kind === "opencode") return "OpenCode";
   if (kind === "claude") return "Claude";
   if (kind === "grok") return "Grok";
+  if (kind === "gemini") return "Gemini";
   return "Shell";
 }

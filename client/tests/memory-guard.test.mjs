@@ -188,6 +188,7 @@ test("heavy launch batches are staggered while recovery shells remain immediate"
   assert.equal(launchStaggerDelayMs("codex", 0), 0);
   assert.equal(launchStaggerDelayMs("codex", 1), HEAVY_LAUNCH_STAGGER_MS);
   assert.equal(launchStaggerDelayMs("claude", 7), HEAVY_LAUNCH_STAGGER_MS);
+  assert.equal(launchStaggerDelayMs("gemini", 1), HEAVY_LAUNCH_STAGGER_MS);
   assert.equal(launchStaggerDelayMs("shell", 7), 0);
 });
 

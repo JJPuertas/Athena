@@ -3,9 +3,12 @@ import test from "node:test";
 
 import {
   formatRelativeTime,
+  hasChatView,
   matchesSessionQuery,
   paneInstanceNumbers,
   paneStatusLabel,
+  providerLabel,
+  terminalGridTitles,
   workspaceFolderName,
 } from "../src/session-utils.ts";
 
@@ -78,6 +81,18 @@ test("session search matches every term across title, id, branch, model and prov
   assert.equal(matchesSessionQuery(session, "fix/upload"), true);
   assert.equal(matchesSessionQuery(session, "claude"), true);
   assert.equal(matchesSessionQuery(session, "flaky codex"), false);
+  assert.equal(matchesSessionQuery(agentSession({ provider: "gemini", model: null }), "gemini"), true);
+  assert.equal(matchesSessionQuery(agentSession({ provider: "gemini", model: null }), "codex"), false);
+});
+
+test("Gemini panes and sessions carry their own name and grid titles", () => {
+  assert.equal(providerLabel("gemini"), "Gemini");
+  assert.deepEqual(terminalGridTitles("gemini"), ["Gemini Builder", "Gemini Reviewer", "Gemini Scout", "Gemini Fixer"]);
+});
+
+test("the chat view is offered only for agents whose native messages Athena reads", () => {
+  for (const kind of ["codex", "claude", "opencode", "grok", "hermes"]) assert.equal(hasChatView(kind), true, kind);
+  for (const kind of ["shell", "gemini"]) assert.equal(hasChatView(kind), false, kind);
 });
 
 test("panes are numbered per kind and workspace, oldest first", () => {

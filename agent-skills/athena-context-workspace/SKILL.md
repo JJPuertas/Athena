@@ -1,6 +1,6 @@
 ---
 name: athena-context-workspace
-description: Use when running inside Athena or Context Workspace, asking Hermes, messaging or pinging an already-running Claude, Codex, OpenCode, or Hermes pane, or spawning or inspecting Athena-managed agent sessions.
+description: Use when running inside Athena or Context Workspace, asking Hermes, messaging or pinging an already-running Claude, Codex, OpenCode, Grok, Gemini, or Hermes pane, or spawning or inspecting Athena-managed agent sessions.
 ---
 
 # Athena Context Workspace
@@ -29,7 +29,7 @@ When MCP tools are unavailable but `CONTEXT_WORKSPACE_BACKEND_URL` is set, call 
 
 Use this path only when the user asks to start a new visible agent pane. Do not spawn a pane just to answer an ordinary question.
 
-With MCP tools, prefer `context_workspace_spawn_agent(project_dir, task, agent_type=...)` for one new coding-agent pane. `agent_type` accepts `codex`, `opencode`, `claude`, `grok`, and `hermes`. `context_mode` accepts `task` (default, compact task prompt), `curated` (task plus the background you pass in `context`), or `none` (clean launch).
+With MCP tools, prefer `context_workspace_spawn_agent(project_dir, task, agent_type=...)` for one new coding-agent pane. `agent_type` accepts `codex`, `opencode`, `claude`, `grok`, `gemini` (Google's Antigravity CLI, `agy`), and `hermes`. `context_mode` accepts `task` (default, compact task prompt), `curated` (task plus the background you pass in `context`), or `none` (clean launch).
 
 Use `context_workspace_spawn_terminal` for lower-level control such as shells, grids, Hermes panes, or explicit resumes.
 
@@ -37,7 +37,7 @@ For HTTP fallback through Electron control, call `POST /terminals/spawn` with `{
 
 ## Message A Live Agent Pane
 
-Use this fast path when the user wants to reach an agent that is already running in a visible Athena pane: "ping Claude", "tell codex to ...", "ask hermes in its pane", "Claude is already up". It works the same for every agent kind: `claude`, `codex`, `opencode`, and `hermes`.
+Use this fast path when the user wants to reach an agent that is already running in a visible Athena pane: "ping Claude", "tell codex to ...", "ask hermes in its pane", "Claude is already up". It works the same for every agent kind: `claude`, `codex`, `opencode`, `grok`, `gemini`, and `hermes`.
 
 Goal: deliver one message into the existing pane. Do not spawn anything. Do not look up session history. The only discovery step you need is listing live terminals.
 

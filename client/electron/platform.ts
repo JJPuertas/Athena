@@ -58,22 +58,6 @@ export function tempWorkspaceDirectory(): string {
   return directory;
 }
 
-export function getDefaultWorkspace(appRoot?: string): WorkspacePath {
-  const configured = process.env.CONTEXT_WORKSPACE_DEFAULT_WORKSPACE?.trim();
-  if (configured) return toWorkspacePath(configured);
-
-  const cwd = process.cwd();
-  if (cwd && cwd !== path.parse(cwd).root && fs.existsSync(cwd)) {
-    return toWorkspacePath(cwd);
-  }
-
-  if (appRoot && !appRoot.includes(".asar") && fs.existsSync(appRoot)) {
-    return toWorkspacePath(path.resolve(appRoot, ".."));
-  }
-
-  return toWorkspacePath(os.homedir());
-}
-
 export function toWorkspacePath(value: string): WorkspacePath {
   const nativePath = normalizeNativePath(value);
   const wslPath = isWindowsPath(nativePath) ? windowsPathToWslPath(nativePath) : isWslPath(nativePath) ? nativePath : null;

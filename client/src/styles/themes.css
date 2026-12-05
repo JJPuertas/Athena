@@ -32,6 +32,7 @@
   --shadow-color: rgba(0, 0, 0, .6);
   --scrim: rgba(0, 0, 0, .7);
   --mark-filter: saturate(.4) brightness(1.4);
+  --agent-gemini: #7f7aff;
 
   --ansi-black: #0a0a10;
   --ansi-red: #f87171;
@@ -87,6 +88,7 @@
   --shadow-color: rgba(0, 0, 0, .55);
   --scrim: rgba(8, 6, 4, .7);
   --mark-filter: saturate(.3) brightness(1.5);
+  --agent-gemini: #7f7aff;
 
   --ansi-black: #16120c;
   --ansi-red: #e5603f;
@@ -148,6 +150,7 @@
   --agent-opencode: #d8d8d8;
   --agent-hermes: #d8d8d8;
   --agent-grok: #d8d8d8;
+  --agent-gemini: #d8d8d8;
   --agent-shell: #a8a8a8;
 
   --ansi-black: #111111;
@@ -206,6 +209,7 @@
   --agent-opencode: #3a3a3a;
   --agent-hermes: #3a3a3a;
   --agent-grok: #3a3a3a;
+  --agent-gemini: #3a3a3a;
   --agent-shell: #6b6b6b;
 
   --ansi-black: #1a1a1a;
@@ -264,6 +268,7 @@
   --agent-opencode: #2f8a5b;
   --agent-hermes: #9a4a9e;
   --agent-grok: #4d5361;
+  --agent-gemini: #4338ca;
   --agent-shell: #5b6b62;
 
   --ansi-black: #2b2b24;
@@ -316,6 +321,7 @@
   --agent-opencode: #9ece6a;
   --agent-hermes: #bb9af7;
   --agent-grok: #c0caf5;
+  --agent-gemini: #f7a1c4;
 
   --ansi-black: #15161e;
   --ansi-red: #f7768e;
@@ -369,6 +375,7 @@
   --agent-opencode: #a3be8c;
   --agent-hermes: #b48ead;
   --agent-grok: #d8dee9;
+  --agent-gemini: #ebcb8b;
   --agent-shell: #9ba5b8;
 
   --ansi-black: #3b4252;
@@ -430,6 +437,7 @@
   --agent-opencode: #9fd8b0;
   --agent-hermes: #b4a6f5;
   --agent-grok: #d9cbd8;
+  --agent-gemini: #ff7a6b;
 
   --ansi-black: #1c1622;
   --ansi-red: #f38ba0;
@@ -489,6 +497,7 @@
   --agent-opencode: #8fcf7f;
   --agent-hermes: #d99bff;
   --agent-grok: #d9d1c7;
+  --agent-gemini: #ffd75e;
 
   --ansi-black: #1a1816;
   --ansi-red: #ff6b5e;
@@ -546,6 +555,7 @@
   --agent-opencode: #58f5b1;
   --agent-hermes: #b78bff;
   --agent-grok: #d8d0f5;
+  --agent-gemini: #fff35c;
 
   --ansi-black: #1a1430;
   --ansi-red: #ff5c7a;
@@ -601,6 +611,7 @@
   --agent-opencode: #859900;
   --agent-hermes: #d33682;
   --agent-grok: #93a1a1;
+  --agent-gemini: #9a8ff0;
   --agent-shell: #839496;
 
   --ansi-black: #073642;
@@ -660,6 +671,7 @@
   --agent-opencode: #3dff8b;
   --agent-hermes: #ff99ff;
   --agent-grok: #ffffff;
+  --agent-gemini: #8c8cff;
   --agent-shell: #e6e6e6;
 
   --ansi-black: #000000;

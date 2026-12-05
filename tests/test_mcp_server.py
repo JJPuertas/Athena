@@ -223,6 +223,42 @@ def test_spawn_agent_can_request_workspace_open(monkeypatch: pytest.MonkeyPatch,
     assert calls[0]["open_workspace"] is True
 
 
+@pytest.mark.parametrize("agent_type", ["gemini", "Gemini", "agy", "antigravity"])
+def test_spawn_agent_launches_gemini(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent_type: str) -> None:
+    calls: list[dict[str, object]] = []
+
+    async def fake_spawn_terminal(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {"sessions": [{"id": "terminal-1"}]}
+
+    monkeypatch.setattr(tools, "context_workspace_spawn_terminal", fake_spawn_terminal)
+
+    asyncio.run(
+        tools.context_workspace_spawn_agent(
+            str(tmp_path), "Review MCP routing", agent_type=agent_type, model="gemini-4-neon-high"
+        )
+    )
+
+    assert calls[0]["kind"] == "gemini"
+    assert calls[0]["title"] == "Gemini: Review MCP routing"
+    assert calls[0]["session_label"] == "New"
+    assert calls[0]["model"] == "gemini-4-neon-high"
+
+
+def test_spawn_terminals_batch_labels_new_gemini_panes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+
+    async def fake_spawn_terminal(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {"sessions": [{"id": f"terminal-{len(calls)}"}]}
+
+    monkeypatch.setattr(tools, "context_workspace_spawn_terminal", fake_spawn_terminal)
+
+    asyncio.run(tools.context_workspace_spawn_terminals_batch(str(tmp_path), [{"kind": "gemini", "count": 2}]))
+
+    assert [(call["kind"], call["count"], call["session_label"]) for call in calls] == [("gemini", 2, "New")]
+
+
 @pytest.mark.parametrize("agent_type", ["athena", "athena-code", "Athena Code"])
 def test_spawn_agent_rejects_athena_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent_type: str) -> None:
     calls: list[dict[str, object]] = []

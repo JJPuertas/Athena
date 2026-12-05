@@ -141,6 +141,44 @@ test("status and terminal colors stay readable on their backgrounds", () => {
   }
 });
 
+// CIE L*a*b* distance (ΔE76) between two colors: under ~20 two agent badges start to read as the same color.
+function labDistance(first, second) {
+  const lab = (value) => {
+    const [red, green, blue] = hexToRgb(value).map((channel) => {
+      const srgb = channel / 255;
+      return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    });
+    const f = (t) => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
+    const x = f((0.4124 * red + 0.3576 * green + 0.1805 * blue) / 0.95047);
+    const y = f(0.2126 * red + 0.7152 * green + 0.0722 * blue);
+    const z = f((0.0193 * red + 0.1192 * green + 0.9505 * blue) / 1.08883);
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+  };
+  const [a, b] = [lab(first), lab(second)];
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+test("every theme gives Gemini an agent color that reads on its surface and stands apart from the other agents", () => {
+  assert.ok(baseBlock().has("--agent-gemini"), "tokens.css base is missing --agent-gemini");
+  const others = ["--agent-codex", "--agent-claude", "--agent-opencode", "--agent-hermes", "--agent-grok"];
+  for (const id of themeIds) {
+    if (id !== "classic") assert.ok(themeBlock(id).has("--agent-gemini"), `${id} does not define --agent-gemini`);
+    const tokens = themeTokens(id);
+    const gemini = tokens.get("--agent-gemini");
+    const ratio = contrast(gemini, tokens.get("--surface-1"));
+    assert.ok(ratio >= 4.5, `${id}: --agent-gemini on --surface-1 is ${ratio.toFixed(2)}`);
+    // Monochrome themes paint every agent alike on purpose; Gemini follows them there.
+    if (new Set(others.map((token) => tokens.get(token))).size === 1) {
+      assert.equal(gemini, tokens.get(others[0]), `${id}: --agent-gemini breaks the single agent color`);
+      continue;
+    }
+    for (const token of others) {
+      const distance = labDistance(gemini, tokens.get(token));
+      assert.ok(distance >= 20, `${id}: --agent-gemini is ${distance.toFixed(1)} from ${token}`);
+    }
+  }
+});
+
 test("theme preferences parse, resolve and cycle", () => {
   assert.equal(parseThemePreference("system"), "system");
   assert.equal(parseThemePreference("dusk"), "dusk");

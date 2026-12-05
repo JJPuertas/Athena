@@ -215,7 +215,7 @@ def test_agent_adapters_endpoint_reports_installed_clis(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     adapters = response.json()["adapters"]
-    assert set(adapters) == {"codex", "opencode", "claude", "grok"}
+    assert set(adapters) == {"codex", "opencode", "claude", "grok", "gemini"}
     assert adapters["codex"]["executable"] == sys.executable
     assert adapters["codex"]["installed"] is True
     assert adapters["opencode"]["executable"] == "opencode"
@@ -241,12 +241,12 @@ def test_agent_adapters_endpoint_caches_path_lookups(tmp_path: Path, monkeypatch
 
     assert first.json() == second.json()
     assert first.json()["adapters"]["codex"]["installed"] is True
-    assert sorted(lookups) == ["claude", "codex", "grok", "opencode"]
+    assert sorted(lookups) == ["agy", "claude", "codex", "grok", "opencode"]
 
     refreshed = client.get("/agents/adapters", params={"refresh": "true"})
 
     assert refreshed.status_code == 200
-    assert len(lookups) == 8  # a refresh looks up all four again
+    assert len(lookups) == 10  # a refresh looks up all five again
 
 
 def test_agent_sessions_endpoint_returns_native_session_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -289,6 +289,22 @@ def test_agent_sessions_endpoint_rejects_unknown_provider(tmp_path: Path) -> Non
 
         assert response.status_code == 400
         assert "Unsupported session provider" in response.json()["detail"]
+
+
+def test_agent_sessions_endpoint_filters_gemini(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    providers: list[object] = []
+
+    def fake_list(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        providers.append(kwargs.get("provider"))
+        return []
+
+    monkeypatch.setattr(app_module, "list_native_agent_sessions", fake_list)
+    client = _client(tmp_path)
+
+    response = client.get("/agents/sessions", params={"project_dir": str(tmp_path), "provider": "Gemini"})
+
+    assert response.status_code == 200
+    assert providers == ["gemini"]
 
 
 def test_all_agent_sessions_endpoint_uses_short_lived_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

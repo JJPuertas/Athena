@@ -6,9 +6,11 @@ import { normalizeComparablePath } from "./platform.js";
 import { querySqlite, type SqliteValue } from "./sqlite.js";
 import { mapWithConcurrency } from "./file-prefix.js";
 import { memoizeAsyncWithTtl } from "./ttl-cache.js";
+import { geminiCliHome, geminiConversationStat, readGeminiSummaries } from "./gemini-sessions.js";
 import {
   boundedRecentJsonlFiles,
   claudeProjectPathCandidates,
+  effectiveCreationMs,
   readLeadingLines,
   type RecentJsonlFile,
 } from "./terminal-restore-policy.js";
@@ -250,14 +252,15 @@ export class AgentSessionScanner {
     listHermes: (workspace: string) => Promise<HermesIndexedSession[]> = this.listHermesDefault,
   ): Promise<AgentSession[]> {
     const resolvedWorkspace = path.resolve(workspace);
-    const [codex, opencode, claude, hermes, grok] = await Promise.all([
+    const [codex, opencode, claude, hermes, grok, gemini] = await Promise.all([
       this.readCodexSessions(resolvedWorkspace),
       this.readOpenCodeSessions(resolvedWorkspace),
       this.readClaudeSessions(resolvedWorkspace),
       readHermesSessions(resolvedWorkspace, listHermes),
       this.readGrokSessions(resolvedWorkspace),
+      this.readGeminiSessions(resolvedWorkspace),
     ]);
-    return mergeSessions([...codex, ...opencode, ...claude, ...hermes, ...grok]);
+    return mergeSessions([...codex, ...opencode, ...claude, ...hermes, ...grok, ...gemini]);
   }
 
   private home(): string {
@@ -465,6 +468,43 @@ export class AgentSessionScanner {
         if (session) sessions.push(session);
         if (sessions.length >= MAX_PROVIDER_ROWS) return sessions;
       }
+    }
+    return sessions;
+  }
+
+  // Gemini conversations come from the Antigravity CLI's (agy) own index,
+  // ~/.gemini/antigravity-cli/conversation_summaries.db: one row per
+  // conversation with its title, folders and times, listed while agy still
+  // keeps the conversation's database (whose creation dates the session). The
+  // conversation databases themselves are never read. A conversation agy has
+  // not indexed yet (its session is still running) shows up as its live pane.
+  private async readGeminiSessions(workspace: string): Promise<AgentSession[]> {
+    const cliHome = geminiCliHome(this.home());
+    const sessions: AgentSession[] = [];
+    for (const summary of (await readGeminiSummaries(cliHome, undefined, this.queryDatabase)).values()) {
+      const folder = summary.workspaces.find((candidate) => sameOrDescendantPath(candidate, workspace));
+      if (!folder) continue;
+      const stat = await geminiConversationStat(cliHome, summary.id);
+      if (!stat) continue;
+      const createdAt = new Date(effectiveCreationMs(stat)).toISOString();
+      const updatedMs = summary.lastModifiedMs ?? summary.lastUserInputMs;
+      sessions.push({
+        id: summary.id,
+        provider: "gemini",
+        title: cleanSessionTitle(summary.title) || "Gemini session",
+        workspace: folder,
+        branch: null,
+        model: null,
+        agent: null,
+        createdAt,
+        updatedAt: updatedMs === null ? createdAt : new Date(updatedMs).toISOString(),
+        status: "historical",
+        terminalId: null,
+        pid: null,
+        resumeCommand: `agy --conversation ${quoteShellArg(summary.id)}`,
+        metadata: {},
+      });
+      if (sessions.length >= MAX_PROVIDER_ROWS) break;
     }
     return sessions;
   }
@@ -840,7 +880,7 @@ function mergeSessions(sessions: AgentSession[]): AgentSession[] {
 }
 
 function isAgentKind(kind: string): kind is AgentSessionProvider {
-  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok";
+  return kind === "codex" || kind === "opencode" || kind === "claude" || kind === "hermes" || kind === "grok" || kind === "gemini";
 }
 
 function samePath(left: string, right: string): boolean {

@@ -411,6 +411,37 @@ export async function readLeadingLines(filePath: string, options: LeadingLinesOp
   }
 }
 
+export type TrailingLines = { lines: string[]; fromStart: boolean; bytesRead: number };
+
+/**
+ * The complete lines in the last `maxBytes` of a file, for logs that only
+ * grow. A line cut by the start of the window is dropped (one byte before the
+ * window is read to tell), so a UTF-8 sequence is never split; an
+ * unterminated last line is kept, as readLeadingLines keeps one at EOF.
+ * Empty lines are dropped. `fromStart` says whether the whole file was read.
+ */
+export async function readTrailingLines(filePath: string, maxBytes: number): Promise<TrailingLines> {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    const { size } = await handle.stat();
+    const windowBytes = Math.max(0, Math.min(size, Math.floor(maxBytes)));
+    const fromStart = windowBytes === size;
+    const readFrom = fromStart ? 0 : size - windowBytes - 1;
+    const buffer = Buffer.allocUnsafe(size - readFrom);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, readFrom + total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    const firstLineStart = fromStart ? 0 : buffer.indexOf(0x0a) + 1;
+    const text = firstLineStart > 0 || fromStart ? buffer.toString("utf8", firstLineStart, total) : "";
+    return { lines: text.split(/\r?\n/).filter(Boolean), fromStart, bytesRead: total };
+  } finally {
+    await handle.close();
+  }
+}
+
 type CodexSessionIdentity = { sessionId: string | null; cwd: string | null };
 
 const CODEX_IDENTITY_CACHE_MAX_ENTRIES = 256;

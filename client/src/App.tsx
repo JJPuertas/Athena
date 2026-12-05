@@ -7,6 +7,7 @@ import {
   FolderOpen,
   FolderPlus,
   Keyboard,
+  LayoutGrid,
   MessageSquare,
   Minus,
   Palette,
@@ -39,7 +40,8 @@ import {
 import { AthenaMark } from "./components/AthenaMark";
 import { AgentInstallDialog } from "./components/AgentInstallDialog";
 import athenaMarkUrl from "./assets/athena-mark.png";
-import { WorkspaceTabs } from "./components/WorkspaceTabs";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { ProjectsScreen } from "./components/ProjectsScreen";
 import { UsageMeters } from "./components/UsageMeters";
 import { AgentGlyph } from "./components/AgentGlyph";
 import { ConfirmDialog, PromptDialog, type ConfirmRequest, type TextPromptRequest } from "./components/PromptDialog";
@@ -73,13 +75,24 @@ import { playAttentionSound } from "./attention-sounds";
 import {
   attentionDelivery,
   attentionHeadline,
+  clearSessionAttention,
+  markSessionAttention,
   mergeWorkspaceAttention,
   parseNotificationPreferences,
   type NotificationPreferences,
+  type SessionAttention,
   type TerminalAttentionEvent,
   type WorkspaceAttention,
   type WorkspaceAttentionKind,
 } from "./workspace-attention";
+import {
+  knownWorkspace,
+  recordProjectOpened,
+  removeProject,
+  renameProject,
+  seedProjectCatalog,
+  type ProjectEntry,
+} from "./projects";
 import {
   applyAgentSessionRenames,
   applyEmbeddedSessionRenames,
@@ -98,11 +111,13 @@ import {
   notificationsStorageKey,
   parseDensity,
   parseInterfaceMode,
-  parseStoredWorkspace,
   parseUiTheme,
+  projectCatalogStorageKey,
   readDensity,
   readInterfaceMode,
   readNotificationPreferences,
+  readProjectCatalog,
+  readProjectCatalogValue,
   readUiTheme,
   readWorkspaceList,
   readWorkspaceListValue,
@@ -110,12 +125,11 @@ import {
   uiThemeStorageKey,
   upsertWorkspace,
   workspaceListStorageKey,
-  workspaceStorageKey,
   writeDensity,
   writeInterfaceMode,
   writeNotificationPreferences,
+  writeProjectCatalog,
   writeStorageValue,
-  writeStoredWorkspace,
   writeUiTheme,
   writeWorkspaceList,
   type Density,
@@ -143,6 +157,7 @@ const launchableAgents: Array<{ kind: EmbeddedTerminalKind; label: string; grid:
   { kind: "codex", label: "Codex", grid: true },
   { kind: "opencode", label: "OpenCode", grid: true },
   { kind: "grok", label: "Grok", grid: true },
+  { kind: "gemini", label: "Gemini", grid: true },
   { kind: "hermes", label: "Hermes", grid: false },
 ];
 
@@ -196,10 +211,15 @@ export function App() {
   const workspace = workspacePath?.nativePath ?? "";
   const workspaceDisplay = workspacePath?.displayPath ?? workspace;
   const [workspaceTabs, setWorkspaceTabs] = useState<WorkspacePath[]>(() => readWorkspaceList());
+  // Every folder ever opened (the projects screen); workspaceTabs are the ones open in the sidebar.
+  const [projects, setProjects] = useState<ProjectEntry[]>(() => readProjectCatalog() ?? seedProjectCatalog(readWorkspaceList()));
+  // Athena opens on the projects screen; picking a workspace leaves it.
+  const [projectsOpen, setProjectsOpen] = useState(true);
   const [hermes, setHermes] = useState<HermesStatus | null>(null);
   const [adapters, setAdapters] = useState<Record<string, AdapterStatus>>({});
   const [embeddedSessions, setEmbeddedSessions] = useState<EmbeddedTerminalSession[]>([]);
   const [workspaceAttention, setWorkspaceAttention] = useState<Record<string, WorkspaceAttention>>({});
+  const [sessionAttention, setSessionAttention] = useState<SessionAttention>({});
   const [agentSessionsByWorkspace, setAgentSessionsByWorkspace] = useState<Record<string, AgentSession[]>>({});
   const [sessionRenames, setSessionRenames] = useState<Record<string, string>>(() => readRenamedSessions(""));
   const [error, setError] = useState<string | null>(null);
@@ -258,9 +278,14 @@ export function App() {
   const lastWorkspaceAttentionAt = useRef<Map<string, number>>(new Map());
   const startupAttempted = useRef(false);
   const preferencesLoaded = useRef(false);
+  const projectsRef = useRef(projects);
+  const projectsVisibleRef = useRef(true);
+  const projectsVisible = activeRoom === "command" && (projectsOpen || !workspacePath);
 
   activeWorkspaceRef.current = workspace;
   activeRoomRef.current = activeRoom;
+  projectsRef.current = projects;
+  projectsVisibleRef.current = projectsVisible;
   notificationPreferencesRef.current = notificationPreferences;
   sessionRenamesRef.current = sessionRenames;
 
@@ -343,6 +368,7 @@ export function App() {
       delete next[key];
       return next;
     });
+    setSessionAttention((current) => clearSessionAttention(current, key));
   }
 
   // Runs from a subscription made on first render, so everything it reads comes from refs.
@@ -353,13 +379,15 @@ export function App() {
       sessionWorkspaceKey: key,
       activeWorkspaceKey: normalizeWorkspaceKey(activeWorkspaceRef.current),
       windowFocused: document.hasFocus(),
-      commandRoomVisible: activeRoomRef.current === "command",
+      // The projects screen hides the active workspace's panes, as Settings does.
+      commandRoomVisible: activeRoomRef.current === "command" && !projectsVisibleRef.current,
     }, preferences);
     if (key && delivery.badge) {
       setWorkspaceAttention((current) => ({
         ...current,
         [key]: mergeWorkspaceAttention(current[key], event.kind),
       }));
+      setSessionAttention((current) => markSessionAttention(current, event.id, key, event.kind));
     }
     if (!delivery.sound && !delivery.desktop && !delivery.flash) return;
     const throttleKey = `${event.id}:${event.kind}`;
@@ -508,12 +536,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (preferencesLoaded.current) writeStoredWorkspace(workspacePath);
-  }, [workspacePath]);
-
-  useEffect(() => {
     if (preferencesLoaded.current) writeWorkspaceList(workspaceTabs);
   }, [workspaceTabs]);
+
+  useEffect(() => {
+    if (preferencesLoaded.current) writeProjectCatalog(projects);
+  }, [projects]);
 
   useEffect(() => {
     if (startupAttempted.current) return;
@@ -548,21 +576,16 @@ export function App() {
         if (fallbackNotifications) writeNotificationPreferences(fallbackNotifications);
       }
       const preferredTabs = readWorkspaceListValue(preferences[workspaceListStorageKey] ?? null);
+      const fallbackTabs = readWorkspaceList();
       if (preferredTabs.length > 0) setWorkspaceTabs(preferredTabs);
-      else {
-        const fallbackTabs = readWorkspaceList();
-        if (fallbackTabs.length > 0) writeWorkspaceList(fallbackTabs);
-      }
+      else if (fallbackTabs.length > 0) writeWorkspaceList(fallbackTabs);
+      // The first catalog is seeded from the workspaces already open, so nobody loses a folder.
+      // Written back by the effect on `projects` once preferencesLoaded is set.
+      const storedProjects = readProjectCatalogValue(preferences[projectCatalogStorageKey] ?? null) ?? readProjectCatalog();
+      setProjects(storedProjects ?? seedProjectCatalog(preferredTabs.length > 0 ? preferredTabs : fallbackTabs));
       preferencesLoaded.current = true;
-
-      const stored = parseStoredWorkspace(preferences[workspaceStorageKey] ?? storedValue(workspaceStorageKey));
-      const workspacePromise = stored ? desktop.toWorkspacePath(stored) : desktop.getDefaultWorkspace();
-      workspacePromise
-        // Restoring here brings saved terminals back on app launch; the main
-        // process skips the actual respawn while terminal restore is paused
-        // (crash guard), so this stays safe after an unclean exit.
-        .then((resolved) => activateWorkspace(resolved))
-        .catch((err) => setError(String(err)));
+      // No workspace is activated here: Athena opens on the projects screen, and a
+      // workspace's saved terminals come back when it is picked (activateWorkspace).
     })();
 
     desktop.getBackendState().then(setBackend).catch((err) => setError(String(err)));
@@ -661,6 +684,7 @@ export function App() {
         return;
       }
       setWorkspaceTabs((current) => upsertWorkspace(current, nextWorkspace));
+      setProjects((current) => recordProjectOpened(current, nextWorkspace, new Date().toISOString()));
     });
     const removeWorkspaceClose = desktop.onWorkspaceClose(({ workspace: closedWorkspace }) => {
       closeWorkspaceTab(closedWorkspace);
@@ -669,6 +693,7 @@ export function App() {
     // A desktop notification was clicked: show that terminal's workspace.
     const removeAttentionActivate = desktop.onAttentionActivate(({ workspace: nextWorkspace }) => {
       setActiveRoom("command");
+      setProjectsOpen(false);
       if (sameWorkspacePath(activeWorkspaceRef.current, nextWorkspace)) return;
       desktop.toWorkspacePath(nextWorkspace).then(activateWorkspace).catch((err) => setError(String(err)));
     });
@@ -777,9 +802,13 @@ export function App() {
     }
   }
 
-  function activateWorkspace(nextWorkspace: WorkspacePath) {
+  function activateWorkspace(selected: WorkspacePath) {
+    // A folder picked again (dialog, notification, agent) keeps the name the user gave it.
+    const nextWorkspace = knownWorkspace(projectsRef.current, selected);
     setWorkspacePath(nextWorkspace);
     setWorkspaceTabs((current) => upsertWorkspace(current, nextWorkspace));
+    setProjects((current) => recordProjectOpened(current, nextWorkspace, new Date().toISOString()));
+    setProjectsOpen(false);
     clearWorkspaceAttention(nextWorkspace);
     setRestoreRequest({ workspace: nextWorkspace, nonce: Date.now() });
   }
@@ -806,16 +835,15 @@ export function App() {
       delete next[key];
       return next;
     });
-    setWorkspaceTabs((current) => {
-      const next = current.filter((item) => workspaceKey(item) !== key);
-      if (normalizeWorkspaceKey(activeWorkspaceRef.current) === key) setWorkspacePath(next[0] ?? null);
-      return next;
-    });
+    // Closing the active workspace leaves none active, so the projects screen shows. Switching to
+    // another one here would skip activateWorkspace and show it without its saved panes.
+    if (normalizeWorkspaceKey(activeWorkspaceRef.current) === key) setWorkspacePath(null);
+    setWorkspaceTabs((current) => current.filter((item) => workspaceKey(item) !== key));
   }
 
-  // Closing from the UI (tab button, middle-click, menu, palette) confirms first
+  // Closing from the UI (sidebar button, middle-click, menu, palette) confirms first
   // when it would stop running terminals; closes requested over MCP do not ask.
-  async function requestCloseWorkspaceTab(tab: WorkspacePath) {
+  async function requestCloseWorkspaceTab(tab: WorkspacePath): Promise<boolean> {
     const running = embeddedSessionsRef.current.filter((session) =>
       session.status === "running" && sameWorkspacePath(session.workspace, tab.nativePath)).length;
     if (running > 0) {
@@ -824,9 +852,17 @@ export function App() {
         message: `This stops ${running === 1 ? "the terminal" : `all ${running} terminals`} running in this workspace, including any agent that is working there.`,
         confirmLabel: running === 1 ? "Stop and close" : `Stop ${running} and close`,
       });
-      if (!confirmed) return;
+      if (!confirmed) return false;
     }
     closeWorkspaceTab(tab);
+    return true;
+  }
+
+  // Forgets a project; an open one is closed first, the usual way (with its confirmation).
+  async function removeFromProjects(project: WorkspacePath) {
+    const open = workspaceTabs.find((tab) => workspaceKey(tab) === workspaceKey(project));
+    if (open && !(await requestCloseWorkspaceTab(open))) return;
+    setProjects((current) => removeProject(current, project));
   }
 
   async function renameWorkspaceTab(tab: WorkspacePath) {
@@ -841,6 +877,7 @@ export function App() {
       current.map((item) => workspaceKey(item) === workspaceKey(tab) ? { ...item, displayPath: trimmed } : item),
     );
     setWorkspacePath((current) => current && workspaceKey(current) === workspaceKey(tab) ? { ...current, displayPath: trimmed } : current);
+    setProjects((current) => renameProject(current, tab, trimmed));
   }
 
   async function openWorkspaceInFiles(tab: WorkspacePath) {
@@ -1056,7 +1093,19 @@ export function App() {
 
   function showCommandRoom(view?: "terminals" | "sessions") {
     setActiveRoom("command");
+    setProjectsOpen(false);
     if (view) setCommandView(view);
+  }
+
+  function showProjects() {
+    setActiveRoom("command");
+    setProjectsOpen(true);
+  }
+
+  // A project card: open the folder, ready to launch agents, the same way picking a tab did.
+  function openProject(project: WorkspacePath) {
+    showCommandRoom("terminals");
+    activateWorkspace(project);
   }
 
   function goToWorkspace(tab: WorkspacePath | undefined) {
@@ -1064,6 +1113,12 @@ export function App() {
     showCommandRoom();
     if (workspacePath && workspaceKey(workspacePath) === workspaceKey(tab)) return;
     activateWorkspace(tab);
+  }
+
+  // A pane in the sidebar: its workspace, with that pane in view (as the palette's "Go to" does).
+  function revealSession(session: EmbeddedTerminalSession) {
+    goToWorkspace(workspaceTabs.find((tab) => sameWorkspacePath(tab.nativePath, session.workspace)));
+    setRevealPaneRequest({ id: session.id, nonce: Date.now() });
   }
 
   function switchWorkspaceBy(offset: number) {
@@ -1174,6 +1229,7 @@ export function App() {
       });
     });
     commands.push(
+      { id: "workspace:projects", group: "Workspaces", title: "Show projects", icon: <LayoutGrid size={15} />, keywords: ["projects", "home", "folders", "recent", "start"], run: showProjects },
       { id: "workspace:add", group: "Workspaces", title: "Add a workspace folder…", icon: <FolderOpen size={15} />, keywords: ["open", "project"], run: () => void selectWorkspace() },
       { id: "workspace:create", group: "Workspaces", title: "Create a new workspace folder…", icon: <FolderPlus size={15} />, keywords: ["new", "mkdir", "project"], run: () => void createWorkspace() },
     );
@@ -1183,9 +1239,8 @@ export function App() {
         { id: "workspace:rename", group: "Workspaces", title: "Rename this workspace…", icon: <Pencil size={15} />, run: () => void renameWorkspaceTab(current) },
         { id: "workspace:reveal", group: "Workspaces", title: "Open this workspace in the file manager", icon: <FolderOpen size={15} />, keywords: ["explorer", "finder", "files"], run: () => void openWorkspaceInFiles(current) },
       );
-      if (workspaceTabs.length > 1) {
-        commands.push({ id: "workspace:close", group: "Workspaces", title: "Close this workspace", subtitle: "Stops its terminals", icon: <XCircle size={15} />, run: () => void requestCloseWorkspaceTab(current) });
-      }
+      // Closing the last one is fine: the projects screen takes its place.
+      commands.push({ id: "workspace:close", group: "Workspaces", title: "Close this workspace", subtitle: "Stops its terminals", icon: <XCircle size={15} />, run: () => void requestCloseWorkspaceTab(current) });
     }
 
     for (const session of activeEmbeddedSessions) {
@@ -1313,104 +1368,124 @@ export function App() {
         onNavigate={setActiveRoom}
         onOpenPalette={() => openPalette()}
       />
-      {/* The Command Room fills the window edge to edge; Settings keeps the padded surface. */}
-      <main className={activeRoom === "command" ? "workspaceSurface commandSurface" : "workspaceSurface"}>
-        <section className="dashboardShell">
-          <section className="dashboardGrid">
-            <div className="commandColumn">
-              {notice && (
-                <div className="noticeBar" role="status">
-                  <AlertTriangle size={15} />
-                  <span>{notice}</span>
-                  {error && (
-                    <button type="button" className="noticeDismiss" onClick={() => setError(null)} aria-label="Dismiss message">
-                      <X size={14} />
-                    </button>
-                  )}
-                </div>
-              )}
-              <WorkspaceTabs
-                workspaces={workspaceTabs}
-                activeWorkspace={workspacePath}
-                terminalSessions={embeddedSessions}
-                attentionByWorkspace={workspaceAttention}
-                onSelect={activateWorkspace}
-                onClose={(tab) => void requestCloseWorkspaceTab(tab)}
-                onAdd={selectWorkspace}
-                onCreate={createWorkspace}
-                onRename={(tab) => void renameWorkspaceTab(tab)}
-                onOpenInFiles={(tab) => void openWorkspaceInFiles(tab)}
-              />
+      <div className="appBody">
+        <WorkspaceSidebar
+          workspaces={workspaceTabs}
+          activeWorkspace={workspacePath}
+          projectsActive={projectsVisible}
+          terminalSessions={embeddedSessions}
+          attentionByWorkspace={workspaceAttention}
+          sessionAttention={sessionAttention}
+          onShowProjects={showProjects}
+          onSelect={activateWorkspace}
+          onSelectSession={revealSession}
+          onClose={(tab) => void requestCloseWorkspaceTab(tab)}
+          onAdd={selectWorkspace}
+          onCreate={createWorkspace}
+          onRename={(tab) => void renameWorkspaceTab(tab)}
+          onOpenInFiles={(tab) => void openWorkspaceInFiles(tab)}
+        />
+        {/* The Command Room fills the window edge to edge; Settings keeps the padded surface. */}
+        <main className={activeRoom === "command" ? "workspaceSurface commandSurface" : "workspaceSurface"}>
+          <section className="dashboardShell">
+            <section className="dashboardGrid">
+              <div className="commandColumn">
+                {notice && (
+                  <div className="noticeBar" role="status">
+                    <AlertTriangle size={15} />
+                    <span>{notice}</span>
+                    {error && (
+                      <button type="button" className="noticeDismiss" onClick={() => setError(null)} aria-label="Dismiss message">
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+                )}
 
-              {activeRoom === "command" && (
-                <CommandRoom
-                  workspace={workspace}
-                  sessions={activeEmbeddedSessions}
-                  agentSessions={agentSessions}
-                  busy={busy}
-                  layoutResetNonce={layoutResetNonce}
-                  interfaceMode={interfaceMode}
-                  view={commandView}
-                  onViewChange={setCommandView}
-                  revealPaneRequest={revealPaneRequest}
-                  onRevealPaneHandled={() => setRevealPaneRequest(null)}
-                  onInterfaceModeChange={setInterfaceMode}
-                  onToast={(message) => toasts.show(message)}
-                  onAddWorkspace={() => void selectWorkspace()}
-                  onLaunch={launchEmbedded}
-                  onClose={closeEmbeddedTerminal}
-                  onResumeSession={resumeAgentSession}
-                  onRenameEmbeddedSession={(session) => void renameEmbeddedSession(session)}
-                  onRenameAgentSession={(session) => void renameAgentSession(session)}
-                  onRefreshAgentSessions={refreshAgentSessions}
-                  missingAgents={missingAgents}
-                  emptyMark={<AthenaMark />}
-                />
-              )}
-              {activeRoom === "settings" && (
-                <Suspense fallback={<section className="roomPanel" aria-busy="true" />}>
-                  <SettingsRoom
-                    workspace={workspaceDisplay}
-                    backend={backend}
-                    electronControl={electronControl}
-                    hermes={hermes}
-                    adapters={adapters}
-                    busy={busy}
-                    installingHermes={installingHermes}
-                    onInstallHermes={installHermes}
-                    agentClis={agentClis}
-                    canRunSetup={Boolean(workspace)}
-                    onAgentSetup={(kind, action) => void runAgentSetup(kind, action)}
-                    interfaceMode={interfaceMode}
-                    uiTheme={uiTheme}
-                    resolvedTheme={resolvedTheme}
-                    density={density}
-                    terminalAppearance={terminalAppearance}
-                    section={settingsSection}
-                    performance={performanceDiagnostics}
-                    launchState={launchState}
-                    graphics={graphicsStatus}
-                    onSelectWorkspace={selectWorkspace}
-                    onRestartBackend={restartBackend}
-                    onRestartControl={restartElectronControl}
-                    onClearTerminalRestorePause={clearTerminalRestorePause}
-                    onRefreshDiagnostics={refreshPerformanceDiagnostics}
-                    onInterfaceModeChange={setInterfaceMode}
-                    onThemeChange={setUiTheme}
-                    onDensityChange={setDensity}
-                    onTerminalAppearanceChange={setTerminalAppearance}
-                    onSectionChange={setSettingsSection}
-                    onGraphicsPreferenceChange={updateGraphicsPreference}
-                    notificationPreferences={notificationPreferences}
-                    onNotificationPreferencesChange={setNotificationPreferences}
-                    onPreviewAttentionSound={previewAttentionSound}
+                {projectsVisible && (
+                  <ProjectsScreen
+                    projects={projects}
+                    terminalSessions={embeddedSessions}
+                    attentionByWorkspace={workspaceAttention}
+                    emptyMark={<AthenaMark />}
+                    onOpen={openProject}
+                    onAdd={selectWorkspace}
+                    onCreate={createWorkspace}
+                    onRename={(project) => void renameWorkspaceTab(project)}
+                    onOpenInFiles={(project) => void openWorkspaceInFiles(project)}
+                    onRemove={(project) => void removeFromProjects(project)}
                   />
-                </Suspense>
-              )}
-            </div>
+                )}
+                {activeRoom === "command" && !projectsVisible && (
+                  <CommandRoom
+                    workspace={workspace}
+                    sessions={activeEmbeddedSessions}
+                    agentSessions={agentSessions}
+                    busy={busy}
+                    layoutResetNonce={layoutResetNonce}
+                    interfaceMode={interfaceMode}
+                    view={commandView}
+                    onViewChange={setCommandView}
+                    revealPaneRequest={revealPaneRequest}
+                    onRevealPaneHandled={() => setRevealPaneRequest(null)}
+                    onInterfaceModeChange={setInterfaceMode}
+                    onToast={(message) => toasts.show(message)}
+                    onAddWorkspace={() => void selectWorkspace()}
+                    onLaunch={launchEmbedded}
+                    onClose={closeEmbeddedTerminal}
+                    onResumeSession={resumeAgentSession}
+                    onRenameEmbeddedSession={(session) => void renameEmbeddedSession(session)}
+                    onRenameAgentSession={(session) => void renameAgentSession(session)}
+                    onRefreshAgentSessions={refreshAgentSessions}
+                    missingAgents={missingAgents}
+                    emptyMark={<AthenaMark />}
+                  />
+                )}
+                {activeRoom === "settings" && (
+                  <Suspense fallback={<section className="roomPanel" aria-busy="true" />}>
+                    <SettingsRoom
+                      workspace={workspaceDisplay}
+                      backend={backend}
+                      electronControl={electronControl}
+                      hermes={hermes}
+                      adapters={adapters}
+                      busy={busy}
+                      installingHermes={installingHermes}
+                      onInstallHermes={installHermes}
+                      agentClis={agentClis}
+                      canRunSetup={Boolean(workspace)}
+                      onAgentSetup={(kind, action) => void runAgentSetup(kind, action)}
+                      interfaceMode={interfaceMode}
+                      uiTheme={uiTheme}
+                      resolvedTheme={resolvedTheme}
+                      density={density}
+                      terminalAppearance={terminalAppearance}
+                      section={settingsSection}
+                      performance={performanceDiagnostics}
+                      launchState={launchState}
+                      graphics={graphicsStatus}
+                      onSelectWorkspace={selectWorkspace}
+                      onRestartBackend={restartBackend}
+                      onRestartControl={restartElectronControl}
+                      onClearTerminalRestorePause={clearTerminalRestorePause}
+                      onRefreshDiagnostics={refreshPerformanceDiagnostics}
+                      onInterfaceModeChange={setInterfaceMode}
+                      onThemeChange={setUiTheme}
+                      onDensityChange={setDensity}
+                      onTerminalAppearanceChange={setTerminalAppearance}
+                      onSectionChange={setSettingsSection}
+                      onGraphicsPreferenceChange={updateGraphicsPreference}
+                      notificationPreferences={notificationPreferences}
+                      onNotificationPreferencesChange={setNotificationPreferences}
+                      onPreviewAttentionSound={previewAttentionSound}
+                    />
+                  </Suspense>
+                )}
+              </div>
+            </section>
           </section>
-        </section>
-      </main>
+        </main>
+      </div>
       {installPrompt && (
         <AgentInstallDialog
           status={installPrompt.status}

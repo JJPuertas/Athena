@@ -6,7 +6,7 @@
    this file and styles.css never matters.
    ════════════════════════════════════════════════════════════════════════════ */
 
-/* The room is not a card: it fills the surface under the workspace tabs. */
+/* The room is not a card: it fills the surface beside the workspace sidebar. */
 .roomPanel.commandRoom {
   container: commandRoom / inline-size;
   border: 0;
