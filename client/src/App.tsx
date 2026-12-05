@@ -137,6 +137,7 @@ import {
   type UiTheme,
 } from "./ui-preferences";
 import { normalizeWorkspaceKey, sameWorkspacePath, workspaceDisplayName, workspaceKey } from "./workspace-utils";
+import { orchestratorFailureMessage, orchestratorModeOn } from "./orchestrator-mode";
 
 // Cheap in-process health checks only. Anything that makes the backend spawn
 // subprocesses (Hermes/adapter detection) is fetched on demand instead.
@@ -192,7 +193,8 @@ function sameEmbeddedSessions(a: EmbeddedTerminalSession[], b: EmbeddedTerminalS
       && session.title === other.title
       && session.workspace === other.workspace
       && session.promptPath === other.promptPath
-      && session.initialTask === other.initialTask;
+      && session.initialTask === other.initialTask
+      && orchestratorModeOn(session) === orchestratorModeOn(other);
   });
 }
 
@@ -1067,6 +1069,17 @@ export function App() {
     await desktop.renameEmbeddedTerminal(session.id, nextTitle).catch(() => undefined);
   }
 
+  // The main process answers with the updated session (and emits it as a session event too); it is applied
+  // the way session events are. A refusal leaves the pane as it was and says why.
+  async function setEmbeddedOrchestrator(session: EmbeddedTerminalSession, enabled: boolean) {
+    try {
+      const updated = await desktop.setEmbeddedTerminalOrchestrator(session.id, enabled);
+      setEmbeddedSessions((current) => appendEmbeddedSessions(current, [updated]));
+    } catch (err) {
+      toasts.show(orchestratorFailureMessage(session.title, enabled, err), "warn");
+    }
+  }
+
   async function renameAgentSession(session: AgentSession) {
     const renameWorkspace = session.workspace || workspace;
     const nextTitle = await requestText({ title: "Rename session", initialValue: session.title, confirmLabel: "Rename" });
@@ -1435,6 +1448,7 @@ export function App() {
                     onClose={closeEmbeddedTerminal}
                     onResumeSession={resumeAgentSession}
                     onRenameEmbeddedSession={(session) => void renameEmbeddedSession(session)}
+                    onSetOrchestrator={setEmbeddedOrchestrator}
                     onRenameAgentSession={(session) => void renameAgentSession(session)}
                     onRefreshAgentSessions={refreshAgentSessions}
                     missingAgents={missingAgents}

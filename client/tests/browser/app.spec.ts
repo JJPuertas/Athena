@@ -121,3 +121,205 @@ test("an agent closing a workspace over the API: the active one leads to the pro
   await expect(sidebar(page).locator("[aria-current=true]")).toHaveCount(0);
   await expect(row(page, "client-portal")).toHaveCount(1);
 });
+
+// Orchestrator mode, over the simulated main process of the harness (appTest.orchestrator).
+const paneNamed = (page: Page, title: string) => page.locator(`[data-pane-id][aria-label="${title} terminal pane"]`);
+const orchestratorSwitch = (page: Page, title: string) => paneNamed(page, title).getByRole("switch");
+const orchestratorCalls = (page: Page) => page.evaluate(() => (window as any).appTest.orchestrator.calls as Array<{ id: string; enabled: boolean }>);
+const paneId = (page: Page, title: string) => paneNamed(page, title).getAttribute("data-pane-id");
+
+// Opens client-portal and launches one pane per label from the New menu ("Shell" uses New Shell).
+async function launchPanes(page: Page, labels: string[]) {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await launchMorePanes(page, labels);
+}
+
+async function launchMorePanes(page: Page, labels: string[]) {
+  for (const label of labels) {
+    const count = await page.locator("[data-pane-id]").count();
+    if (label === "Shell") await page.getByRole("button", { name: "New Shell" }).click();
+    else {
+      await page.getByRole("button", { name: "New", exact: true }).click();
+      await page.getByRole("menuitem", { name: new RegExp(`^${label}`) }).click();
+    }
+    await expect(page.locator("[data-pane-id]")).toHaveCount(count + 1);
+  }
+}
+
+async function expectOrchestratorLook(page: Page, title: string, on: boolean) {
+  const pane = paneNamed(page, title);
+  await expect(orchestratorSwitch(page, title)).toHaveAttribute("aria-checked", String(on));
+  if (on) await expect(pane).toHaveClass(/\borchestratorPane\b/);
+  else await expect(pane).not.toHaveClass(/\borchestratorPane\b/);
+  await expect(pane.getByRole("img", { name: "Orchestrator mode" })).toHaveCount(on ? 1 : 0);
+}
+
+test("the Orchestrator switch: on Claude, Codex and Gemini panes only, first in the title bar, hover text «Modo Orquestador»", async ({ page }) => {
+  await launchPanes(page, ["Claude Code", "Codex", "Gemini", "Shell", "OpenCode", "Grok", "Hermes"]);
+  for (const title of ["Claude Builder", "Codex Builder", "Gemini Builder"]) {
+    const toggle = orchestratorSwitch(page, title);
+    await expect(toggle).toHaveCount(1);
+    await expect(toggle).toHaveAttribute("title", "Modo Orquestador");
+    await expect(toggle).toHaveAttribute("aria-checked", "false");
+    await expect(toggle).toBeEnabled();
+    // The switch comes first; the four buttons keep their order after it.
+    const actions = paneNamed(page, title).locator(".paneActions > *");
+    await expect(actions).toHaveCount(5);
+    await expect(actions.nth(0)).toHaveAttribute("role", "switch");
+    for (const [index, name] of ["Rename", "Minimize", "Maximize", "Close"].entries()) {
+      await expect(actions.nth(index + 1)).toHaveAttribute("aria-label", `${name} ${title}`);
+    }
+  }
+  for (const title of ["Shell", "OpenCode Builder", "Grok Builder", "Hermes"]) {
+    await expect(paneNamed(page, title).getByRole("button", { name: `Rename ${title}` })).toBeVisible();
+    await expect(orchestratorSwitch(page, title)).toHaveCount(0);
+    await expect(paneNamed(page, title).locator(".paneActions > *")).toHaveCount(4);
+  }
+  // The switch fits the row: an agent pane's title bar is as tall as a shell's.
+  const agentBar = await paneNamed(page, "Claude Builder").locator(".terminalChrome").boundingBox();
+  const shellBar = await paneNamed(page, "Shell").locator(".terminalChrome").boundingBox();
+  expect(agentBar!.height).toBe(shellBar!.height);
+  const toggleBox = await orchestratorSwitch(page, "Claude Builder").boundingBox();
+  const renameBox = await paneNamed(page, "Claude Builder").getByRole("button", { name: "Rename Claude Builder" }).boundingBox();
+  expect(toggleBox!.height).toBeLessThanOrEqual(renameBox!.height);
+});
+
+test("clicking the switch asks the main process with the pane id, then the pane wears the Orchestrator look", async ({ page }) => {
+  await launchPanes(page, ["Claude Code", "Codex"]);
+  const id = await paneId(page, "Codex Builder");
+  await orchestratorSwitch(page, "Codex Builder").click();
+  await expectOrchestratorLook(page, "Codex Builder", true);
+  await expectOrchestratorLook(page, "Claude Builder", false);
+  expect(await orchestratorCalls(page)).toEqual([{ id, enabled: true }]);
+  // The frame takes the theme's Orchestrator color (once its transition ends).
+  await expect.poll(() => paneNamed(page, "Codex Builder").evaluate((pane) => {
+    const probe = document.createElement("i");
+    probe.style.color = "var(--orchestrator-line)";
+    pane.append(probe);
+    const expected = getComputedStyle(probe).color;
+    probe.remove();
+    return getComputedStyle(pane).borderTopColor === expected;
+  })).toBe(true);
+  // Collapsed to its title bar and maximized, the pane still shows it.
+  await page.getByRole("button", { name: "Minimize Codex Builder" }).click();
+  await expect(paneNamed(page, "Codex Builder")).toHaveClass(/\bcollapsed\b/);
+  await expectOrchestratorLook(page, "Codex Builder", true);
+  await page.getByRole("button", { name: "Maximize Codex Builder" }).click();
+  await expect(paneNamed(page, "Codex Builder")).toHaveClass(/\bmaximized\b/);
+  await expectOrchestratorLook(page, "Codex Builder", true);
+
+  await orchestratorSwitch(page, "Codex Builder").click();
+  await expectOrchestratorLook(page, "Codex Builder", false);
+  expect(await orchestratorCalls(page)).toEqual([{ id, enabled: true }, { id, enabled: false }]);
+});
+
+test("a session event with orchestrator on turns the switch on without a click", async ({ page }) => {
+  await launchPanes(page, ["Gemini"]);
+  const id = await paneId(page, "Gemini Builder");
+  await page.evaluate((paneId) => (window as any).appTest.emitSession(paneId, { orchestrator: true }), id);
+  await expectOrchestratorLook(page, "Gemini Builder", true);
+  await page.evaluate((paneId) => (window as any).appTest.emitSession(paneId, { orchestrator: false }), id);
+  await expectOrchestratorLook(page, "Gemini Builder", false);
+  expect(await orchestratorCalls(page)).toEqual([]);
+});
+
+test("the switch works from the keyboard and shows a focus ring", async ({ page }) => {
+  await launchPanes(page, ["Claude Code"]);
+  const id = await paneId(page, "Claude Builder");
+  const toggle = orchestratorSwitch(page, "Claude Builder");
+  await page.getByRole("button", { name: "Rename Claude Builder" }).focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toBeFocused();
+  const outline = await toggle.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { style: style.outlineStyle, width: parseFloat(style.outlineWidth) };
+  });
+  expect(outline.style).toBe("solid");
+  expect(outline.width).toBeGreaterThanOrEqual(2);
+  await page.keyboard.press("Space");
+  await expectOrchestratorLook(page, "Claude Builder", true);
+  await page.keyboard.press("Enter");
+  await expectOrchestratorLook(page, "Claude Builder", false);
+  expect(await orchestratorCalls(page)).toEqual([{ id, enabled: true }, { id, enabled: false }]);
+});
+
+test("a rejected request leaves the switch off and shows why", async ({ page }) => {
+  await launchPanes(page, ["Codex"]);
+  await page.evaluate(() => { (window as any).appTest.orchestrator.failWith = "The agent is still starting"; });
+  await orchestratorSwitch(page, "Codex Builder").click();
+  await expect(page.locator(".toast")).toHaveText("Could not turn on Orchestrator mode for Codex Builder: The agent is still starting");
+  await expectOrchestratorLook(page, "Codex Builder", false);
+  await expect(orchestratorSwitch(page, "Codex Builder")).toBeEnabled();
+});
+
+test("the switch waits for an answer, and a pane that is not running cannot change mode", async ({ page }) => {
+  await launchPanes(page, ["Claude Code"]);
+  const toggle = orchestratorSwitch(page, "Claude Builder");
+  await page.evaluate(() => { (window as any).appTest.orchestrator.hold = true; });
+  // A double-click while the request is out sends one request and does not maximize the pane.
+  await toggle.dblclick();
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(paneNamed(page, "Claude Builder")).not.toHaveClass(/\bmaximized\b/);
+  expect(await orchestratorCalls(page)).toHaveLength(1);
+  await page.evaluate(() => {
+    const { orchestrator } = (window as any).appTest;
+    orchestrator.hold = false;
+    orchestrator.release();
+  });
+  await expectOrchestratorLook(page, "Claude Builder", true);
+  await expect(toggle).toBeEnabled();
+
+  // Pressing on the switch and moving away does not drag the pane.
+  await launchMorePanes(page, ["Codex"]);
+  const before = await page.locator("[data-pane-id]").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")));
+  const box = await toggle.boundingBox();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box!.x + 400, box!.y + 40, { steps: 8 });
+  await expect(page.locator(".slotPane.dragging")).toHaveCount(0);
+  await page.mouse.up();
+  expect(await page.locator("[data-pane-id]").evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")))).toEqual(before);
+  expect(await orchestratorCalls(page)).toHaveLength(1);
+
+  const id = await paneId(page, "Claude Builder");
+  await page.evaluate((paneId) => (window as any).appTest.emitSession(paneId, { status: "exited", exitCode: 0 }), id);
+  await expect(toggle).toBeDisabled();
+});
+
+test("the sidebar marks a pane in Orchestrator mode", async ({ page }) => {
+  await launchPanes(page, ["Claude Code", "Gemini"]);
+  const panes = sidebar(page).getByRole("list", { name: "Panes in client-portal" });
+  await expect(panes.getByRole("button")).toHaveCount(2);
+  await expect(panes.locator(".orchestratorMark")).toHaveCount(0);
+  await orchestratorSwitch(page, "Gemini Builder").click();
+  const row = panes.getByRole("button", { name: "Gemini Builder (Orchestrator mode)" });
+  await expect(row).toBeVisible();
+  await expect(row.locator(".orchestratorMark")).toBeVisible();
+  await expect(panes.getByRole("button", { name: "Claude Builder", exact: true })).toBeVisible();
+  await expect(panes.locator(".orchestratorMark")).toHaveCount(1);
+});
+
+// Screenshots to look at, not compared (reports/ is not committed): one pane in Orchestrator mode among normal
+// ones while another pane is the active one, then that pane collapsed to its title bar and maximized.
+for (const theme of ["classic", "daylight"]) {
+  test(`screenshots: an Orchestrator pane among others in ${theme}`, async ({ page }) => {
+    const shots = "../reports/orchestrator-browser";
+    await page.evaluate((value) => localStorage.setItem("context-workspace:uiTheme", value), theme);
+    await page.reload();
+    await launchPanes(page, ["Claude Code", "Codex", "Gemini", "Shell"]);
+    await orchestratorSwitch(page, "Codex Builder").click();
+    await expectOrchestratorLook(page, "Codex Builder", true);
+    await paneNamed(page, "Claude Builder").locator(".paneTitle").click();
+    await expect(paneNamed(page, "Claude Builder")).toHaveClass(/\bactiveTerminalPane\b/);
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({ path: `${shots}/grid-${theme}.png`, animations: "disabled" });
+    await page.getByRole("button", { name: "Minimize Codex Builder" }).click();
+    await page.mouse.move(640, 790);
+    await page.screenshot({ path: `${shots}/collapsed-${theme}.png`, animations: "disabled" });
+    await page.getByRole("button", { name: "Maximize Codex Builder" }).click();
+    await expect(paneNamed(page, "Codex Builder")).toHaveClass(/\bmaximized\b/);
+    await page.mouse.move(640, 790);
+    await page.screenshot({ path: `${shots}/maximized-${theme}.png`, animations: "disabled" });
+  });
+}

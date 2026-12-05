@@ -3,7 +3,9 @@ import { FolderOpen, FolderPlus, LayoutGrid, Pencil, X, XCircle } from "lucide-r
 import type { EmbeddedTerminalSession, WorkspacePath } from "../electron";
 import type { SessionAttention, WorkspaceAttention } from "../workspace-attention";
 import { workspaceDisplayName, workspaceKey } from "../workspace-utils";
+import { orchestratorModeOn } from "../orchestrator-mode";
 import { AgentGlyph } from "./AgentGlyph";
+import { OrchestratorMark } from "./OrchestratorMark";
 import {
   runningSessionsByWorkspace,
   workspaceMenuAnchor,
@@ -127,17 +129,21 @@ export function WorkspaceSidebar({
                   {sessions.map((session) => {
                     const paneAttention = sessionAttention[session.id];
                     const state = paneAttention ? (paneAttention.kind === "action" ? "needs input" : "done") : null;
+                    const orchestrator = orchestratorModeOn(session);
+                    // The row's name carries the mark's meaning: the mark itself is decorative.
+                    const details = [orchestrator ? "Orchestrator mode" : null, state].filter(Boolean).join(", ");
                     return (
                       <li key={session.id}>
                         <button
                           type="button"
                           className="sidebarSession"
                           onClick={() => onSelectSession(session)}
-                          aria-label={state ? `${session.title} (${state})` : session.title}
-                          title={state ? `${session.title}: ${state}` : `Show ${session.title}`}
+                          aria-label={details ? `${session.title} (${details})` : session.title}
+                          title={state ? `${session.title}: ${details}` : `Show ${session.title}${orchestrator ? " (Orchestrator mode)" : ""}`}
                         >
                           <AgentGlyph kind={session.kind} size="small" />
                           <span className="sidebarSessionTitle">{session.title}</span>
+                          {orchestrator && <OrchestratorMark decorative />}
                           {paneAttention && <i className={`sidebarSessionAttention ${paneAttention.kind}`} aria-hidden="true" />}
                         </button>
                       </li>
