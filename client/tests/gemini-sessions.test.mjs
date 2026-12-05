@@ -17,6 +17,7 @@ import {
   geminiWorkspacePaths,
   parseGeminiHistoryLines,
   readGeminiFirstMessages,
+  readGeminiFirstSteps,
   readGeminiSummaries,
   runGeminiDiscovery,
   selectGeminiConversation,
@@ -43,9 +44,10 @@ function pane(id, overrides = {}) {
   return { id, workspace: HERE, running: true, bound: false, spawnedAtMs: 0, launchPrompt: null, submitsMs: [], ...overrides };
 }
 
-// A conversation in the pane's folder; firstMessage null while agy's index has not stored its text.
+// A conversation in the pane's folder. Its first message as agy's conversation database holds it (the text
+// somewhere inside its first step); null while it cannot be read.
 function here(id, createdMs, firstMessage = null) {
-  return { id, createdMs, inWorkspace: true, firstMessage };
+  return { id, createdMs, inWorkspace: true, firstMessage: typeof firstMessage === "string" ? { text: `\u0012\u0088${firstMessage}\u001a`, within: true } : firstMessage };
 }
 
 // The launch prompt Athena writes for a task pane (agent-context.ts), as a grid of panes would get it.
@@ -132,11 +134,16 @@ test("a first message damaged on its way to agy still matches its prompt", () =>
   ].join("\n");
   // Windows PowerShell 5.1 hands agy the UTF-8 file decoded as ANSI and escapes quotes; extra turns may follow.
   const damaged = 'Ôªø# Athena Task\r\n\r\nWorkspace: C:\\\\Users\\\\dev\r\nAgent: Gemini\r\nTask: Responde solo con el resultado de 20+23, sin nada mÃ¡s. Usa \\"comillas\\".\r\n\r\n43';
-  assert.equal(geminiLaunchPromptMatches(prompt, damaged), true);
-  assert.equal(geminiLaunchPromptMatches(prompt, damaged.replace("20+23", "20+24")), false);
-  // The stored text must start with the prompt: a shorter one is not a match.
-  assert.equal(geminiLaunchPromptMatches(prompt, "# Athena Task"), false);
-  assert.equal(geminiLaunchPromptMatches("", "anything"), false);
+  // In the search index's chunk 0 the text starts with the first message...
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: damaged, within: false }), true);
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: damaged.replace("20+23", "20+24"), within: false }), false);
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: "# Athena Task", within: false }), false);
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: `xx${damaged}`, within: false }), false);
+  // ...in the conversation's first step it sits among format bytes.
+  const step = `\u0008\u000e b$conv-id\u009a\u0001\u00d3\u001f\u0012\u0088\n${damaged}\u001a\u0005read_file(C:/Users/dev)`;
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: step, within: true }), true);
+  assert.equal(geminiLaunchPromptMatches(prompt, { text: step.replace("20+23", "20+24"), within: true }), false);
+  assert.equal(geminiLaunchPromptMatches("", { text: "anything", within: true }), false);
 });
 
 test("an Enter sent to a pane right before a conversation starts makes it that pane's", () => {
@@ -354,20 +361,52 @@ test("a one-message conversation typed into the pane is found from its id-less f
   assert.equal((await geminiConversationIdForPane(home, { ...self, submitsMs: [] })).sessionId, null);
 });
 
-test("a grid of three task panes in one folder, from agy's index", needsSqlite, async (t) => {
+// conversations/<id>.db with agy's steps table; step 0 holds the first message among format bytes, as agy 1.5.25
+// writes it (protobuf-like bytes, the conversation's own id, the text, then more fields).
+function stepPayload(id, text) {
+  return Buffer.concat([
+    Buffer.from([0x08, 0x0e, 0x20, 0x03, 0x2a, 0xbd, 0x01, 0x0a, 0x0c]),
+    Buffer.from(`b$7a26d3f4-5a55-4fea-9ea8-df42804d32ce$db9fc5ca"$${id}`),
+    Buffer.from([0x9a, 0x01, 0xd3, 0x1f, 0x12, 0x88, 0x0a]),
+    Buffer.from(text, "utf8"),
+    Buffer.from([0x1a, 0x05, 0xff, 0x00, 0x7f, 0x22]),
+    Buffer.from("read_file(C:/Users/dev)write_file(/)"),
+  ]);
+}
+
+async function addConversationWithStep(home, id, payload, { stepsTable = true } = {}) {
+  const database = new sqlite.DatabaseSync(path.join(home, "conversations", `${id}.db`));
+  if (stepsTable) {
+    database.exec("create table steps (idx integer, step_type integer, step_format integer, step_payload blob)");
+    database.prepare("insert into steps values (0, 14, 0, ?)").run(payload);
+    database.prepare("insert into steps values (1, 15, 0, ?)").run(Buffer.from("the answer"));
+  } else {
+    database.exec("create table trajectory_meta (id text)");
+  }
+  database.close();
+  return effectiveCreationMs(await fs.stat(path.join(home, "conversations", `${id}.db`)));
+}
+
+// What Windows PowerShell 5.1 hands agy today: the UTF-8 prompt file decoded as ANSI, with quotes escaped.
+function damagedByPowerShell(text) {
+  return Buffer.from(text, "utf8").toString("latin1").replaceAll('"', '\\"').replaceAll("\n", "\r\n");
+}
+
+test("a grid of three task panes in one folder, from each conversation's own database", needsSqlite, async (t) => {
   const home = await cliHome(t);
   const workspace = path.join(home, "project");
   const opened = Date.now() - 3_000;
-  const prompts = ["Builder", "Reviewer", "Scout"].map((title, index) => taskPrompt(`Gemini ${title}`, `Part ${index + 1}`));
+  const prompts = ["Builder", "Reviewer", "Scout"].map((title, index) => taskPrompt(`Gemini ${title}`, `Part ${index + 1} of "the plan", más rápido`));
   const grid = prompts.map((launchPrompt, index) => pane(`p${index}`, { workspace, spawnedAtMs: opened + index * 750, launchPrompt }));
+  // agy indexed the folders but, as it really does at first, stored no text in conversations_fts.
   const database = summariesDb(home);
-  // Created in another order than the panes opened.
+  // Created in another order than the panes opened, with the text damaged on its way to agy.
   for (const [id, index] of [["conv-scout", 2], ["conv-builder", 0], ["conv-reviewer", 1]]) {
-    await addConversation(home, id);
+    await addConversationWithStep(home, id, stepPayload(id, damagedByPowerShell(prompts[index])));
     addSummary(database, id, [workspace]);
-    addFirstMessage(database, id, prompts[index]);
   }
   database.close();
+  assert.deepEqual(await readGeminiFirstMessages(home, ["conv-scout", "conv-builder", "conv-reviewer"]), new Map());
 
   const expected = ["conv-builder", "conv-reviewer", "conv-scout"];
   for (const [index, self] of grid.entries()) {
@@ -376,7 +415,84 @@ test("a grid of three task panes in one folder, from agy's index", needsSqlite, 
   }
 });
 
-test("first messages come from conversations_fts, or its content table when that is all there is", needsSqlite, async (t) => {
+test("a first step is read only when it names its own conversation", needsSqlite, async (t) => {
+  const home = await cliHome(t);
+  await addConversationWithStep(home, "conv-legible", stepPayload("conv-legible", "hello"));
+  // agy changed its format, or compressed it: the bytes no longer name the conversation.
+  await addConversationWithStep(home, "conv-opaque", Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58, 0x61, 0x00, 0x01, 0x02]));
+  await addConversationWithStep(home, "conv-no-steps", null, { stepsTable: false });
+  await addConversation(home, "conv-not-sqlite");
+
+  const steps = await readGeminiFirstSteps(home, ["conv-legible", "conv-opaque", "conv-no-steps", "conv-not-sqlite", "conv-missing"]);
+  assert.deepEqual([...steps.keys()], ["conv-legible"]);
+  assert.match(steps.get("conv-legible"), /hello/);
+});
+
+test("an opaque first step leaves the conversation undecided, never someone else's", needsSqlite, async (t) => {
+  const home = await cliHome(t);
+  const workspace = path.join(home, "project");
+  const tasked = livePane(workspace, { id: "tasked", launchPrompt: taskPrompt("Gemini", "Review") });
+  const createdMs = await addConversationWithStep(home, "conv", Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58]));
+  const typed = livePane(workspace, { id: "typed", submitsMs: [createdMs - 10] });
+  const database = summariesDb(home);
+  addSummary(database, "conv", [workspace]);
+  database.close();
+
+  // The typed pane's Enter came right before it, but the tasked pane may have started it: nobody takes it.
+  assert.deepEqual(await geminiConversationIdForPane(home, typed, [tasked]), { sessionId: null, unresolved: true });
+  assert.deepEqual(await geminiConversationIdForPane(home, tasked, [typed]), { sessionId: null, unresolved: true });
+});
+
+test("a legible first step without the task leaves the decision to the Enter", needsSqlite, async (t) => {
+  const home = await cliHome(t);
+  const workspace = path.join(home, "project");
+  const tasked = livePane(workspace, { id: "tasked", launchPrompt: taskPrompt("Gemini", "Review") });
+  const createdMs = await addConversationWithStep(home, "conv-typed", stepPayload("conv-typed", "fix the flaky test"));
+  const typed = livePane(workspace, { id: "typed", submitsMs: [createdMs - 10] });
+  const database = summariesDb(home);
+  addSummary(database, "conv-typed", [workspace]);
+  database.close();
+
+  assert.deepEqual(await geminiConversationIdForPane(home, typed, [tasked]), { sessionId: "conv-typed", unresolved: false });
+  assert.deepEqual(await geminiConversationIdForPane(home, tasked, [typed]), { sessionId: null, unresolved: false });
+});
+
+test("a conversation database agy holds locked is read again on the next check", needsSqlite, async (t) => {
+  const home = await cliHome(t);
+  const workspace = path.join(home, "project");
+  const launchPrompt = taskPrompt("Gemini", "Review");
+  await addConversationWithStep(home, "conv-task", stepPayload("conv-task", launchPrompt));
+  const index = summariesDb(home);
+  addSummary(index, "conv-task", [workspace]);
+  index.close();
+  const watcher = new GeminiConversationWatcher(home);
+  const self = livePane(workspace, { launchPrompt });
+
+  const conversation = new sqlite.DatabaseSync(path.join(home, "conversations", "conv-task.db"));
+  conversation.exec("begin exclusive");
+  try {
+    assert.equal(await watcher.poll(self), null);
+  } finally {
+    conversation.exec("rollback");
+    conversation.close();
+  }
+  assert.equal(await watcher.poll(self), "conv-task");
+});
+
+test("without a readable first step, agy's search index is the fallback", needsSqlite, async (t) => {
+  const home = await cliHome(t);
+  const workspace = path.join(home, "project");
+  const launchPrompt = taskPrompt("Gemini", "Review");
+  await addConversationWithStep(home, "conv-task", null, { stepsTable: false });
+  const database = summariesDb(home);
+  addSummary(database, "conv-task", [workspace]);
+  addFirstMessage(database, "conv-task", damagedByPowerShell(launchPrompt));
+  database.close();
+
+  assert.deepEqual(await geminiConversationIdForPane(home, livePane(workspace, { launchPrompt })), { sessionId: "conv-task", unresolved: false });
+});
+
+test("first messages in the search index come from conversations_fts, or its content table", needsSqlite, async (t) => {
   const home = await cliHome(t);
   const database = summariesDb(home, { textTable: "conversations_fts_content" });
   addFirstMessage(database, "conv-a", "first message", { textTable: "conversations_fts_content" });
@@ -390,21 +506,19 @@ test("first messages come from conversations_fts, or its content table when that
   assert.deepEqual(await readGeminiFirstMessages(other, ["conv-b"]), new Map([["conv-b", "from fts"]]));
 });
 
-test("an index without the text tables leaves a task pane pending, without failing", needsSqlite, async (t) => {
+test("with no readable first step and no index text, a task pane stays pending, without failing", needsSqlite, async (t) => {
   const home = await cliHome(t);
   const workspace = path.join(home, "project");
   const launchPrompt = taskPrompt("Gemini", "Review");
-  const self = livePane(workspace, { launchPrompt });
   await addConversation(home, "conv");
   const database = summariesDb(home, { textTable: null });
   addSummary(database, "conv", [workspace]);
   database.close();
 
-  assert.deepEqual(await readGeminiFirstMessages(home, ["conv"]), new Map());
-  assert.deepEqual(await geminiConversationIdForPane(home, self), { sessionId: null, unresolved: true });
+  assert.deepEqual(await geminiConversationIdForPane(home, livePane(workspace, { launchPrompt })), { sessionId: null, unresolved: true });
 });
 
-test("a task pane takes its conversation once agy stores the row and its text", needsSqlite, async (t) => {
+test("a task pane takes its conversation once agy indexes its folder", needsSqlite, async (t) => {
   const home = await cliHome(t);
   const workspace = path.join(home, "project");
   const launchPrompt = taskPrompt("Gemini", "Review");
@@ -413,13 +527,10 @@ test("a task pane takes its conversation once agy stores the row and its text", 
   const self = livePane(workspace, { launchPrompt });
 
   // --prompt-interactive leaves no line in history.jsonl: until agy indexes the conversation, nothing places it.
-  await addConversation(home, "conv-task");
+  await addConversationWithStep(home, "conv-task", stepPayload("conv-task", launchPrompt));
   assert.equal(await watcher.poll(self), null);
   await delay(20);
   addSummary(database, "conv-task", [workspace]);
-  assert.equal(await watcher.poll(self), null, "the row is there but not its text yet");
-  await delay(20);
-  addFirstMessage(database, "conv-task", launchPrompt);
   database.close();
   assert.equal(await watcher.poll(self), "conv-task");
 });
