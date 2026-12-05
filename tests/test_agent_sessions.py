@@ -1028,6 +1028,40 @@ def _gemini_index(home: Path, rows: list[tuple[str, str, list[str], str]]) -> Pa
     return cli_home
 
 
+def test_gemini_sqlite_uri_preserves_profile_name(tmp_path: Path) -> None:
+    home = tmp_path / "home#Peña%20"
+    workspace = tmp_path / "project"
+    index = _gemini_index(home, [("s1", "Title", [workspace.as_uri()], "2026-01-02")])
+    (index / "conversations" / "s1.db").touch()
+    sessions = list_native_agent_sessions(workspace, home_dir=home, provider="gemini")
+    assert [session.id for session in sessions] == ["s1"]
+    assert not (tmp_path / "home").exists()
+
+
+def test_invalid_gemini_uri_preserves_other_folders_rows_and_providers(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "project"
+    uri = workspace.as_uri()
+    index = _gemini_index(home, [
+        ("first", "First", [uri], "2026-01-03"),
+        ("broken", "Broken", ["file://[incomplete"], "2026-01-02"),
+        ("last", "Last", ["file://[incomplete", uri], "2026-01-01"),
+    ])
+    for session_id in ("first", "broken", "last"):
+        (index / "conversations" / f"{session_id}.db").touch()
+    (home / ".hermes").mkdir()
+    rollout = home / ".codex" / "sessions" / "rollout-codex-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": "codex-1", "cwd": str(workspace)}}), encoding="utf-8")
+    listed = list_native_agent_sessions(workspace, home_dir=home)
+    assert {(s.provider, s.id) for s in listed} == {("gemini", "first"), ("gemini", "last"), ("codex", "codex-1")}
+
+
+def test_gemini_localhost_workspace_is_local(tmp_path: Path) -> None:
+    uri = tmp_path.as_uri().replace("file:///", "file://LOCALHOST/", 1)
+    assert agent_sessions._gemini_workspace_paths(json.dumps([uri])) == [str(tmp_path)]
+
+
 def test_lists_gemini_conversations_from_agy_index(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "project"
