@@ -15,6 +15,24 @@ const NVM_INCOMPATIBLE_NPM_ENV = [
   "NPM_CONFIG_GLOBALCONFIG",
 ];
 
+// A Claude Code session exports its own identity to every process it starts. When Athena itself is started from
+// such a shell (an agent running `npm run dev`), a Claude pane that inherits it runs as a child of that session: it
+// keeps no transcript, so it cannot be resumed, and it takes the parent's effort. The user's own Claude settings
+// (CLAUDE_CONFIG_DIR, CLAUDE_CODE_USE_BEDROCK and the like) are not session state and stay.
+const INHERITED_CLAUDE_SESSION_ENV = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_CHILD_NOTES_DIR",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_EFFORT",
+  "CLAUDE_PID",
+];
+
 // npm's machine-wide global prefix, as `npm prefix -g` reports it outside Athena: where `npm install -g` puts agent
 // CLIs, and so where the user's own terminals find them. Athena never keeps a private prefix of its own: agents
 // installed or updated inside Athena and outside it must be the same copies. undefined until resolved at startup.
@@ -58,6 +76,9 @@ export function sanitizedTerminalEnv(
   const env: NodeJS.ProcessEnv = { ...source };
   removeInheritedVirtualEnvironment(env);
   for (const key of NVM_INCOMPATIBLE_NPM_ENV) {
+    delete env[key];
+  }
+  for (const key of INHERITED_CLAUDE_SESSION_ENV) {
     delete env[key];
   }
   // The machine-wide npm bin goes last, and only when it exists and is missing: the user's own PATH order decides
