@@ -94,7 +94,7 @@ import {
   type TerminalStreamAttachSnapshot,
   type TerminalStreamDelivery,
 } from "./terminal-output-stream.js";
-import { agentConfig, terminalLaunch } from "./terminal-launch.js";
+import { agentConfig, classifyAgentProcess, terminalLaunch } from "./terminal-launch.js";
 import { AGENT_CLIS, isAgentCliKind, resolveAgentSetupLaunch, type AgentCliKind, type AgentSetupAction } from "./agent-cli.js";
 import { buildSessionClosure } from "./closed-sessions.js";
 import {
@@ -738,17 +738,6 @@ async function listPsProcesses(): Promise<ProcessInfo[]> {
   } catch {
     return [];
   }
-}
-
-function classifyAgentProcess(command: string): EmbeddedTerminalKind | null {
-  const lower = command.toLowerCase();
-  if (/\bclaude(\s|$)/.test(lower) || lower.includes("/claude ")) return "claude";
-  if (/\bcodex(\s|$)/.test(lower) || lower.includes("/codex ")) return "codex";
-  if (/\bgrok(\s|$)/.test(lower) || lower.includes("/grok ")) return "grok";
-  if (/\bagy(\s|$)/.test(lower) || lower.includes("/agy ")) return "gemini";
-  if (/\bopencode(\s|$)/.test(lower) || lower.includes("/opencode ")) return "opencode";
-  if (/\bhermes(\s|$)/.test(lower) || lower.includes("/hermes") || lower.includes("hermes_cli")) return "hermes";
-  return null;
 }
 
 function findManagedOwner(

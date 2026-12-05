@@ -9,11 +9,10 @@
 // `quoteShell`/`quotePowerShell`, and prompt-file contents are inlined via
 // double-quoted `"$(cat ...)"` command substitution. Bash does not re-evaluate
 // command-substitution output, so prompt contents cannot inject commands, and
-// PowerShell receives prompts as splatted array elements rather than via string
-// interpolation.
+// the PowerShell launch builds an argument array from the UTF-8 prompt file.
 
 import type { AgentMcpLaunch } from "./agent-mcp.js";
-import { missingAgentMessage } from "./agent-cli.js";
+import { AGENT_CLIS, missingAgentMessage } from "./agent-cli.js";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import {
   defaultShell,
@@ -50,21 +49,84 @@ function codexMcpBashArgs(mcp?: AgentMcpLaunch | null): string {
   return overrides.map((override) => ` -c ${quoteShell(override)}`).join("");
 }
 
-// PowerShell: render Codex's MCP overrides as the inside of an `@(...)` array,
-// e.g. `'-c', '<override>'`. Empty string yields `@()`.
-function codexMcpPowerShellArray(
-  mcp?: AgentMcpLaunch | null,
-  powerShellExecutable: "pwsh.exe" | "powershell.exe" = preferredWindowsPowerShell(),
-): string {
-  const overrides = mcp?.codexConfigArgs;
-  if (!overrides || overrides.length === 0) return "";
-  // Windows PowerShell 5.1 loses embedded quotes while forwarding arguments
-  // through npm's .ps1 shim to a native executable. PowerShell 7 preserves
-  // them, so only pre-escape the legacy path.
-  const escapeNativeQuotes = powerShellExecutable.toLowerCase() === "powershell.exe";
-  return overrides
-    .flatMap((override) => ["'-c'", quotePowerShell(escapeNativeQuotes ? override.replaceAll('"', '\\"') : override)])
-    .join(", ");
+type WindowsPowerShell = "pwsh.exe" | "powershell.exe";
+
+// npm generates both .ps1 and .cmd shims. Follow the installed package's bin
+// entry so that neither PowerShell 5.1 nor cmd.exe reinterprets its arguments.
+function resolveNpmBinary(kind: EmbeddedTerminalKind): string {
+  if (kind === "shell") return "";
+  const pkg = AGENT_CLIS[kind].npmPackage;
+  if (!pkg) return "";
+  return String.raw`if ($target.Path -match '\.(?:ps1|cmd|bat)$') {
+    $prefix = Split-Path -LiteralPath $target.Path
+    $modules = if ((Split-Path -Leaf $prefix) -eq '.bin') { Split-Path -Parent $prefix } else { Join-Path $prefix 'node_modules' }
+    $manifestPath = Join-Path $modules ${quotePowerShell(`${pkg}/package.json`)}
+    if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and
+        [IO.File]::ReadAllText($target.Path).Replace('\', '/').Contains(${quotePowerShell(`/${pkg}/`)})) {
+      $bin = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).bin
+      $relative = if ($bin -is [string]) { $bin } else { $bin.${kind} }
+      if ($relative) {
+        $entry = Join-Path (Split-Path -LiteralPath $manifestPath) $relative
+        if (Test-Path -LiteralPath $entry -PathType Leaf) {
+          if ($entry -like '*.exe') {
+            $target = Get-Command -Name $entry -CommandType Application
+          } else {
+            $node = Join-Path $prefix 'node.exe'
+            if (!(Test-Path -LiteralPath $node -PathType Leaf)) { $node = 'node' }
+            $target = Get-Command -Name $node -CommandType Application | Select-Object -First 1
+            $agentArgs = @($entry) + $agentArgs
+          }
+        }
+      }
+    }
+  }`;
+}
+
+// Start the native CLI in the pane's console, with the pane's working directory
+// and streams. Modern .NET has ArgumentList; .NET Framework takes one Windows
+// command line. In that case double backslash runs before each literal or
+// closing quote and put one extra backslash before each literal quote.
+function invokePowerShellAgent(kind: EmbeddedTerminalKind, shell: WindowsPowerShell): string {
+  const legacy = String.raw`$quoted = foreach ($arg in $agentArgs) {
+    '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1') + '"'
+  }
+  $start.Arguments = $quoted -join ' '`;
+  return String.raw`& {
+    $target = Get-Command $agentCommand -ErrorAction Stop
+    if ($target -is [Management.Automation.AliasInfo]) { $target = $target.ResolvedCommand }
+    ${resolveNpmBinary(kind)}
+    if ($target.CommandType -ne 'Application') { & $target @agentArgs; return }
+    if ($target.Path -match '\.(cmd|bat)$') {
+      if (@($agentArgs -match '^$|[\x00-\x1f"&|<>^()%!]|\s.*\\\z').Count) {
+        throw 'This batch launcher cannot pass these arguments literally. Use the native agent or its npm installation.'
+      }
+      & $target @agentArgs
+      return
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $target.Path
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = [Console]::IsInputRedirected
+    $start.WorkingDirectory = (Get-Location).ProviderPath
+    ${shell === "powershell.exe" ? legacy : "foreach ($arg in $agentArgs) { $start.ArgumentList.Add($arg) }"}
+    $child = [Diagnostics.Process]::Start($start)
+    try { $child.WaitForExit(); $global:LASTEXITCODE = $child.ExitCode } finally { $child.Dispose() }
+  }`;
+}
+
+function codexMcpPowerShellArray(mcp?: AgentMcpLaunch | null): string {
+  return (mcp?.codexConfigArgs ?? []).flatMap(value => ["'-c'", quotePowerShell(value)]).join(", ");
+}
+
+export function classifyAgentProcess(command: string): EmbeddedTerminalKind | null {
+  const lower = command.toLowerCase();
+  if (/^(?:\S*[\\/])?agy(?:\.exe)?(?:\s|$)/.test(lower)) return "gemini";
+  if (/\bclaude(\s|$)/.test(lower) || lower.includes("/claude ")) return "claude";
+  if (/\bcodex(\s|$)/.test(lower) || lower.includes("/codex ")) return "codex";
+  if (/\bgrok(\s|$)/.test(lower) || lower.includes("/grok ")) return "grok";
+  if (/\bopencode(\s|$)/.test(lower) || lower.includes("/opencode ")) return "opencode";
+  if (/\bhermes(\s|$)/.test(lower) || lower.includes("/hermes") || lower.includes("hermes_cli")) return "hermes";
+  return null;
 }
 
 export function terminalLaunch(
@@ -81,13 +143,13 @@ export function terminalLaunch(
     if (kind === "hermes" && resumeSessionId) {
       return {
         command: shell,
-        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchHermesPowerShellCommand(cwd, resumeSessionId)],
+        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchHermesPowerShellCommand(cwd, resumeSessionId, shell)],
       };
     }
     if (kind === "hermes") {
       return {
         command: shell,
-        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchHermesPowerShellCommand(cwd)],
+        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchHermesPowerShellCommand(cwd, undefined, shell)],
       };
     }
     if (kind !== "shell" && resumeSessionId) {
@@ -148,7 +210,7 @@ export function launchCommand(
   ].join("; ");
 }
 
-export function launchHermesPowerShellCommand(cwd: string, resumeSessionId?: string): string {
+export function launchHermesPowerShellCommand(cwd: string, resumeSessionId?: string, shell: WindowsPowerShell = preferredWindowsPowerShell()): string {
   // Hermes now ships a native Windows build, so the embedded terminal launches
   // `hermes` directly from the workspace just like the other agents. The legacy
   // WSL bridge (`wsl.exe -e sh -lc 'cd ... && hermes'`) is no longer used.
@@ -161,7 +223,7 @@ export function launchHermesPowerShellCommand(cwd: string, resumeSessionId?: str
       : "Write-Host \"[Context Workspace] Hermes ready.\" -ForegroundColor Cyan",
     "$resolvedHermes = Get-Command hermes -ErrorAction SilentlyContinue",
     `if (-not $resolvedHermes) { Write-Host ${quotePowerShell(missingAgentMessage("hermes", "hermes", "win32"))} -ForegroundColor Red; return }`,
-    resumeSessionId ? "& hermes --resume $sessionId" : "& hermes",
+    resumeSessionId ? `$agentCommand = 'hermes'; $agentArgs = @('--resume', $sessionId); ${invokePowerShellAgent("hermes", shell)}` : "& hermes",
   ].filter(Boolean).join("; ");
 }
 
@@ -192,7 +254,7 @@ export function launchResumePowerShellCommand(
   cwd: string,
   resumeSessionId: string,
   mcp?: AgentMcpLaunch | null,
-  powerShellExecutable: "pwsh.exe" | "powershell.exe" = preferredWindowsPowerShell(),
+  powerShellExecutable: WindowsPowerShell = preferredWindowsPowerShell(),
 ): string {
   const agent = agentConfig(kind);
   return [
@@ -201,7 +263,7 @@ export function launchResumePowerShellCommand(
     `$agentCommand = ${quotePowerShell(agent.executable)}`,
     `$agentLabel = ${quotePowerShell(agent.label)}`,
     mcp?.configPath ? `$mcpConfigPath = ${quotePowerShell(mcp.configPath)}` : "",
-    kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp, powerShellExecutable)})` : "",
+    kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp)})` : "",
     "Set-Location -LiteralPath $workspace",
     "Write-Host \"[Context Workspace] Resuming $agentLabel session: $sessionId\" -ForegroundColor Cyan",
     "$resolvedAgent = Get-Command $agentCommand -ErrorAction SilentlyContinue",
@@ -209,6 +271,7 @@ export function launchResumePowerShellCommand(
     ...(kind === "opencode" ? [selectOpenCodeBaselinePowerShell()] : []),
     ...(kind === "claude" ? [repairClaudeBinaryPowerShell()] : []),
     agent.resumePowerShellCommand,
+    invokePowerShellAgent(kind, powerShellExecutable),
   ].filter(Boolean).join("; ");
 }
 
@@ -219,7 +282,7 @@ export function launchPowerShellCommand(
   mcp?: AgentMcpLaunch | null,
   newSessionId?: string | null,
   model?: string | null,
-  powerShellExecutable: "pwsh.exe" | "powershell.exe" = preferredWindowsPowerShell(),
+  powerShellExecutable: WindowsPowerShell = preferredWindowsPowerShell(),
 ): string {
   const agent = agentConfig(kind);
   return [
@@ -229,7 +292,7 @@ export function launchPowerShellCommand(
     `$agentCommand = ${quotePowerShell(agent.executable)}`,
     `$agentLabel = ${quotePowerShell(agent.label)}`,
     mcp?.configPath ? `$mcpConfigPath = ${quotePowerShell(mcp.configPath)}` : "",
-    kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp, powerShellExecutable)})` : "",
+    kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp)})` : "",
     // $modelArgs is spliced into every agent's argument array; @() when no model
     // was explicitly requested, so the agent CLI keeps its own default.
     model ? `$modelArgs = @('--model', ${quotePowerShell(model)})` : "$modelArgs = @()",
@@ -241,13 +304,9 @@ export function launchPowerShellCommand(
     `if (-not $resolvedAgent) { Write-Host ${quotePowerShell(missingAgentMessage(kind, agent.executable, "win32"))} -ForegroundColor Red; return }`,
     ...(kind === "opencode" ? [selectOpenCodeBaselinePowerShell()] : []),
     ...(kind === "claude" ? [repairClaudeBinaryPowerShell()] : []),
-    // Windows PowerShell 5.1 wraps space-containing native args in quotes but does NOT escape
-    // embedded double-quotes, so a multi-line prompt containing `"` (e.g. JSON examples) gets
-    // shattered into multiple argv tokens when agent launchers (codex.ps1 / claude npm shims)
-    // re-forward $args to node. Pre-escaping `"` as `\"` makes CommandLineToArgvW treat them as
-    // literal quotes inside a single argument. See agentConfig powerShellCommand.
-    promptPath ? "$prompt = (Get-Content -LiteralPath $promptPath -Raw).Replace('\"', '\\\"')" : "",
+    promptPath ? "$prompt = [string](Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8 -ErrorAction Stop)" : "",
     promptPath ? agent.powerShellCommand : agent.powerShellCommandWithoutPrompt,
+    invokePowerShellAgent(kind, powerShellExecutable),
   ].filter(Boolean).join("; ");
 }
 
@@ -261,9 +320,9 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "Gemini",
       executable: "agy",
-      powerShellCommand: "$agentArgs = $modelArgs + @('--prompt-interactive', $prompt); & $agentCommand @agentArgs",
-      powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs; & $agentCommand @agentArgs",
-      resumePowerShellCommand: "$agentArgs = @('--conversation', $sessionId); & $agentCommand @agentArgs",
+      powerShellCommand: "$agentArgs = $modelArgs + @('--prompt-interactive', $prompt)",
+      powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs",
+      resumePowerShellCommand: "$agentArgs = @('--conversation', $sessionId)",
       args: (_cwd, promptPath, _shell, _mcp, _newSessionId, model) => [
         model ? `--model ${quoteShell(model)}` : "",
         promptPath ? `--prompt-interactive "$(cat ${quoteShell(promptPath)})"` : "",
@@ -278,9 +337,9 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "Grok",
       executable: "grok",
-      powerShellCommand: "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim(); $agentArgs = $modelArgs + @('--cwd', $workspace, $agentPrompt); & $agentCommand @agentArgs",
-      powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @('--cwd', $workspace); & $agentCommand @agentArgs",
-      resumePowerShellCommand: "$agentArgs = @('--cwd', $workspace, '-r', $sessionId); & $agentCommand @agentArgs",
+      powerShellCommand: "$agentArgs = $modelArgs + @('--cwd', $workspace, $prompt)",
+      powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @('--cwd', $workspace)",
+      resumePowerShellCommand: "$agentArgs = @('--cwd', $workspace, '-r', $sessionId)",
       args: (cwd, promptPath, _shell, _mcp, _newSessionId, model) => {
         const base = promptPath
           ? `--cwd ${quoteShell(cwd)} "$(tr '\\r\\n' '  ' < ${quoteShell(promptPath)})"`
@@ -294,9 +353,9 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "OpenCode",
       executable: "opencode",
-      powerShellCommand: "$agentPrompt = (($prompt -replace '[\\r\\n]+', ' ') -replace '\\s{2,}', ' ').Trim(); $agentArgs = $modelArgs + @('--prompt', $agentPrompt, $workspace); & $agentCommand @agentArgs",
-      powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @($workspace); & $agentCommand @agentArgs",
-      resumePowerShellCommand: "$agentArgs = @('--session', $sessionId, $workspace); & $agentCommand @agentArgs",
+      powerShellCommand: "$agentArgs = $modelArgs + @('--prompt', $prompt, $workspace)",
+      powerShellCommandWithoutPrompt: "$agentArgs = $modelArgs + @($workspace)",
+      resumePowerShellCommand: "$agentArgs = @('--session', $sessionId, $workspace)",
       args: (cwd, promptPath, _shell, _mcp, _newSessionId, model) => {
         const base = promptPath ? `--prompt "$(tr '\\r\\n' '  ' < ${quoteShell(promptPath)})" ${quoteShell(cwd)}` : quoteShell(cwd);
         return `${modelBashArg(model)} ${base}`.trim();
@@ -311,9 +370,9 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     return {
       label: "Claude Code",
       executable: "claude",
-      powerShellCommand: "$agentArgs = @() + $modelArgs; if ($newSessionId) { $agentArgs += @('--session-id', $newSessionId) }; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath, '--') }; $agentArgs += $prompt; & $agentCommand @agentArgs",
-      powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs; if ($newSessionId) { $agentArgs += @('--session-id', $newSessionId) }; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; & $agentCommand @agentArgs",
-      resumePowerShellCommand: "$agentArgs = @(); if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId); & $agentCommand @agentArgs",
+      powerShellCommand: "$agentArgs = @() + $modelArgs; if ($newSessionId) { $agentArgs += @('--session-id', $newSessionId) }; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath, '--') }; $agentArgs += $prompt",
+      powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs; if ($newSessionId) { $agentArgs += @('--session-id', $newSessionId) }; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }",
+      resumePowerShellCommand: "$agentArgs = @(); if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId)",
       args: (_cwd, promptPath, _shell, mcp, newSessionId, model) => [
         model ? `--model ${quoteShell(model)}` : "",
         newSessionId ? `--session-id ${quoteShell(newSessionId)}` : "",
@@ -334,9 +393,9 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     executable: "codex",
     // $mcpConfigArgs is defined by the PowerShell launch builders ('-c <override>'
     // pairs, or @() when MCP is not wired) and spliced into the argument array.
-    powerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + $modelArgs + @('--cd', $workspace, '--', $prompt); & $agentCommand @agentArgs",
-    powerShellCommandWithoutPrompt: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + $modelArgs + @('--cd', $workspace); & $agentCommand @agentArgs",
-    resumePowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume', '--cd', $workspace, $sessionId); & $agentCommand @agentArgs",
+    powerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + $modelArgs + @('--cd', $workspace, '--', $prompt)",
+    powerShellCommandWithoutPrompt: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + $modelArgs + @('--cd', $workspace)",
+    resumePowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume', '--cd', $workspace, $sessionId)",
     args: (cwd, promptPath, _shell, mcp, _newSessionId, model) => {
       const base = `-c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)}${modelBashArg(model)} --cd ${quoteShell(cwd)}`;
       return promptPath ? `${base} -- "$(cat ${quoteShell(promptPath)})"` : base;
