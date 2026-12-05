@@ -49,16 +49,6 @@ function removeStorageValue(key: string): void {
   void desktop.removePreference(key).catch(() => undefined);
 }
 
-export function parseStoredWorkspace(value: string | null): string | null {
-  if (!value) return null;
-  try {
-    const parsed = JSON.parse(value) as Partial<WorkspacePath>;
-    return parsed.nativePath || null;
-  } catch {
-    return value;
-  }
-}
-
 export function writeStoredWorkspace(workspacePath: WorkspacePath | null): void {
   if (workspacePath?.nativePath.trim()) writeStorageValue(workspaceStorageKey, JSON.stringify(workspacePath));
   else removeStorageValue(workspaceStorageKey);

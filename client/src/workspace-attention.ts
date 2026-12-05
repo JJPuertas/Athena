@@ -55,7 +55,7 @@ export function clearSessionAttention(current: SessionAttention, workspaceKey: s
   return remaining.length === Object.keys(current).length ? current : Object.fromEntries(remaining);
 }
 
-// "all": needs input and finished; "action": needs input only; "off": workspace tab badges only.
+// "all": needs input and finished; "action": needs input only; "off": sidebar badges only.
 export type NotificationLevel = "all" | "action" | "off";
 export type AttentionSoundStyle = "chime" | "soft" | "digital" | "none";
 
