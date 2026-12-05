@@ -54,6 +54,9 @@ import {
   claudeProjectPathCandidates,
   codexSessionIdForWorkspace,
   effectiveCreationMs,
+  geminiCliHome,
+  geminiConversationExists,
+  geminiConversationIdForWorkspace,
   hasMissingSavedRestoreIdentity,
   openCodeDatabaseCandidates,
   openCodeSessionExists,
@@ -530,6 +533,10 @@ async function resolveRestoreResumeSessionId(entry: RestorableTerminal): Promise
     // the pane, so restore confirms the id is still in the session store.
     return (await openCodeSessionExists(openCodeDatabaseCandidates(), savedSessionId)) ? savedSessionId : null;
   }
+  if (savedSessionId && entry.kind === "gemini") {
+    // `agy --conversation` on a cleaned-up conversation would strand the pane.
+    return (await geminiConversationExists(geminiCliHome(), savedSessionId)) ? savedSessionId : null;
+  }
   if (savedSessionId) return savedSessionId;
 
   const startedAtMs = Date.parse(entry.createdAt);
@@ -538,6 +545,10 @@ async function resolveRestoreResumeSessionId(entry: RestorableTerminal): Promise
   // id; recover it from the provider's session store by creation time.
   if (isOpenCodeKind(entry.kind)) {
     return openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
+  }
+  if (entry.kind === "gemini") {
+    // Also covers a pane closed before its first prompt reached agy's history.
+    return geminiConversationIdForWorkspace(geminiCliHome(), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
   }
   if (entry.kind !== "codex") return null;
   return codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), entry.workspace, spawnedAtMs, attachedProviderSessionIds(entry.id));
@@ -1731,7 +1742,29 @@ function maybeDiscoverProviderSessionId(terminalId: string, workspace: string, c
   if (entry.session.kind === "claude") void discoverClaudeSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "codex") void discoverCodexSessionId(terminalId, workspace, createdAt);
   else if (entry.session.kind === "grok") void discoverGrokSessionId(terminalId, workspace, createdAt);
+  else if (entry.session.kind === "gemini") void discoverGeminiSessionId(terminalId, workspace, createdAt);
   else if (isOpenCodeKind(entry.session.kind)) void discoverOpenCodeSessionId(terminalId, workspace, createdAt);
+}
+
+// agy cannot be given a conversation id at launch and only writes one to its
+// history once a prompt is sent, so a Gemini pane finds its conversation there.
+// Ids already bound to other live panes are excluded, as for the other agents.
+async function discoverGeminiSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
+  const startedAtMs = Date.parse(createdAt);
+  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+
+  for (let attempt = 0; ; attempt += 1) {
+    const entry = terminals.get(terminalId);
+    if (!entry || entry.session.kind !== "gemini" || entry.session.providerSessionId || entry.session.status !== "running") return;
+    const sessionId = await geminiConversationIdForWorkspace(geminiCliHome(), workspace, spawnedAtMs, attachedProviderSessionIds(terminalId));
+    if (sessionId) {
+      attachProviderSessionId(terminalId, sessionId);
+      return;
+    }
+    const waitMs = sessionDiscoveryDelayMs(attempt);
+    if (waitMs == null) return;
+    await delay(waitMs);
+  }
 }
 
 // Grok writes one directory per session under ~/.grok/sessions/<urlencoded-cwd>/<id>,
@@ -1948,7 +1981,7 @@ function isOpenCodeKind(kind: EmbeddedTerminalKind): boolean {
 }
 
 function isSessionDiscoveryKind(kind: EmbeddedTerminalKind): boolean {
-  return kind === "claude" || kind === "codex" || kind === "grok" || isOpenCodeKind(kind);
+  return kind === "claude" || kind === "codex" || kind === "grok" || kind === "gemini" || isOpenCodeKind(kind);
 }
 
 function emit(channel: string, payload: unknown): void {

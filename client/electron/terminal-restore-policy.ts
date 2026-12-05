@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
+import { normalizeComparablePath } from "./platform.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
@@ -274,6 +275,87 @@ export async function openCodeSessionExists(dbPaths: string[], sessionId: string
   return sawQueryFailure;
 }
 
+// The Antigravity CLI (agy) behind Gemini keeps its state in
+// ~/.gemini/antigravity-cli: one database per conversation in conversations/
+// (format undocumented, never read here) and history.jsonl, one line per
+// prompt sent: {display, timestamp (ms), workspace, conversationId?, type?}.
+// agy cannot be told a conversation id up front, so a new pane finds its own
+// in that history. The file grows without bound; only its tail is read.
+export const GEMINI_HISTORY_TAIL_BYTES = 1024 * 1024;
+
+export function geminiCliHome(homeDir = os.homedir()): string {
+  return path.join(homeDir, ".gemini", "antigravity-cli");
+}
+
+export type GeminiHistoryEntry = {
+  conversationId: string | null;
+  workspace: string | null;
+  timestampMs: number;
+  display: string | null;
+  slashCommand: boolean;
+};
+
+export function parseGeminiHistoryLines(lines: readonly string[]): GeminiHistoryEntry[] {
+  const entries: GeminiHistoryEntry[] = [];
+  for (const line of lines) {
+    const entry = parseJsonObject(line);
+    const timestampMs = entry?.timestamp;
+    if (!entry || typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) continue;
+    entries.push({
+      conversationId: stringProperty(entry, "conversationId"),
+      workspace: stringProperty(entry, "workspace"),
+      timestampMs,
+      display: typeof entry.display === "string" ? entry.display : null,
+      slashCommand: entry.type === "slash_command",
+    });
+  }
+  return entries;
+}
+
+/**
+ * A pane's conversation is the one whose first prompt from the pane's folder
+ * came after the pane started. Prompts agy logged without a conversation id
+ * (it sometimes leaves it off the first one) cannot be attributed and are
+ * skipped. Returns null while no such conversation exists, and also when the
+ * tail read does not reach back past the spawn: a conversation's first line in
+ * the tail is then not necessarily its first line.
+ */
+export async function geminiConversationIdForWorkspace(
+  cliHome: string,
+  workspace: string,
+  spawnedAtMs: number,
+  excludeSessionIds?: ReadonlySet<string>,
+): Promise<string | null> {
+  let tail: TrailingLines;
+  try {
+    tail = await readTrailingLines(path.join(cliHome, "history.jsonl"), GEMINI_HISTORY_TAIL_BYTES);
+  } catch {
+    return null;
+  }
+  const entries = parseGeminiHistoryLines(tail.lines);
+  const sinceMs = spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
+  if (!tail.fromStart && !entries.some((entry) => entry.timestampMs < sinceMs)) return null;
+  const target = normalizeComparablePath(workspace);
+  const firstPromptMs = new Map<string, number>();
+  for (const entry of entries) {
+    if (!entry.conversationId || !entry.workspace || normalizeComparablePath(entry.workspace) !== target) continue;
+    const known = firstPromptMs.get(entry.conversationId);
+    if (known === undefined || entry.timestampMs < known) firstPromptMs.set(entry.conversationId, entry.timestampMs);
+  }
+  const candidates = Array.from(firstPromptMs, ([id, createdMs]): SessionFileCandidate => ({ id, createdMs }));
+  return selectDiscoveredSessionId(candidates, spawnedAtMs, excludeSessionIds);
+}
+
+/** agy deletes a conversation's database when the conversation is cleaned up; resuming it would then fail. */
+export async function geminiConversationExists(cliHome: string, conversationId: string): Promise<boolean> {
+  if (!conversationId || path.basename(conversationId) !== conversationId || conversationId.includes("..")) return false;
+  try {
+    return (await fs.promises.stat(path.join(cliHome, "conversations", `${conversationId}.db`))).isFile();
+  } catch {
+    return false;
+  }
+}
+
 // Mirror Claude Code's own cwd -> ~/.claude/projects/<dir> encoding exactly:
 // every non-alphanumeric character maps one-to-one to "-". So a drive-letter
 // colon plus separator becomes a double dash ("C:\\Users" -> "C--Users"), a
@@ -406,6 +488,37 @@ export async function readLeadingLines(filePath: string, options: LeadingLinesOp
     }
     push(buffer.toString("utf8", parsedUpTo, total), false);
     return { lines: lines.slice(0, maxLines), bytesRead: total };
+  } finally {
+    await handle.close();
+  }
+}
+
+export type TrailingLines = { lines: string[]; fromStart: boolean; bytesRead: number };
+
+/**
+ * The complete lines in the last `maxBytes` of a file, for logs that only
+ * grow. A line cut by the start of the window is dropped (one byte before the
+ * window is read to tell), so a UTF-8 sequence is never split; an
+ * unterminated last line is kept, as readLeadingLines keeps one at EOF.
+ * Empty lines are dropped. `fromStart` says whether the whole file was read.
+ */
+export async function readTrailingLines(filePath: string, maxBytes: number): Promise<TrailingLines> {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    const { size } = await handle.stat();
+    const windowBytes = Math.max(0, Math.min(size, Math.floor(maxBytes)));
+    const fromStart = windowBytes === size;
+    const readFrom = fromStart ? 0 : size - windowBytes - 1;
+    const buffer = Buffer.allocUnsafe(size - readFrom);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, readFrom + total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    const firstLineStart = fromStart ? 0 : buffer.indexOf(0x0a) + 1;
+    const text = firstLineStart > 0 || fromStart ? buffer.toString("utf8", firstLineStart, total) : "";
+    return { lines: text.split(/\r?\n/).filter(Boolean), fromStart, bytesRead: total };
   } finally {
     await handle.close();
   }
