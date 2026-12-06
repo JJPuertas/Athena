@@ -56,25 +56,41 @@ export function isOrchestratorRepliesPath(value: unknown): value is string {
 // file it writes waits for the user's approval, and its reply would never reach the orchestrator on its own.
 // Codex and Gemini write theirs under the approval settings the user gave them. The rule goes first, and only with
 // an effort after it, because --allowedTools takes every value up to the next flag.
-function launchSettingPairs(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null): Array<[string, string]> {
+// An orchestrator worker (a launch with a replies folder) also opens trusting `cwd`: see sessionTrustPairs.
+function launchSettingPairs(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null, cwd?: string | null): Array<[string, string]> {
   const pairs: Array<[string, string]> = model ? [["--model", model]] : [];
   if (!effort) return pairs;
-  if (kind === "claude" && isOrchestratorRepliesPath(repliesPath)) pairs.unshift(["--allowedTools", `Edit(${repliesPath}/**)`]);
-  if (kind === "claude" || kind === "gemini") return [...pairs, ["--effort", effort]];
+  const worker = isOrchestratorRepliesPath(repliesPath);
+  if (kind === "claude" && worker) pairs.unshift(["--allowedTools", `Edit(${repliesPath}/**)`]);
+  const trust = worker && cwd ? sessionTrustPairs(kind, cwd) : [];
+  if (kind === "claude" || kind === "gemini") return [...pairs, ["--effort", effort], ...trust];
   // A TOML string: its quotes must reach Codex.
-  if (kind === "codex") return [...pairs, ["-c", `model_reasoning_effort="${effort}"`]];
+  if (kind === "codex") return [...pairs, ["-c", `model_reasoning_effort="${effort}"`], ...trust];
   return pairs;
 }
 
+// The flags that make an orchestrator worker open in `cwd` without asking whether the folder is trusted: for that
+// session only, nothing saved. The user turned orchestrator mode on in this folder, and a worker stopped at that
+// question does nothing until the user finds its pane and answers.
+// - Gemini: the Antigravity CLI takes settings "for this session only, never saved".
+// - Codex: a config override. Its -c splits the key on dots without reading quotes and takes the value from the
+//   first "=", so a folder with either in its path cannot be named; that worker asks, as it always did.
+// - Claude Code has no such flag: it trusts a folder the user accepted, or one inside it, and asks otherwise.
+function sessionTrustPairs(kind: EmbeddedTerminalKind, cwd: string): Array<[string, string]> {
+  if (kind === "gemini") return [["--settings", JSON.stringify({ trustedWorkspaces: [cwd] })]];
+  if (kind === "codex" && !/[.=]/.test(cwd)) return [["-c", `projects.${cwd}.trust_level=trusted`]];
+  return [];
+}
+
 // Bash: the same flags with every value quoted, and a leading space so callers can append directly.
-function launchSettingsBash(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null): string {
-  return launchSettingPairs(kind, model, effort, repliesPath).map(([flag, value]) => ` ${flag} ${quoteShell(value)}`).join("");
+function launchSettingsBash(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null, cwd?: string | null): string {
+  return launchSettingPairs(kind, model, effort, repliesPath, cwd).map(([flag, value]) => ` ${flag} ${quoteShell(value)}`).join("");
 }
 
 // PowerShell: the $modelArgs array spliced into every agent's argument array; @() when nothing was chosen, so the
 // agent CLI keeps its own defaults.
-function launchSettingsPowerShell(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null): string {
-  const args = launchSettingPairs(kind, model, effort, repliesPath).flat();
+function launchSettingsPowerShell(kind: EmbeddedTerminalKind, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null, cwd?: string | null): string {
+  const args = launchSettingPairs(kind, model, effort, repliesPath, cwd).flat();
   return args.length > 0 ? `$modelArgs = @(${args.map(quotePowerShell).join(", ")})` : "$modelArgs = @()";
 }
 
@@ -336,7 +352,7 @@ export function launchResumePowerShellCommand(
 ): string {
   const agent = agentConfig(kind);
   // Without a model or effort, or for an agent with no settings resume, this is the resume it always was.
-  const settings = agent.resumeSettingsPowerShellCommand && launchSettingPairs(kind, model, effort, repliesPath).length > 0
+  const settings = agent.resumeSettingsPowerShellCommand && launchSettingPairs(kind, model, effort, repliesPath, cwd).length > 0
     ? agent.resumeSettingsPowerShellCommand
     : null;
   return [
@@ -346,7 +362,7 @@ export function launchResumePowerShellCommand(
     `$agentLabel = ${quotePowerShell(agent.label)}`,
     mcp?.configPath ? `$mcpConfigPath = ${quotePowerShell(mcp.configPath)}` : "",
     kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp)})` : "",
-    settings ? launchSettingsPowerShell(kind, model, effort, repliesPath) : "",
+    settings ? launchSettingsPowerShell(kind, model, effort, repliesPath, cwd) : "",
     "Set-Location -LiteralPath $workspace",
     "Write-Host \"[Context Workspace] Resuming $agentLabel session: $sessionId\" -ForegroundColor Cyan",
     "$resolvedAgent = Get-Command $agentCommand -ErrorAction SilentlyContinue",
@@ -380,7 +396,7 @@ export function launchPowerShellCommand(
     kind === "codex" ? `$mcpConfigArgs = @(${codexMcpPowerShellArray(mcp)})` : "",
     // $modelArgs is spliced into every agent's argument array: the model and the
     // effort when they were chosen, @() otherwise so the agent CLI keeps its defaults.
-    launchSettingsPowerShell(kind, model, effort, repliesPath),
+    launchSettingsPowerShell(kind, model, effort, repliesPath, cwd),
     newSessionId ? `$newSessionId = ${quotePowerShell(newSessionId)}` : "",
     promptPath
       ? "Write-Host \"[Context Workspace] $agentLabel Athena context: $promptPath\" -ForegroundColor Cyan"
@@ -409,11 +425,11 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
       powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs",
       resumePowerShellCommand: "$agentArgs = @('--conversation', $sessionId)",
       resumeSettingsPowerShellCommand: "$agentArgs = $modelArgs + @('--conversation', $sessionId)",
-      args: (_cwd, promptPath, _shell, _mcp, _newSessionId, model, effort) => [
-        launchSettingsBash("gemini", model, effort).trim(),
+      args: (cwd, promptPath, _shell, _mcp, _newSessionId, model, effort, repliesPath) => [
+        launchSettingsBash("gemini", model, effort, repliesPath, cwd).trim(),
         promptPath ? `--prompt-interactive "$(cat ${quoteShell(promptPath)})"` : "",
       ].filter(Boolean).join(" "),
-      resumeArgs: (_cwd, sessionId, _shell, _mcp, model, effort) => `agy${launchSettingsBash("gemini", model, effort)} --conversation ${quoteShell(sessionId)}`,
+      resumeArgs: (cwd, sessionId, _shell, _mcp, model, effort, repliesPath) => `agy${launchSettingsBash("gemini", model, effort, repliesPath, cwd)} --conversation ${quoteShell(sessionId)}`,
     };
   }
   if (kind === "grok") {
@@ -487,12 +503,12 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     resumePowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume', '--cd', $workspace, $sessionId)",
     // `codex resume` takes its own --model and -c; the settings follow the subcommand.
     resumeSettingsPowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume') + $modelArgs + @('--cd', $workspace, $sessionId)",
-    args: (cwd, promptPath, _shell, mcp, _newSessionId, model, effort) => {
-      const base = `-c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)}${launchSettingsBash("codex", model, effort)} --cd ${quoteShell(cwd)}`;
+    args: (cwd, promptPath, _shell, mcp, _newSessionId, model, effort, repliesPath) => {
+      const base = `-c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)}${launchSettingsBash("codex", model, effort, repliesPath, cwd)} --cd ${quoteShell(cwd)}`;
       return promptPath ? `${base} -- "$(cat ${quoteShell(promptPath)})"` : base;
     },
-    resumeArgs: (cwd, sessionId, _shell, mcp, model, effort) =>
-      `codex -c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)} resume${launchSettingsBash("codex", model, effort)} --cd ${quoteShell(cwd)} ${quoteShell(sessionId)}`,
+    resumeArgs: (cwd, sessionId, _shell, mcp, model, effort, repliesPath) =>
+      `codex -c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)} resume${launchSettingsBash("codex", model, effort, repliesPath, cwd)} --cd ${quoteShell(cwd)} ${quoteShell(sessionId)}`,
   };
 }
 
