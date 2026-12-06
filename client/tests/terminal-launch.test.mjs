@@ -537,3 +537,38 @@ test("only the replies folder of an orchestrator mailbox can be granted", () => 
     assert.equal(launchCommand("claude", "/ws", null, null, null, null, "low", invalid).includes("allowedTools"), false, String(invalid));
   }
 });
+
+test("an orchestrator worker of Gemini or Codex opens trusting its folder, for that session only", () => {
+  const ws = "/home/dev/project";
+  // Gemini: the Antigravity CLI takes settings for one session, never saved.
+  assert.ok(launchCommand("gemini", ws, "/tmp/p.md", null, null, "gemini-4-neon-low", "low", REPLIES).includes(
+    `agy --model 'gemini-4-neon-low' --effort 'low' --settings '{"trustedWorkspaces":["/home/dev/project"]}' --prompt-interactive "$(cat '/tmp/p.md')"`));
+  assert.ok(launchResumeCommand("gemini", ws, "c-1", null, null, "low", REPLIES).includes(
+    `agy --effort 'low' --settings '{"trustedWorkspaces":["/home/dev/project"]}' --conversation 'c-1'`));
+  // Codex: a config override for one run.
+  assert.ok(launchCommand("codex", ws, null, null, null, null, "low", REPLIES).includes(
+    `-c 'model_reasoning_effort="low"' -c 'projects./home/dev/project.trust_level=trusted' --cd '/home/dev/project'`));
+  assert.ok(launchResumeCommand("codex", ws, "r-1", null, "gpt-x", "high", REPLIES).includes(
+    `resume --model 'gpt-x' -c 'model_reasoning_effort="high"' -c 'projects./home/dev/project.trust_level=trusted' --cd '/home/dev/project' 'r-1'`));
+  // A Windows folder keeps its backslashes: the JSON escapes them, the Codex key takes them as they are.
+  const gemini = launchPowerShellCommand("gemini", "C:\\Work\\my app", null, null, null, null, "pwsh.exe", "low", REPLIES);
+  assert.ok(gemini.includes(`$modelArgs = @('--effort', 'low', '--settings', '{"trustedWorkspaces":["C:\\\\Work\\\\my app"]}')`), gemini);
+  const codex = launchResumePowerShellCommand("codex", "C:\\Work\\my app", "r-1", null, "powershell.exe", null, "high", REPLIES);
+  assert.ok(codex.includes(`$modelArgs = @('-c', 'model_reasoning_effort="high"', '-c', 'projects.C:\\Work\\my app.trust_level=trusted')`), codex);
+  const launched = terminalLaunch("gemini", ws, null, undefined, null, null, null, "low", REPLIES);
+  assert.ok(launched.args.join(" ").includes("trustedWorkspaces"));
+});
+
+test("session trust is for orchestrator workers alone, and Codex goes without it when its key cannot name the folder", () => {
+  // No replies folder, no worker: every other launch asks about the folder as it always did.
+  for (const kind of ["gemini", "codex", "claude"]) {
+    assert.equal(/trustedWorkspaces|trust_level/.test(launchCommand(kind, "/home/dev/project", "/tmp/p.md", null, null, "m", "low")), false, kind);
+    assert.equal(/trustedWorkspaces|trust_level/.test(launchPowerShellCommand(kind, "C:\\Work\\app", null, null, null, "m", "pwsh.exe", "low")), false, kind);
+  }
+  // Codex splits a -c key on dots without reading quotes, and its value starts at the first "=".
+  for (const folder of ["/home/dev/my.project", "/home/dev/a=b", "/home/jane.doe/app"]) {
+    assert.equal(launchCommand("codex", folder, null, null, null, null, "low", REPLIES).includes("trust_level"), false, folder);
+  }
+  // Claude Code has no flag for it: it trusts a folder the user accepted, or one inside it.
+  assert.equal(/trustedWorkspaces|trust_level/.test(launchCommand("claude", "/home/dev/project", null, null, null, null, "low", REPLIES)), false);
+});

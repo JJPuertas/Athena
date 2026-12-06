@@ -169,8 +169,9 @@ export type EmbeddedTerminalSpawnOptions = {
   // Reasoning effort, for Claude, Codex and Gemini panes (other agents have none). A pane launched with one keeps its
   // model and effort when it is restored.
   effort?: AgentEffort;
-  // An orchestrator worker's replies folder, relative to the workspace. A Claude worker is launched able to write
-  // there without asking; the other agents ignore it.
+  // An orchestrator worker's replies folder, relative to the workspace: what marks a launch as a worker's. A Claude
+  // worker is launched able to write there without asking; a Gemini or Codex worker, trusting the workspace for that
+  // session (terminal-launch's sessionTrustPairs).
   repliesPath?: string;
   controlSource?: string;
   // A visible pane that installs, updates, or cleans up an agent CLI and exits with the command's status. The command
@@ -841,7 +842,7 @@ export async function spawnEmbeddedTerminal(
   // Agents without an effort setting ignore it.
   const effort = options.effort && (kind === "claude" || kind === "codex" || kind === "gemini") ? options.effort : null;
   if (options.repliesPath !== undefined && !isOrchestratorRepliesPath(options.repliesPath)) throw new Error(`Not an orchestrator replies folder: ${String(options.repliesPath)}`);
-  const repliesPath = effort && kind === "claude" ? options.repliesPath ?? null : null;
+  const repliesPath = effort ? options.repliesPath ?? null : null;
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
