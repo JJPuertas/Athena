@@ -22,3 +22,34 @@ export function terminalClipboardKey(
   if (key === "insert" && !event.shiftKey && hasSelection) return "copy";
   return null;
 }
+
+// The most a program may put on the clipboard in one go, in base64 characters.
+const MAX_OSC52_PAYLOAD = 2_000_000;
+
+/**
+ * The text a program asks the terminal to copy (OSC 52: "<targets>;<base64 of the text>"), or null. Programs
+ * that draw their own selection, OpenCode among them, copy this way. A request to read the clipboard ("?") gets
+ * null too: a program never learns what the user copied elsewhere.
+ */
+export function clipboardTextFromOsc52(data: string): string | null {
+  const separator = data.indexOf(";");
+  if (separator < 0) return null;
+  const payload = data.slice(separator + 1).trim();
+  if (!payload || payload === "?" || payload.length > MAX_OSC52_PAYLOAD) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) return null;
+  try {
+    const binary = atob(payload);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new TextDecoder("utf-8").decode(bytes) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What goes on the clipboard for a selection. Programs that paint every row to the pane's edge (Gemini, Codex)
+ * leave each copied line with a tail of spaces; nobody selects those on purpose.
+ */
+export function tidyCopiedText(selection: string): string {
+  return selection.replace(/[ \t]+(?=\r?\n|$)/g, "");
+}

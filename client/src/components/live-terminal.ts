@@ -14,7 +14,7 @@ import {
   type EmbeddedTerminalExitPayload,
 } from "../electron";
 import { terminalUsesMouseWheelProtocol } from "../embedded-scroll";
-import { terminalClipboardKey } from "../terminal-clipboard";
+import { clipboardTextFromOsc52, terminalClipboardKey, tidyCopiedText } from "../terminal-clipboard";
 import { subscribeTerminalWindowReturn } from "../terminal-lifecycle";
 
 // One xterm per pane, kept for as long as the pane exists. A pane's view comes and goes (another workspace is
@@ -30,6 +30,8 @@ export const TERMINAL_SCROLLBACK_LINES = 10_000;
 const SPAWN_COLS = 96;
 const SPAWN_ROWS = 28;
 const EXIT_STREAM_RECOVERY_MS = 2_500;
+// How far the pointer moves with the button down before it is a drag and not a click.
+const DRAG_SELECTS_AFTER_PX = 4;
 
 type FitRequest = { refresh?: boolean; focus?: boolean };
 
@@ -440,7 +442,7 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
   // Copy and paste as every Windows program does them. A terminal sends Ctrl+C and Ctrl+V to its program, so
   // out of the box nothing could be copied with the keyboard and pasting only worked from a menu.
   const copySelection = (): boolean => {
-    const selected = terminal.getSelection();
+    const selected = tidyCopiedText(terminal.getSelection());
     if (!selected) return false;
     void desktop.writeClipboardText(selected).catch(() => undefined);
     terminal.clearSelection();
@@ -454,6 +456,13 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       else if (whenEmpty) void desktop.writeEmbeddedTerminal(sessionId, whenEmpty).catch(() => undefined);
     });
   };
+  // A program that draws its own selection copies by asking the terminal (OSC 52). xterm ignores the request
+  // on its own, so copying inside such a program did nothing.
+  const programCopyDisposable = terminal.parser.registerOscHandler(52, (data) => {
+    const text = clipboardTextFromOsc52(data);
+    if (text) void desktop.writeClipboardText(text).catch(() => undefined);
+    return true;
+  });
   terminal.attachCustomKeyEventHandler((event) => {
     const action = terminalClipboardKey(event, terminal.hasSelection());
     if (!action) return true;
@@ -483,6 +492,36 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       });
   };
   host.addEventListener("contextmenu", openContextMenu, true);
+
+  // A program that captures the mouse (Codex, OpenCode) is sent the drags too, and a terminal then selects only
+  // with Shift held, which nobody guesses: text in a Codex pane could not be selected at all. A drag selects
+  // here all the same. The program is told the button went up where it went down, so it sees a click, and the
+  // terminal takes the drag from there as if Shift were held. Clicks and the wheel stay the program's.
+  let pressedAt: { x: number; y: number; target: EventTarget } | null = null;
+  const watchPress = (event: MouseEvent) => {
+    pressedAt = null;
+    // isTrusted leaves out the two events made up below.
+    if (!event.isTrusted || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (terminal.modes.mouseTrackingMode === "none" || !event.target) return;
+    // With the mouse captured the terminal's own handling never drops a selection.
+    if (terminal.hasSelection()) terminal.clearSelection();
+    pressedAt = { x: event.clientX, y: event.clientY, target: event.target };
+  };
+  const watchDrag = (event: MouseEvent) => {
+    const from = pressedAt;
+    if (!from) return;
+    if (!(event.buttons & 1)) {
+      pressedAt = null;
+      return;
+    }
+    if (Math.abs(event.clientX - from.x) < DRAG_SELECTS_AFTER_PX && Math.abs(event.clientY - from.y) < DRAG_SELECTS_AFTER_PX) return;
+    pressedAt = null;
+    const at = { bubbles: true, cancelable: true, view: window, clientX: from.x, clientY: from.y, button: 0 };
+    from.target.dispatchEvent(new MouseEvent("mouseup", { ...at, buttons: 0 }));
+    from.target.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1, detail: 1, shiftKey: true }));
+  };
+  host.addEventListener("mousedown", watchPress, true);
+  host.addEventListener("mousemove", watchDrag, true);
 
   const removeData = desktop.onEmbeddedTerminalDataFor(sessionId, enqueuePayload, { ackMode: "manual" });
   void attachStream();
@@ -587,11 +626,14 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       beforeAttach.length = 0;
       host.removeEventListener("wheel", stopWheelPropagation);
       host.removeEventListener("contextmenu", openContextMenu, true);
+      host.removeEventListener("mousedown", watchPress, true);
+      host.removeEventListener("mousemove", watchDrag, true);
       removeAppearance();
       themeObserver.disconnect();
       removeData();
       removeExit();
       dataDisposable.dispose();
+      programCopyDisposable.dispose();
       linkDisposable.dispose();
       terminal.dispose();
     },
