@@ -92,7 +92,12 @@ const terminalIo = {
   clipboard: "",
   menus: [] as unknown[],
   menuChoice: null as string | null,
+  // What the pane asked the system to open: web addresses, and files or folders.
+  opened: [] as string[],
+  openedFiles: [] as string[],
 };
+desktop.openExternalUrl = async (url) => { terminalIo.opened.push(url); return true; };
+desktop.openFileLink = async (url) => { terminalIo.openedFiles.push(url); return true; };
 desktop.readClipboardText = async () => terminalIo.clipboard;
 desktop.writeClipboardText = async (text) => { terminalIo.clipboard = text; };
 desktop.showTerminalContextMenu = async (request) => {

@@ -25,7 +25,7 @@ import {
   workspaceDialogDefaultPath,
   workspaceDialogDirectoryFor,
 } from "./dialog-directory.js";
-import { normalizeExternalUrl } from "./external-links.js";
+import { localPathFromFileUrl, normalizeExternalUrl } from "./external-links.js";
 import { hostStatePath } from "./host-runtime.js";
 import {
   clearGraphicsQuarantine,
@@ -212,6 +212,21 @@ export function registerIpcHandlers(appRoot: string): void {
     const url = normalizeExternalUrl(value);
     if (!url) return false;
     await shell.openExternal(url);
+    return true;
+  });
+  // A link to a file: its folder opens with the file selected. The file itself is never opened, which could
+  // run it; a folder is opened as such.
+  handle("shell:openFileLink", async (_event, value: unknown): Promise<boolean> => {
+    const target = typeof value === "string" ? localPathFromFileUrl(value) : null;
+    if (!target) return false;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(target);
+    } catch {
+      return false;
+    }
+    if (stat.isDirectory()) return !(await shell.openPath(target));
+    shell.showItemInFolder(target);
     return true;
   });
   handle("clipboard:readText", (): Promise<string> => clipboard.readText());

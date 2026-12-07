@@ -159,6 +159,7 @@ export type WorkspaceApi = {
     request: { hasSelection: boolean; link: string | null },
   ) => Promise<"copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null>;
   openExternalUrl: (url: string) => Promise<boolean>;
+  openFileLink: (url: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;
   showAttentionNotification: (request: AttentionNotificationRequest) => Promise<boolean>;
   flashWindowForAttention: () => Promise<void>;
@@ -320,6 +321,7 @@ const api: WorkspaceApi = {
   writeClipboardText: (text) => ipcRenderer.invoke("clipboard:writeText", text),
   showTerminalContextMenu: (request) => ipcRenderer.invoke("terminal:contextMenu", request),
   openExternalUrl: (url) => ipcRenderer.invoke("shell:openExternal", url),
+  openFileLink: (url) => ipcRenderer.invoke("shell:openFileLink", url),
   openPath: (path) => ipcRenderer.invoke("shell:openPath", path),
   showAttentionNotification: (request) => ipcRenderer.invoke("attention:notify", request),
   flashWindowForAttention: () => ipcRenderer.invoke("attention:flash"),

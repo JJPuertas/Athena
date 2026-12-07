@@ -1,6 +1,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ILink, type ITheme } from "@xterm/xterm";
+import { findTerminalUrls, terminalLinkTarget } from "../terminal-links";
 import {
   getTerminalAppearance,
   subscribeTerminalAppearance,
@@ -151,12 +152,37 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     scrollback: TERMINAL_SCROLLBACK_LINES,
     convertEol: false,
     theme: readTerminalTheme(),
+    // The links agents embed in their output (OSC 8). Left to xterm they went through a confirm() and a
+    // window.open() that the app blocks, so none of them ever opened.
+    linkHandler: {
+      allowNonHttpProtocols: true,
+      activate: (event, address) => followTerminalLink(event, address),
+      hover: (_event, address) => pointAtLink(address),
+      leave: () => pointAtLink(null),
+    },
   });
   const fit = new FitAddon();
   terminal.loadAddon(fit);
+  // The link under the pointer, for the tooltip and the right-click menu. An embedded link's text need not be
+  // its address, so the address is shown before it is followed.
+  let pointedLink: string | null = null;
+  const pointAtLink = (address: string | null) => {
+    pointedLink = address && terminalLinkTarget(address) ? address.trim() : null;
+    if (pointedLink) host.title = pointedLink;
+    else host.removeAttribute("title");
+  };
+  // Addresses printed as plain text.
   const linkDisposable = terminal.registerLinkProvider({
     provideLinks: (bufferLineNumber, callback) => {
-      callback(detectExternalLinks(terminal, bufferLineNumber));
+      const links = findTerminalUrls(terminal.buffer.active, bufferLineNumber).map((match): ILink => ({
+        range: { start: match.start, end: match.end },
+        text: match.url,
+        decorations: { pointerCursor: true, underline: true },
+        activate: (event, address) => followTerminalLink(event, address),
+        hover: (_event, address) => pointAtLink(address),
+        leave: () => pointAtLink(null),
+      }));
+      callback(links.length > 0 ? links : undefined);
     },
   });
   // xterm is opened in this element once; the views move it in and out of their own containers.
@@ -438,11 +464,14 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     // The terminal's own handling moves a hidden text field under the pointer for the browser's menu.
     event.preventDefault();
     event.stopPropagation();
-    void desktop.showTerminalContextMenu({ hasSelection: terminal.hasSelection(), link: null })
+    const link = pointedLink;
+    void desktop.showTerminalContextMenu({ hasSelection: terminal.hasSelection(), link })
       .catch(() => null)
       .then((choice) => {
         if (disposed) return;
-        if (choice === "copy") copySelection();
+        if (choice === "openLink" && link) openTerminalLink(link);
+        else if (choice === "copyLink" && link) void desktop.writeClipboardText(link).catch(() => undefined);
+        else if (choice === "copy") copySelection();
         else if (choice === "paste") pasteClipboard();
         else if (choice === "selectAll") terminal.selectAll();
         if (choice !== "selectAll") terminal.focus();
@@ -573,55 +602,16 @@ function disposeQuietly(addon: { dispose: () => void }): void {
   }
 }
 
-const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`]+/gi;
-
-function detectExternalLinks(terminal: Terminal, bufferLineNumber: number): ILink[] | undefined {
-  const line = terminal.buffer.active.getLine(bufferLineNumber - 1);
-  if (!line) return undefined;
-
-  const text = line.translateToString(true);
-  const links: ILink[] = [];
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const raw = match[0];
-    const url = trimTerminalUrl(raw);
-    if (!url || match.index === undefined) continue;
-
-    const startColumn = match.index + 1;
-    const endColumn = startColumn + url.length - 1;
-    links.push({
-      range: {
-        start: { x: startColumn, y: bufferLineNumber },
-        end: { x: endColumn, y: bufferLineNumber },
-      },
-      text: url,
-      decorations: { pointerCursor: true, underline: true },
-      activate: (_event, value) => {
-        void desktop.openExternalUrl(value).catch(() => undefined);
-      },
-    });
-  }
-  return links.length > 0 ? links : undefined;
+// xterm follows a link on any button's release. Only the main button opens it: the right one opens the menu.
+function followTerminalLink(event: MouseEvent, address: string): void {
+  if (event.button === 0) openTerminalLink(address);
 }
 
-function trimTerminalUrl(value: string): string {
-  let trimmed = value.replace(/[.,;:!?]+$/g, "");
-  while (/[)\]}]$/.test(trimmed) && hasUnmatchedClosingBracket(trimmed)) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  return trimmed;
-}
-
-function hasUnmatchedClosingBracket(value: string): boolean {
-  const last = value.at(-1);
-  if (!last) return false;
-  const pairs: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
-  const opener = pairs[last];
-  if (!opener) return false;
-  return countChars(value, last) > countChars(value, opener);
-}
-
-function countChars(value: string, char: string): number {
-  return Array.from(value).filter((item) => item === char).length;
+// A web address opens in the browser; a file is shown in its folder; anything else is left alone.
+function openTerminalLink(address: string): void {
+  const target = terminalLinkTarget(address);
+  if (target?.kind === "web") void desktop.openExternalUrl(target.url).catch(() => undefined);
+  else if (target?.kind === "file") void desktop.openFileLink(target.url).catch(() => undefined);
 }
 
 // Panes focus themselves when they mount, become active, or the window comes

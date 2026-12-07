@@ -261,6 +261,8 @@ type WorkspaceApi = {
   writeClipboardText: (text: string) => Promise<void>;
   showTerminalContextMenu: (request: TerminalContextMenuRequest) => Promise<TerminalContextMenuChoice>;
   openExternalUrl: (url: string) => Promise<boolean>;
+  // Shows the file a `file:` link names in its folder (or opens the folder it names). Never opens the file.
+  openFileLink: (url: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;
   // Native notification; clicking it raises the window and fires onAttentionActivate.
   showAttentionNotification: (request: AttentionNotificationRequest) => Promise<boolean>;
@@ -439,6 +441,7 @@ const browserFallback: WorkspaceApi = {
   async writeClipboardText(text: string) { await navigator.clipboard?.writeText(text).catch(() => undefined); },
   // The preview has no native menus.
   async showTerminalContextMenu() { return null; },
+  async openFileLink() { return false; },
   async openExternalUrl(url: string) {
     if (!/^https?:\/\//i.test(url)) return false;
     window.open(url, "_blank", "noopener,noreferrer");
