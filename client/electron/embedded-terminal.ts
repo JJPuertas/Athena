@@ -86,6 +86,7 @@ import {
 } from "./terminal-restore-policy.js";
 import {
   newOrchestratorId,
+  orchestratorIdOfRepliesPath,
   ORCHESTRATOR_MESSAGE_SOURCE,
   ORCHESTRATOR_UNSUPPORTED_MESSAGE,
   OrchestratorEngine,
@@ -278,7 +279,8 @@ const terminalAttention = new TerminalAttentionTracker((event) => {
 });
 // Orchestrator mode: panes whose agent hands tasks to worker panes through a mailbox in their workspace.
 const orchestrators = new OrchestratorEngine({
-  listPanes: () => listEmbeddedTerminals().map(orchestratorPane),
+  listPanes: () => Array.from(terminals.values()).filter((entry) => entry.session.status === "running")
+    .map((entry) => orchestratorPane(entry.session, entry.restore)),
   agentInstalled: async (kind) => (await agentCliStatus(kind)).installed,
   listAgentModels: (kind) => listAgentModels(kind),
   spawnWorker: spawnOrchestratorWorker,
@@ -1067,7 +1069,7 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
     });
     if (session.status !== "running") throw new Error(session.error ?? `Failed to launch ${session.title}.`);
     launched = 1;
-    return orchestratorPane(session);
+    return orchestratorPane(session, terminals.get(session.id)?.restore);
   } finally {
     settleLaunchAdmission(admission, launched);
   }
@@ -1100,7 +1102,9 @@ async function closeOrchestratorWorker(id: string): Promise<void> {
   await exited;
 }
 
-function orchestratorPane(session: EmbeddedTerminalSession): OrchestratorPane {
+// A worker's pane keeps, with its launch settings, the replies folder of the mailbox it was opened for: that names
+// its orchestrator, also after a restore.
+function orchestratorPane(session: EmbeddedTerminalSession, restore?: RestorableTerminal): OrchestratorPane {
   return {
     id: session.id,
     kind: session.kind,
@@ -1108,6 +1112,7 @@ function orchestratorPane(session: EmbeddedTerminalSession): OrchestratorPane {
     workspace: session.workspace,
     createdAt: session.createdAt,
     providerSessionId: session.providerSessionId,
+    workerOf: orchestratorIdOfRepliesPath(restore?.launchSettings?.repliesPath),
   };
 }
 

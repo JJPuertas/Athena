@@ -157,6 +157,12 @@ export function isOrchestratorId(value: unknown): value is string {
 }
 
 /** The pane title of the worker `<agent>-<name>`: the agent's default pane title, a middle dot and the name. */
+/** The mailbox id in a worker's replies folder (`.athena/orchestrator/<id>/replies`), or null. */
+export function orchestratorIdOfRepliesPath(repliesPath: string | null | undefined): string | null {
+  const id = repliesPath?.split("/")[2];
+  return isOrchestratorId(id) ? id : null;
+}
+
 export function orchestratorWorkerTitle(agent: OrchestratorAgentKind, name: string): string {
   return `${defaultTerminalTitle(agent)} · ${name}`;
 }
@@ -200,6 +206,8 @@ export type OrchestratorPane = {
   createdAt: string;
   // The agent's own conversation id, once known; a restart resumes it.
   providerSessionId?: string | null;
+  // The mailbox id of the orchestrator ATHENA opened this pane for; absent for a pane the user opened.
+  workerOf?: string | null;
 };
 
 function workspaceRelative(workspace: string, target: string): string {
@@ -304,6 +312,8 @@ type Mailbox = {
   turnsEnded: Set<string>;
   // Tasks whose worker stopped to ask the user something; the orchestrator is told on the next pass.
   askingUser: Set<string>;
+  // Tasks ATHENA found unanswered when it reopened: their worker was cut off, and is told once to go on.
+  interrupted: Set<string>;
   dirty: boolean;
   lastStatus: string | null;
 };
@@ -438,10 +448,16 @@ export class OrchestratorEngine {
       waiting: new Set(),
       turnsEnded: new Set(),
       askingUser: new Set(),
+      interrupted: new Set(),
       dirty: true,
       lastStatus: null,
     };
     this.recoverLostMessages(mailbox);
+    if (restored) {
+      for (const [file, task] of Object.entries(mailbox.state.tasks)) {
+        if (task.state === "dispatched" && !task.announcedAt) mailbox.interrupted.add(file);
+      }
+    }
     await fs.promises.writeFile(paths.readmePath, await this.readme(mailbox), "utf8");
     await this.persist(mailbox);
     this.mailboxes.set(pane.id, mailbox);
@@ -585,6 +601,9 @@ export class OrchestratorEngine {
       const current = mailbox.state.workers[workerKey(task.agent, task.name)];
       // A pane ATHENA did not launch (no recorded settings) is only ever messaged, never closed.
       if (!current || sameSettings(current, settings)) {
+        // A message is typed only into a worker that has been through a turn: one still on the task it was opened
+        // with may not have finished starting.
+        if (this.onLaunchTask(mailbox, existing)) return "waiting";
         const sent = await this.send(existing.id, followUpMessage(mailbox.pane, taskPath, replyPath, context.files));
         if (!sent.ok) {
           await this.refuse(mailbox, task, `ATHENA could not hand this task to the worker "${worker}". Write a new task file to try again.`);
@@ -722,6 +741,7 @@ export class OrchestratorEngine {
       task.supersededBy = cause;
       mailbox.turnsEnded.delete(file);
       mailbox.askingUser.delete(file);
+      mailbox.interrupted.delete(file);
       dropped.push(file);
     }
     mailbox.dirty = true;
@@ -759,6 +779,12 @@ export class OrchestratorEngine {
   private async refuse(mailbox: Mailbox, task: ParsedTaskFile, text: string): Promise<void> {
     await this.writeAthenaReply(path.join(mailbox.paths.repliesDir, task.file), text);
     this.record(mailbox, task, "not-dispatched");
+  }
+
+  // Whether the worker is still on a task it got at launch: not answered, and no turn of its own ended yet.
+  private onLaunchTask(mailbox: Mailbox, pane: OrchestratorPane): boolean {
+    return Object.values(mailbox.state.tasks).some((task) => task.state === "dispatched" && task.workerPaneId === pane.id
+      && !task.announcedAt && !task.handoffMessageId && !task.noReplyNoticeAt);
   }
 
   private justOpened(pane: OrchestratorPane): boolean {
@@ -815,9 +841,11 @@ export class OrchestratorEngine {
         mailbox.observed.delete(key);
         mailbox.turnsEnded.delete(file);
         mailbox.askingUser.delete(file);
+        mailbox.interrupted.delete(file);
         mailbox.dirty = true;
         continue;
       }
+      if (mailbox.interrupted.has(file)) await this.resumeInterrupted(mailbox, file, task, panes);
       const asking = mailbox.askingUser.delete(file);
       const ended = mailbox.turnsEnded.delete(file);
       if (task.state === "dispatched" && (asking || ended) && !task.noReplyNoticeAt) {
@@ -831,13 +859,32 @@ export class OrchestratorEngine {
     }
   }
 
+  // A pane another orchestrator opened for itself is never this one's worker, whatever its name.
+  // ATHENA was closed while this task's worker was on it. Its pane came back on the same conversation, but nothing
+  // tells the agent to go on: ATHENA does, once, when the pane has had time to start.
+  private async resumeInterrupted(mailbox: Mailbox, file: string, task: TaskRecord, panes: OrchestratorPane[]): Promise<void> {
+    const replyPath = path.join(mailbox.paths.repliesDir, file);
+    if (task.state !== "dispatched" || (await statFile(replyPath))?.size) {
+      mailbox.interrupted.delete(file);
+      return;
+    }
+    const worker = this.findWorker(mailbox, panes, task);
+    if (!worker || this.justOpened(worker)) return;
+    const sent = await this.send(worker.id, resumeMessage(mailbox.pane, path.join(mailbox.paths.tasksDir, file), replyPath));
+    if (!sent.ok) return;
+    mailbox.interrupted.delete(file);
+    task.handoffMessageId = sent.id;
+    task.workerPaneId = worker.id;
+    mailbox.dirty = true;
+  }
+
   private findRunningWorker(mailbox: Mailbox, panes: OrchestratorPane[], agent: OrchestratorAgentKind, title: string): OrchestratorPane | null {
     return panes.find((pane) => pane.id !== mailbox.pane.id && pane.kind === agent && pane.title === title
-      && samePath(pane.workspace, mailbox.workspace)) ?? null;
+      && samePath(pane.workspace, mailbox.workspace) && (pane.workerOf == null || pane.workerOf === mailbox.id)) ?? null;
   }
 
   private findWorker(mailbox: Mailbox, panes: OrchestratorPane[], task: TaskRecord): OrchestratorPane | null {
-    const others = panes.filter((pane) => pane.id !== mailbox.pane.id);
+    const others = panes.filter((pane) => pane.id !== mailbox.pane.id && (pane.workerOf == null || pane.workerOf === mailbox.id));
     return others.find((pane) => pane.id === task.workerPaneId)
       ?? this.findRunningWorker(mailbox, panes, task.agent, task.worker);
   }
@@ -868,6 +915,7 @@ export class OrchestratorEngine {
     task.state = "worker-exited";
     mailbox.turnsEnded.delete(file);
     mailbox.askingUser.delete(file);
+    mailbox.interrupted.delete(file);
     mailbox.dirty = true;
   }
 
@@ -1018,6 +1066,15 @@ function followUpMessage(orchestrator: OrchestratorPane, taskPath: string, reply
   ].join("\n");
 }
 
+function resumeMessage(orchestrator: OrchestratorPane, taskPath: string, replyPath: string): string {
+  return [
+    `ATHENA was closed and reopened while you were working on a task for your orchestrator, the ${agentLabel(orchestrator.kind)} pane "${orchestrator.title}".`,
+    `If you had not finished, go on with it. The task is in: ${taskPath}`,
+    `Write your complete answer to: ${replyPath}`,
+    "The orchestrator reads only that file; if you cannot finish, write in that same file what you did and why you stopped.",
+  ].join("\n");
+}
+
 function workerExitedReply(worker: string): string {
   return `The worker "${worker}" closed before writing its reply to this task, so ATHENA wrote this instead. Write a new task file to try again; it opens a new worker.`;
 }
@@ -1076,7 +1133,7 @@ function readmeDocument(input: ReadmeInput): string {
     "",
     "## Workers",
     "",
-    "- A later task with the same `<agent>-<name>` goes to the same worker. With the same model and effort, it continues the worker's conversation.",
+    "- A later task with the same `<agent>-<name>` goes to the same worker. With the same model and effort, it continues the worker's conversation; ATHENA hands it over once the worker has answered the task it was opened with.",
     "- With a different model or effort, ATHENA restarts that worker with the new settings and keeps its conversation: this is how you raise a worker's model or effort.",
     "- Optional header lines, before the `---`:",
     "  - `fresh: true` closes the worker and starts a new one with the same name, which first reads that name's earlier tasks and replies.",
