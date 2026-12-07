@@ -1122,6 +1122,8 @@ test("a worker whose pane stays still for five minutes is reported once, and aga
   assert.ok(notices[0].text.includes("01-codex-review.md"), notices[0].text);
   assert.match(notices[0].text, /nothing has moved in its pane for 5 minutes/);
   assert.match(notices[0].text, /only the user can answer/);
+  assert.match(notices[0].text, /do not stop or replace it on your own/);
+  assert.doesNotMatch(notices[0].text, /fresh: true|stop: true/, "the notice does not teach how to close a worker that may be working");
   assert.match(fs.readFileSync(paths.statusPath, "utf8"), /01-codex-review\.md \| Codex · review \| working; nothing moves in its pane/);
   assert.equal(messagesTo(host, worker.id).length, 0, "the worker itself is not written to");
 
@@ -1166,6 +1168,7 @@ test("a worker that keeps moving is told about once, when its task has taken an 
   assert.ok(notices[0].text.includes("01-codex-review.md"), notices[0].text);
   assert.match(notices[0].text, /for 60 minutes without replying/);
   assert.match(notices[0].text, /still moving/);
+  assert.match(notices[0].text, /do not stop or replace it on your own/);
 
   for (let pass = 0; pass < 10; pass += 1) await busyPass();
   assert.equal(messagesTo(host, "orch-1").length, 1, "said once");
