@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { STATE_DIRECTORY_ENV, hostStateDirectory } from "./host-runtime.js";
 import type {
   AgentSession,
   HermesIndexDiagnostics,
@@ -73,7 +74,7 @@ export class SessionIndexClient {
     this.spawnChild = options.spawnChild ?? (() => fork(path.join(__dirname, "session-index-host.js"), [], {
       execPath: process.execPath,
       execArgv: [],
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", [STATE_DIRECTORY_ENV]: hostStateDirectory() },
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     }));
     this.now = options.now ?? Date.now;

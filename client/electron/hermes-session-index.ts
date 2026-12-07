@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { hostStatePath } from "./host-runtime.js";
 import { normalizeComparablePath } from "./platform.js";
 import { querySqlite, type SqliteValue } from "./sqlite.js";
 import type { HermesIndexDiagnostics, HermesIndexedSession } from "./session-index-protocol.js";
@@ -89,7 +90,7 @@ export class HermesSessionIndex {
   private diagnostics: HermesIndexDiagnostics = emptyDiagnostics();
 
   constructor(options: HermesSessionIndexOptions = {}) {
-    this.cachePath = options.cachePath ?? path.join(os.homedir(), ".context-workspace", "hermes-session-index-v2.json");
+    this.cachePath = options.cachePath ?? hostStatePath("hermes-session-index-v2.json");
     this.queryDatabase = options.queryDatabase ?? querySqlite;
     this.readSessionFile = options.readSessionFile ?? ((filePath) => fs.promises.readFile(filePath, "utf8"));
     this.readCacheFile = options.readCacheFile ?? ((filePath) => fs.promises.readFile(filePath, "utf8"));

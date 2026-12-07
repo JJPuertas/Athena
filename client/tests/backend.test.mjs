@@ -77,7 +77,7 @@ test("backend launches no longer carry the retired recall refresh script", () =>
 
 test("backend discovery is rewritten only when its content changes or it goes missing", async () => {
   await withTemporaryHome(async (home) => {
-    const discoveryPath = path.join(home, ".context-workspace", "backend.json");
+    const discoveryPath = path.join(home, ".athena-fork", "backend.json");
     await stopBackend();
     const first = JSON.parse(fs.readFileSync(discoveryPath, "utf8"));
     assert.equal(first.running, false);

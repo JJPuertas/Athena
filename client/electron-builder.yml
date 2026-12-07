@@ -1,5 +1,13 @@
-appId: app.athena.workspace
-productName: ATHENA
+# This build installs beside the official ATHENA instead of over it, so nothing here may match that app: its appId is
+# app.athena.workspace, its package name context-workspace-client and its program ATHENA.exe.
+#   appId        the uninstall entry and the taskbar group (electron/app-profile.ts carries the same value).
+#   name         the install folder, %LOCALAPPDATA%\Programs\<name>.
+#   productName  what the user sees: the program file, the shortcuts and the window. Changing it later moves no data,
+#                because the profile and state folders are named in electron/app-profile.ts, not after it.
+appId: app.athena.fork
+productName: ATHENAv1.0
+extraMetadata:
+  name: athena-fork
 icon: build/icon.png
 # This build has no in-app updater. Null (rather than leaving the key out) keeps electron-builder from inferring
 # an update feed from the git remote and shipping it inside the app.
@@ -41,7 +49,7 @@ asar: true
 asarUnpack:
   - node_modules/node-pty/**
 npmRebuild: false
-# Writes the ATHENA icon and version info into ATHENA.exe (build/win-exe-resources.cjs). The Start Menu, desktop and
+# Writes the ATHENA icon and version info into the program file (build/win-exe-resources.cjs). The Start Menu, desktop and
 # pinned-taskbar shortcuts show the exe's own icon, which was otherwise Electron's.
 afterPack: build/win-exe-resources.cjs
 win:

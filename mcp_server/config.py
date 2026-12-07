@@ -9,14 +9,14 @@ from pydantic import BaseModel
 class Settings(BaseModel):
     backend_url: str | None = os.environ.get("CONTEXT_WORKSPACE_BACKEND_URL")
     backend_state_path: Path = Path(
-        os.environ.get("CONTEXT_WORKSPACE_BACKEND_STATE", Path.home() / ".context-workspace" / "backend.json")
+        os.environ.get("CONTEXT_WORKSPACE_BACKEND_STATE", Path.home() / ".athena-fork" / "backend.json")
     )
     electron_control_url: str | None = os.environ.get("CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL")
     electron_control_token: str | None = os.environ.get("CONTEXT_WORKSPACE_ELECTRON_CONTROL_TOKEN")
     electron_control_state_path: Path = Path(
         os.environ.get(
             "CONTEXT_WORKSPACE_ELECTRON_CONTROL_STATE",
-            Path.home() / ".context-workspace" / "electron-control.json",
+            Path.home() / ".athena-fork" / "electron-control.json",
         )
     )
     default_backend_url: str = "http://127.0.0.1:8000"
