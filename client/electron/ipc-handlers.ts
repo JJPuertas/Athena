@@ -25,7 +25,7 @@ import {
   workspaceDialogDefaultPath,
   workspaceDialogDirectoryFor,
 } from "./dialog-directory.js";
-import { localPathFromFileUrl, normalizeExternalUrl } from "./external-links.js";
+import { localPathFromFileUrl, normalizeExternalUrl, resolveLocalPath } from "./external-links.js";
 import { hostStatePath } from "./host-runtime.js";
 import {
   clearGraphicsQuarantine,
@@ -229,6 +229,46 @@ export function registerIpcHandlers(appRoot: string): void {
     shell.showItemInFolder(target);
     return true;
   });
+  // Which of the texts a pane prints are files that exist: those become links. At most a line's worth a call.
+  handle("shell:resolvePaths", (_event, workspace: unknown, candidates: unknown): Array<string | null> => {
+    if (typeof workspace !== "string" || !Array.isArray(candidates)) return [];
+    return candidates.slice(0, 24).map((candidate) => {
+      const target = typeof candidate === "string" ? resolveLocalPath(workspace, candidate) : null;
+      return target && fs.existsSync(target) ? target : null;
+    });
+  });
+  handle("shell:revealPath", async (_event, value: unknown): Promise<boolean> => {
+    const target = typeof value === "string" ? resolveLocalPath("", value) : null;
+    if (!target) return false;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(target);
+    } catch {
+      return false;
+    }
+    if (stat.isDirectory()) return !(await shell.openPath(target));
+    shell.showItemInFolder(target);
+    return true;
+  });
+  // Before a paste that a plain shell would run line by line.
+  handle("terminal:confirmPaste", async (event, value: unknown): Promise<boolean> => {
+    const request = value && typeof value === "object" ? value as { lines?: unknown; preview?: unknown } : {};
+    const lines = typeof request.lines === "number" && Number.isFinite(request.lines) ? Math.max(1, Math.floor(request.lines)) : 1;
+    const preview = (typeof request.preview === "string" ? request.preview : "")
+      .split(/\r?\n|\r/).slice(0, 6).map((line) => (line.length > 96 ? `${line.slice(0, 96)}…` : line)).join("\n");
+    const options = {
+      type: "warning" as const,
+      buttons: ["Paste", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      title: "Paste into terminal",
+      message: lines === 1 ? "Paste a line that ends in a line break?" : `Paste ${lines} lines?`,
+      detail: `This terminal runs each line as soon as it is pasted.${preview ? `\n\n${preview}${lines > 6 ? "\n…" : ""}` : ""}`,
+    };
+    const window = BrowserWindow.fromWebContents(event.sender);
+    const result = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    return result.response === 0;
+  });
   handle("clipboard:readText", (): Promise<string> => clipboard.readText());
   handle("clipboard:writeText", async (_event, value: unknown): Promise<void> => {
     if (typeof value === "string") await clipboard.writeText(value);
@@ -420,7 +460,7 @@ const IPC_BREADCRUMB_CAPACITY = 64;
 const IPC_BREADCRUMB_FLUSH_DELAY_MS = 5_000;
 // Terminal input is user keystrokes (possibly secrets); record only its size.
 // What the user types, pastes or copies never reaches the breadcrumb file.
-const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboard:writeText"]);
+const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboard:writeText", "shell:resolvePaths", "shell:revealPath"]);
 // Per-keystroke, per-resize, list and polling channels. Everything else is
 // written through synchronously before its handler runs.
 const IPC_HOT_CHANNELS = new Set([

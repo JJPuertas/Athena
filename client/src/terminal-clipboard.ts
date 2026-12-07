@@ -79,3 +79,17 @@ export function terminalViewKey(
   if (key === "0") return "zoomReset";
   return null;
 }
+
+/**
+ * How many lines a paste would run, when it should be confirmed first; 0 when it can go straight in. A program
+ * that asked for bracketed paste (every agent) takes the whole paste as text. A plain shell runs each line as it
+ * arrives, so anything with a line break in it asks: even one line that ends in one runs without Enter.
+ */
+export function pasteNeedsConfirmation(text: string, bracketedPaste: boolean): number {
+  if (bracketedPaste) return 0;
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (!normalized.includes("\n")) return 0;
+  const lines = normalized.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  return Math.max(1, lines.length);
+}

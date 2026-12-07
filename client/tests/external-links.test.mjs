@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { localPathFromFileUrl, normalizeExternalUrl } from "../dist-electron/external-links.js";
+import { localPathFromFileUrl, normalizeExternalUrl, resolveLocalPath } from "../dist-electron/external-links.js";
 
 test("external URL opener allows http and https links", () => {
   assert.equal(normalizeExternalUrl("https://example.com/docs?q=athena"), "https://example.com/docs?q=athena");
@@ -34,4 +34,24 @@ test("a file link to another machine, a relative one or anything that is not a f
   assert.equal(localPathFromFileUrl("https://example.com/notes.md", "desk", "win32"), null);
   assert.equal(localPathFromFileUrl("notes.md", "desk", "win32"), null);
   assert.equal(localPathFromFileUrl("", "desk", "win32"), null);
+});
+
+// The files an agent names in its output: looked for on local drives only.
+test("a path a pane names is taken as it is when absolute and inside the pane's workspace when not", () => {
+  assert.equal(resolveLocalPath("D:\\work", "src\\app.ts", "win32"), "D:\\work\\src\\app.ts");
+  assert.equal(resolveLocalPath("D:\\work", "src/app.ts", "win32"), "D:\\work\\src\\app.ts");
+  assert.equal(resolveLocalPath("D:\\work", "..\\other\\notes.md", "win32"), "D:\\other\\notes.md");
+  assert.equal(resolveLocalPath("D:\\work", "C:/tools/run.cmd", "win32"), "C:\\tools\\run.cmd");
+  assert.equal(resolveLocalPath("/srv/work", "docs/guide.md", "linux"), "/srv/work/docs/guide.md");
+  assert.equal(resolveLocalPath("", "/etc/hosts", "linux"), "/etc/hosts");
+});
+
+test("a network path is never looked at, whoever names it, and neither is a relative one without a workspace", () => {
+  assert.equal(resolveLocalPath("D:\\work", "\\\\server\\share\\payload.exe", "win32"), null);
+  assert.equal(resolveLocalPath("D:\\work", "//server/share/file.txt", "win32"), null);
+  assert.equal(resolveLocalPath("\\\\server\\share", "notes.md", "win32"), null);
+  assert.equal(resolveLocalPath("", "//server/share", "linux"), null);
+  assert.equal(resolveLocalPath("", "src/app.ts", "win32"), null);
+  assert.equal(resolveLocalPath("D:\\work", "", "win32"), null);
+  assert.equal(resolveLocalPath("D:\\work", "x".repeat(500), "win32"), null);
 });

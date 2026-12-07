@@ -41,6 +41,7 @@ import {
   minTerminalFontSize,
   terminalFontFamily,
   terminalFonts,
+  terminalScrollbackOptions,
   type TerminalAppearance,
 } from "../terminal-appearance";
 import { systemThemes, themeDefinition, themes, type ThemeId, type ThemePreference } from "../themes";
@@ -591,6 +592,52 @@ function AppearanceSection({
             <span className="ansiMuted">0O il1| {"{}"} =&gt; != ===</span>
           </div>
         </div>
+      </SettingsGroup>
+
+      <SettingsGroup title="Terminal panes">
+        <SettingsRow
+          label="History"
+          labelId="settingsTerminalHistoryLabel"
+          help="Lines each pane keeps above the screen, to scroll back and search. A pane that fills it uses about 1.5 MB per 1,000 lines."
+        >
+          <div className="segmentedControl" role="group" aria-labelledby="settingsTerminalHistoryLabel">
+            {terminalScrollbackOptions.map((lines) => (
+              <button
+                key={lines}
+                type="button"
+                className={terminalAppearance.scrollback === lines ? "active" : ""}
+                aria-pressed={terminalAppearance.scrollback === lines}
+                onClick={() => onTerminalAppearanceChange({ ...terminalAppearance, scrollback: lines })}
+              >
+                {lines.toLocaleString("en-US")}
+              </button>
+            ))}
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          label="Screen reader support"
+          labelId="settingsTerminalScreenReaderLabel"
+          help="Hands the text of each terminal to assistive technology as it is printed. Leave it off otherwise: it costs some speed in busy panes."
+        >
+          <div className="segmentedControl" role="group" aria-labelledby="settingsTerminalScreenReaderLabel">
+            <button
+              type="button"
+              className={terminalAppearance.screenReader ? "" : "active"}
+              aria-pressed={!terminalAppearance.screenReader}
+              onClick={() => onTerminalAppearanceChange({ ...terminalAppearance, screenReader: false })}
+            >
+              Off
+            </button>
+            <button
+              type="button"
+              className={terminalAppearance.screenReader ? "active" : ""}
+              aria-pressed={terminalAppearance.screenReader}
+              onClick={() => onTerminalAppearanceChange({ ...terminalAppearance, screenReader: true })}
+            >
+              On
+            </button>
+          </div>
+        </SettingsRow>
       </SettingsGroup>
     </>
   );

@@ -6,6 +6,10 @@ export type TerminalFontId = "jetbrains" | "cascadia" | "system";
 export type TerminalAppearance = {
   font: TerminalFontId;
   fontSize: number;
+  /** Lines each pane keeps above the screen. */
+  scrollback: number;
+  /** Hand the terminal's text to assistive technology. */
+  screenReader: boolean;
 };
 
 export const terminalFontStorageKey = "context-workspace:terminalFont";
@@ -13,7 +17,25 @@ export const terminalFontSizeStorageKey = "context-workspace:terminalFontSize";
 
 export const minTerminalFontSize = 9;
 export const maxTerminalFontSize = 22;
-export const defaultTerminalAppearance: TerminalAppearance = { font: "jetbrains", fontSize: 12 };
+export const terminalScrollbackStorageKey = "context-workspace:terminalScrollback";
+export const terminalScreenReaderStorageKey = "context-workspace:terminalScreenReader";
+// A full pane costs about 1.5 kB a line, so the largest choice is some 75 MB for a pane that fills it.
+export const terminalScrollbackOptions: readonly number[] = [2_000, 5_000, 10_000, 25_000, 50_000];
+export const defaultTerminalAppearance: TerminalAppearance = { font: "jetbrains", fontSize: 12, scrollback: 10_000, screenReader: false };
+
+export function parseTerminalScrollback(value: string | null | undefined): number | null {
+  const parsed = Number(value);
+  return value != null && terminalScrollbackOptions.includes(parsed) ? parsed : null;
+}
+
+export function normalizeTerminalAppearance(next: TerminalAppearance): TerminalAppearance {
+  return {
+    font: next.font,
+    fontSize: clampTerminalFontSize(next.fontSize),
+    scrollback: terminalScrollbackOptions.includes(next.scrollback) ? next.scrollback : defaultTerminalAppearance.scrollback,
+    screenReader: next.screenReader === true,
+  };
+}
 
 export const terminalFonts: ReadonlyArray<{ id: TerminalFontId; label: string; family: string; detail: string }> = [
   {
@@ -63,8 +85,11 @@ export function getTerminalAppearance(): TerminalAppearance {
 }
 
 export function setTerminalAppearance(next: TerminalAppearance): void {
-  const normalized = { font: next.font, fontSize: clampTerminalFontSize(next.fontSize) };
-  if (normalized.font === current.font && normalized.fontSize === current.fontSize) return;
+  const normalized = normalizeTerminalAppearance(next);
+  if (
+    normalized.font === current.font && normalized.fontSize === current.fontSize
+    && normalized.scrollback === current.scrollback && normalized.screenReader === current.screenReader
+  ) return;
   current = normalized;
   for (const listener of listeners) listener(current);
 }

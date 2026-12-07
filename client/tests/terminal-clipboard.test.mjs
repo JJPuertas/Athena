@@ -78,3 +78,13 @@ test("Ctrl+Home and Ctrl+End stay with a program that has no conversation above 
   assert.equal(terminalViewKey(key("f", { metaKey: true }), true, true), "find");
   assert.equal(terminalViewKey(key("f", ctrl), true, true), null);
 });
+
+test("a paste is confirmed first only where each line would run: a shell, not a program that takes it as text", async () => {
+  const { pasteNeedsConfirmation } = await import("../src/terminal-clipboard.ts");
+  assert.equal(pasteNeedsConfirmation("git status", false), 0);
+  assert.equal(pasteNeedsConfirmation("one\ntwo\nthree", false), 3);
+  assert.equal(pasteNeedsConfirmation("one\r\ntwo\r\n", false), 2);
+  // One line that ends in a line break runs without Enter.
+  assert.equal(pasteNeedsConfirmation("rm -rf build\n", false), 1);
+  assert.equal(pasteNeedsConfirmation("one\ntwo\nthree", true), 0);
+});

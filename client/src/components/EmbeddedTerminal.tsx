@@ -1,4 +1,4 @@
-import { DragEvent, memo, useEffect, useRef, useState } from "react";
+import { DragEvent, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronUp, X } from "lucide-react";
 import { desktop, type EmbeddedTerminalSession } from "../electron";
 import {
@@ -33,21 +33,25 @@ function EmbeddedTerminalView({ session, active = true }: Props) {
   const [findResults, setFindResults] = useState<TerminalFindResults | null>(null);
   const [view, setView] = useState<TerminalViewState>({ scrollable: false, atTop: true, atBottom: true });
   const findInputRef = useRef<HTMLInputElement | null>(null);
+  // Each request to find puts the caret in the box with its text selected, ready to be replaced. Done as the
+  // box is drawn, so not a key typed after the shortcut is lost.
+  const [findFocus, setFindFocus] = useState(0);
+  useLayoutEffect(() => {
+    if (!findOpen) return;
+    findInputRef.current?.focus();
+    findInputRef.current?.select();
+  }, [findOpen, findFocus]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const live = liveTerminalFor(session.id);
+    const live = liveTerminalFor(session.id, session.workspace);
     live.attach(container, activeRef.current);
     setView(live.viewState());
     const unsubscribe = live.subscribe({
       findRequested: () => {
         setFindOpen(true);
-        // Asked again while open: back to the box, with its text ready to be replaced.
-        window.requestAnimationFrame(() => {
-          findInputRef.current?.focus();
-          findInputRef.current?.select();
-        });
+        setFindFocus((count) => count + 1);
       },
       findResults: setFindResults,
       viewChanged: setView,
@@ -140,6 +144,10 @@ function EmbeddedTerminalView({ session, active = true }: Props) {
               event.preventDefault();
               event.stopPropagation();
               closeFind();
+            } else if (event.key.toLowerCase() === "f" && (event.ctrlKey || event.metaKey) && !event.altKey) {
+              // The shortcut again, from inside the box.
+              event.preventDefault();
+              setFindFocus((count) => count + 1);
             } else if (event.key === "Enter") {
               event.preventDefault();
               find(event.shiftKey ? "previous" : "next");
