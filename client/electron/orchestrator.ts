@@ -1086,11 +1086,11 @@ function minutes(durationMs: number): number {
 }
 
 function stalledMessage(worker: string, file: string, stillMs: number): string {
-  return `ATHENA orchestrator: ${worker} has not replied to ${file}, and nothing has moved in its pane for ${minutes(stillMs)} minutes. It may be stuck, or stopped at a question ATHENA did not recognise; if it is a question, only the user can answer it. Tell the user to look at that pane. To give up on it, write a task for the same worker with \`fresh: true\` (a new worker that first reads this one's work) or \`stop: true\`. ATHENA still tells you if the reply appears.`;
+  return `ATHENA orchestrator: ${worker} has not replied to ${file}, and nothing has moved in its pane for ${minutes(stillMs)} minutes. It may be stuck, or stopped at a question ATHENA did not recognise; if it is a question, only the user can answer it. It may also be working without showing it. ATHENA has not closed it and will not: do not stop or replace it on your own because of this notice. Tell the user, who can look at that pane and decide. ATHENA still tells you if the reply appears.`;
 }
 
 function longTaskMessage(worker: string, file: string, takenMs: number): string {
-  return `ATHENA orchestrator: ${worker} has been on ${file} for ${minutes(takenMs)} minutes without replying. Its pane is still moving, so it may be a long task, or a command of its own that never ends. If you expected the reply sooner, tell the user to look at that pane. ATHENA says this once, and still tells you when the reply appears.`;
+  return `ATHENA orchestrator: ${worker} has been on ${file} for ${minutes(takenMs)} minutes without replying. Its pane is still moving, so it may be a long task, or a command of its own that never ends. ATHENA has not closed it and will not: do not stop or replace it on your own because of this notice. If you expected the reply sooner, tell the user, who can look at that pane and decide. ATHENA says this once, and still tells you when the reply appears.`;
 }
 
 function ignoredTasksMessage(files: string[], tasksDir: string): string {
