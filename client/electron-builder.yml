@@ -5,7 +5,7 @@
 #   productName  what the user sees: the program file, the shortcuts and the window. Changing it later moves no data,
 #                because the profile and state folders are named in electron/app-profile.ts, not after it.
 appId: app.athena.fork
-productName: ATHENAv1.0
+productName: ATHENA Fork
 extraMetadata:
   name: athena-fork
 icon: build/icon.png
