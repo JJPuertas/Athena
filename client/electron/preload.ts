@@ -153,6 +153,11 @@ export type WorkspaceApi = {
   checkAgentCli: (kind: AgentCliKind) => Promise<AgentCliStatus>;
   refreshAgentPath: () => Promise<boolean>;
   getDroppedFilePaths: (files: File[]) => Promise<string[]>;
+  readClipboardText: () => Promise<string>;
+  writeClipboardText: (text: string) => Promise<void>;
+  showTerminalContextMenu: (
+    request: { hasSelection: boolean; link: string | null },
+  ) => Promise<"copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null>;
   openExternalUrl: (url: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;
   showAttentionNotification: (request: AttentionNotificationRequest) => Promise<boolean>;
@@ -311,6 +316,9 @@ const api: WorkspaceApi = {
   checkAgentCli: (kind) => ipcRenderer.invoke("agents:check", kind),
   refreshAgentPath: () => ipcRenderer.invoke("agents:refreshPath"),
   getDroppedFilePaths: async (files) => files.map((file) => webUtils.getPathForFile(file)).filter(Boolean),
+  readClipboardText: () => ipcRenderer.invoke("clipboard:readText"),
+  writeClipboardText: (text) => ipcRenderer.invoke("clipboard:writeText", text),
+  showTerminalContextMenu: (request) => ipcRenderer.invoke("terminal:contextMenu", request),
   openExternalUrl: (url) => ipcRenderer.invoke("shell:openExternal", url),
   openPath: (path) => ipcRenderer.invoke("shell:openPath", path),
   showAttentionNotification: (request) => ipcRenderer.invoke("attention:notify", request),

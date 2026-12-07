@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -56,6 +56,7 @@ import {
 } from "./agent-cli.js";
 import { toWorkspacePath, type WorkspacePath } from "./platform.js";
 import { getPreferences, setPreference } from "./preferences.js";
+import { showTerminalContextMenu, type TerminalContextMenuChoice } from "./terminal-context-menu.js";
 import { THEME_PREFERENCE_KEY, themeWindowBackground } from "./theme-window.js";
 import {
   acknowledgeEmbeddedTerminalOutput,
@@ -213,6 +214,12 @@ export function registerIpcHandlers(appRoot: string): void {
     await shell.openExternal(url);
     return true;
   });
+  handle("clipboard:readText", (): Promise<string> => clipboard.readText());
+  handle("clipboard:writeText", async (_event, value: unknown): Promise<void> => {
+    if (typeof value === "string") await clipboard.writeText(value);
+  });
+  handle("terminal:contextMenu", (event, value: unknown): Promise<TerminalContextMenuChoice> =>
+    showTerminalContextMenu(BrowserWindow.fromWebContents(event.sender), value));
   handle("shell:openPath", async (_event, value: string): Promise<boolean> => {
     if (typeof value !== "string" || !value.trim()) return false;
     let stat: fs.Stats | null = null;
@@ -397,7 +404,8 @@ type IpcBreadcrumb = {
 const IPC_BREADCRUMB_CAPACITY = 64;
 const IPC_BREADCRUMB_FLUSH_DELAY_MS = 5_000;
 // Terminal input is user keystrokes (possibly secrets); record only its size.
-const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write"]);
+// What the user types, pastes or copies never reaches the breadcrumb file.
+const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboard:writeText"]);
 // Per-keystroke, per-resize, list and polling channels. Everything else is
 // written through synchronously before its handler runs.
 const IPC_HOT_CHANNELS = new Set([
