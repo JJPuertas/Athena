@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -191,4 +192,29 @@ test("the installer installs beside the official ATHENA: its own id, folder, pro
   assert.notEqual(top.productName.toLowerCase(), OFFICIAL.executable.toLowerCase());
   // No update feed.
   assert.equal(top.publish, "null");
+});
+
+// The official ATHENA's icon files, by SHA-256. With both programs on the taskbar the icon is what tells them apart,
+// and a merge from the original would bring these back.
+const OFFICIAL_ICONS = {
+  "build/icon.ico": "ecba0e727ddfec0e5621ccd9782543174fdeb5465940cca3dc957f099a3883ee",
+  "build/icon.png": "e400ac83e173462e57d70c813e290f616abca3be0c622cc81a42ea4225ce9256",
+  "build/icon-512.png": "16af3cdbdf70724252472d4bd96c7343eb338cabb07846a534ab046d954f11ff",
+  "build/icon-256.png": "025fd4760e72197224e9624d2f49bed5b054f20cf85cc0075aec988356dc5ed8",
+  "public/athena-icon-256.png": "025fd4760e72197224e9624d2f49bed5b054f20cf85cc0075aec988356dc5ed8",
+  "public/athena-icon-32.png": "bf4a65487ecb0f2858294c490d921197fa5701de963b4778f18ef8c67cceeffc",
+  "public/athena-icon-16.png": "d922e658a1232d572d597f99b51c3362eeb250b7a8bf813bd0790d01f10c175d",
+};
+
+test("the icon is this build's own: no icon file is the official ATHENA's", () => {
+  for (const [file, official] of Object.entries(OFFICIAL_ICONS)) {
+    const hash = createHash("sha256").update(fs.readFileSync(path.join(clientRoot, file))).digest("hex");
+    assert.notEqual(hash, official, `${file} is the official ATHENA's icon`);
+  }
+});
+
+test("the Windows icon holds every size the shell draws, from the 16px title bar to the 256px tile", () => {
+  const ico = fs.readFileSync(path.join(clientRoot, "build", "icon.ico"));
+  const sizes = Array.from({ length: ico.readUInt16LE(4) }, (_, index) => ico[6 + 16 * index] || 256);
+  for (const size of [16, 32, 48, 256]) assert.ok(sizes.includes(size), `build/icon.ico has no ${size}px image`);
 });
