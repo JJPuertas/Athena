@@ -38,6 +38,66 @@ type TerminalReplayChunk = {
 
 const TERMINAL_REPLAY_CHUNK_TARGET_CHARS = 4_096;
 
+// DEC private modes a truncated replay puts back, with their value after a terminal reset. The output that set
+// them is gone by then, and without them a full-screen agent's frames pile up in the scrollback (alternate
+// screen), pasted text loses its bracketing, and the wheel and the mouse stop reaching the program.
+const RESTORED_MODE_DEFAULTS = new Map<number, boolean>([
+  [1049, false], [1047, false], [47, false],
+  [1, false], [7, true], [25, true],
+  [9, false], [1000, false], [1002, false], [1003, false], [1005, false], [1006, false], [1015, false], [1016, false],
+  [1004, false], [1007, false], [2004, false],
+]);
+const MODE_SEQUENCE = /\x1b\[\?([0-9;]*)([hl])|\x1bc/g;
+const UNFINISHED_MODE_SEQUENCE = /\x1b(?:\[(?:\?[0-9;]*)?)?$/;
+
+/** Follows the tracked modes through a stretch of the output stream, fed in order and in any chunking. */
+class TerminalModeTracker {
+  // Only the modes whose value differs from the reset default.
+  private readonly changed = new Map<number, boolean>();
+  private carry = "";
+
+  feed(text: string): void {
+    if (!text) return;
+    const data = this.carry ? this.carry + text : text;
+    this.carry = "";
+    if (data.indexOf("\x1b") < 0) return;
+    MODE_SEQUENCE.lastIndex = 0;
+    for (let match = MODE_SEQUENCE.exec(data); match; match = MODE_SEQUENCE.exec(data)) {
+      if (match[2] === undefined) {
+        this.changed.clear();
+        continue;
+      }
+      const on = match[2] === "h";
+      for (const part of match[1].split(";")) {
+        const mode = Number(part);
+        const reset = RESTORED_MODE_DEFAULTS.get(mode);
+        if (reset === undefined || part === "") continue;
+        if (on === reset) this.changed.delete(mode);
+        else this.changed.set(mode, on);
+      }
+    }
+    const unfinished = UNFINISHED_MODE_SEQUENCE.exec(data);
+    if (unfinished && unfinished[0].length <= 64) this.carry = unfinished[0];
+  }
+
+  clone(): TerminalModeTracker {
+    const copy = new TerminalModeTracker();
+    for (const [mode, on] of this.changed) copy.changed.set(mode, on);
+    copy.carry = this.carry;
+    return copy;
+  }
+
+  /** The sequences that take a freshly reset terminal to the tracked state; the alternate screen first. */
+  restoreSequence(): string {
+    let sequence = "";
+    for (const mode of RESTORED_MODE_DEFAULTS.keys()) {
+      const on = this.changed.get(mode);
+      if (on !== undefined) sequence += `\x1b[?${mode}${on ? "h" : "l"}`;
+    }
+    return sequence;
+  }
+}
+
 /**
  * Chunked rolling replay storage. Appends are O(1) and do not parse the VT
  * stream: parser state is computed lazily, only for the regions a trim or a
@@ -45,7 +105,8 @@ const TERMINAL_REPLAY_CHUNK_TARGET_CHARS = 4_096;
  * is scanned at most once as it moves through the buffer. Terminals whose
  * output never reaches the retention budget therefore pay no parsing cost.
  * When the budget rolls over, the first retained code unit is moved to a VT
- * parser-safe boundary and the returned replay declares the gap/reset.
+ * parser-safe boundary and the returned replay declares the gap/reset, then
+ * restores the terminal modes that were on at that boundary.
  */
 export class BoundedTerminalReplayBuffer {
   private readonly chunks: TerminalReplayChunk[] = [];
@@ -54,6 +115,8 @@ export class BoundedTerminalReplayBuffer {
   // Stream parser state at the next appended code unit when every chunk has
   // been trimmed away (e.g. an unterminated OSC string consumed the budget).
   private stateWhenEmpty: AnsiParserState = TEXT;
+  // The terminal modes at the first retained code unit: every trimmed stretch passes through here, in order.
+  private readonly modesAtStart = new TerminalModeTracker();
 
   constructor(private readonly maxChars: number) {}
 
@@ -85,7 +148,7 @@ export class BoundedTerminalReplayBuffer {
     if (boundedMax < TERMINAL_OUTPUT_TRUNCATED_NOTICE.length) {
       return "[truncated]".slice(0, boundedMax);
     }
-    return `${TERMINAL_OUTPUT_TRUNCATED_NOTICE}${value}`;
+    return `${TERMINAL_OUTPUT_TRUNCATED_NOTICE}${this.modesAtStart.restoreSequence()}${value}`;
   }
 
   /**
@@ -122,7 +185,10 @@ export class BoundedTerminalReplayBuffer {
         for (let tailIndex = chunkIndex + 1; tailIndex < this.chunks.length; tailIndex += 1) {
           parts.push(this.chunks[tailIndex].data);
         }
-        return `${TERMINAL_OUTPUT_TRUNCATED_NOTICE}${parts.join("")}`;
+        const modes = this.modesAtStart.clone();
+        for (let skipped = 0; skipped < chunkIndex; skipped += 1) modes.feed(this.chunks[skipped].data);
+        modes.feed(chunk.data.slice(0, safeOffset));
+        return `${TERMINAL_OUTPUT_TRUNCATED_NOTICE}${modes.restoreSequence()}${parts.join("")}`;
       }
       state = lastScanEndState;
       const next = this.chunks[chunkIndex + 1];
@@ -169,6 +235,7 @@ export class BoundedTerminalReplayBuffer {
       const safeOffset = firstSafeOffset(chunk.data, chunk.startState as AnsiParserState, toDrop);
       if (safeOffset >= 0) {
         if (safeOffset > 0) {
+          this.modesAtStart.feed(chunk.data.slice(0, safeOffset));
           chunk.data = chunk.data.slice(safeOffset);
           this.chars -= safeOffset;
         }
@@ -184,6 +251,7 @@ export class BoundedTerminalReplayBuffer {
     const chunk = this.chunks.shift();
     if (!chunk) return;
     this.chars -= chunk.data.length;
+    this.modesAtStart.feed(chunk.data);
     const next = this.chunks[0];
     if (next && next.startState !== UNKNOWN_STATE) return;
     const endState = knownEndState

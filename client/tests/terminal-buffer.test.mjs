@@ -256,3 +256,74 @@ test("main-side attention scanning remains bounded to the newest 4k chars", () =
   const floodThenPrompt = scanned(`${"x".repeat(TERMINAL_ATTENTION_SCAN_MAX_CHARS * 3)} Do you want to proceed?`);
   assert.equal(matchAttentionPrompt(floodThenPrompt)?.reason, "approval");
 });
+
+// What a truncated replay must put back: the terminal modes that were on where the retained output begins.
+const ESC = String.fromCharCode(27);
+const mode = (number, on = true) => `${ESC}[?${number}${on ? "h" : "l"}`;
+const afterNotice = (replay) => {
+  assert.ok(replay.startsWith(TERMINAL_OUTPUT_TRUNCATED_NOTICE), "a truncated replay declares the gap");
+  return replay.slice(TERMINAL_OUTPUT_TRUNCATED_NOTICE.length);
+};
+
+test("a truncated replay restores the alternate screen and bracketed paste the agent had turned on", () => {
+  const buffer = new BoundedTerminalReplayBuffer(2_000);
+  buffer.append(`${mode(1049)}${mode(2004)}${mode(1004)}`);
+  for (let line = 0; line < 400; line += 1) buffer.append(`frame ${line} of a full screen redraw\r\n`);
+
+  const replay = afterNotice(buffer.value());
+  // The alternate screen comes first, so the retained frames are drawn on it and never reach the scrollback.
+  assert.ok(replay.startsWith(mode(1049)), JSON.stringify(replay.slice(0, 40)));
+  const restored = replay.slice(0, replay.indexOf("frame"));
+  assert.ok(restored.includes(mode(2004)), "bracketed paste");
+  assert.ok(restored.includes(mode(1004)), "focus reporting");
+  assert.ok(replay.endsWith("frame 399 of a full screen redraw\r\n"));
+});
+
+test("a truncated replay restores only what is still on: modes turned off, or cleared by a reset, stay off", () => {
+  const buffer = new BoundedTerminalReplayBuffer(2_000);
+  buffer.append(`${mode(1000)}${mode(1006)}${mode(1049)}text${mode(1049, false)}${mode(1000, false)}`);
+  for (let line = 0; line < 400; line += 1) buffer.append(`line ${line}\r\n`);
+  // The mode sequences a replay opens with, before the first retained output.
+  const restored = /^(?:\x1b\[\?[0-9;]*[hl])*/.exec(afterNotice(buffer.value()))[0];
+  assert.equal(restored, mode(1006));
+
+  const reset = new BoundedTerminalReplayBuffer(2_000);
+  reset.append(`${mode(2004)}${mode(1049)}${ESC}c`);
+  for (let line = 0; line < 400; line += 1) reset.append(`line ${line}\r\n`);
+  assert.equal(/^(?:\x1b\[\?[0-9;]*[hl])*/.exec(afterNotice(reset.value()))[0], "", "a full reset clears every mode");
+});
+
+test("a truncated replay restores modes that default to on and were turned off, and several modes set at once", () => {
+  const buffer = new BoundedTerminalReplayBuffer(2_000);
+  buffer.append(`${mode(25, false)}${ESC}[?1002;1006h`);
+  for (let line = 0; line < 400; line += 1) buffer.append(`line ${line}\r\n`);
+  let restored = afterNotice(buffer.value());
+  restored = restored.slice(0, restored.indexOf("line"));
+  assert.ok(restored.includes(mode(25, false)), "hidden cursor");
+  assert.ok(restored.includes(mode(1002)) && restored.includes(mode(1006)), JSON.stringify(restored));
+});
+
+test("mode sequences split across appended chunks are still tracked", () => {
+  const buffer = new BoundedTerminalReplayBuffer(2_000);
+  const sequence = mode(2004);
+  for (const unit of sequence) buffer.append(unit);
+  for (let line = 0; line < 300; line += 1) buffer.append(`${"x".repeat(5000)}\r\n`);
+  assert.ok(afterNotice(buffer.value()).startsWith(sequence));
+});
+
+test("a bounded replay inside the retained output restores the modes in force at its own cut", () => {
+  const buffer = new BoundedTerminalReplayBuffer(100_000);
+  buffer.append(`${mode(2004)}`);
+  for (let line = 0; line < 100; line += 1) buffer.append(`early ${line}\r\n`);
+  buffer.append(`${mode(1049)}`);
+  for (let line = 0; line < 400; line += 1) buffer.append(`late ${line}\r\n`);
+
+  const replay = afterNotice(buffer.replay(2_000));
+  const restored = replay.slice(0, replay.indexOf("late"));
+  assert.ok(restored.startsWith(mode(1049)) && restored.includes(mode(2004)), JSON.stringify(restored));
+  // Output that fits needs nothing restored: it still carries its own sequences.
+  assert.equal(new BoundedTerminalReplayBuffer(10_000).value(), "");
+  const whole = new BoundedTerminalReplayBuffer(10_000);
+  whole.append(`${mode(2004)}hello`);
+  assert.equal(whole.value(), `${mode(2004)}hello`);
+});

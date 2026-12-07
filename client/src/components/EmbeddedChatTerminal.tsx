@@ -26,6 +26,7 @@ import { ChatTranscriptParser, SNAPSHOT_PARSE_CHARS, type ChatBlock } from "../c
 import { isNearScrollBottom } from "../embedded-scroll";
 import { nativeChatView, nextUnrecordedCheck, unrecordedPrompt, withTerminalTail } from "../native-chat";
 import { useNativeChat } from "../use-native-chat";
+import { releaseLiveTerminal } from "./live-terminal";
 import "./chat.css";
 
 type Props = {
@@ -272,6 +273,8 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
       renderPendingExit();
     };
 
+    // The chat reads the pane's output itself: a terminal still reading it would fight over main's cursor.
+    releaseLiveTerminal(session.id);
     const removeData = desktop.onEmbeddedTerminalDataFor(session.id, applyPayload);
     void attachStream();
     const removeExit = desktop.onEmbeddedTerminalExit((payload) => {

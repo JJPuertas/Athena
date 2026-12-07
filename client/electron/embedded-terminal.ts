@@ -250,7 +250,6 @@ export function hasPendingEmbeddedTerminalRestoreAttempts(): boolean {
 
 const terminals = new Map<string, ManagedTerminal>();
 const MAX_BUFFER_CHARS = 200_000;
-const RENDERER_REPLAY_MAX_CHARS = 64 * 1024;
 // One renderer delivery carries at most this much live output (always at
 // least one sequence), so a consumer catching up parses bounded batches
 // instead of one huge write that could outlive its ACK timeout.
@@ -381,8 +380,9 @@ export function getEmbeddedTerminalBuffer(id: string): string {
   return outputStream.getBuffer(id);
 }
 
+// A pane's terminal attaches once and then keeps reading (live-terminal.ts), so it is replayed everything
+// retained: what it missed before attaching is the start of its conversation.
 const RENDERER_STREAM_OPTIONS = {
-  replayMaxChars: RENDERER_REPLAY_MAX_CHARS,
   maxBatchChars: RENDERER_BATCH_MAX_CHARS,
 };
 
