@@ -20,21 +20,15 @@ const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 // How far a wrapped line is followed up and down from the row asked about. An address never needs more.
 const MAX_WRAPPED_ROWS = 64;
 
-/**
- * The web addresses that touch row `lineNumber` (1-based). A line too long for the pane is wrapped over several
- * rows; they are read as the one line they are, so an address is found whole from any of its rows. Looking at
- * one row at a time used to cut such an address at the pane's edge and open the wrong page.
- */
-export function findTerminalUrls(buffer: TerminalLinkBuffer, lineNumber: number): TerminalUrlMatch[] {
+// The text of the whole line that row `lineNumber` belongs to, and the cell each of its UTF-16 units sits in: a
+// double-width character is one unit over two cells, an emoji two units in one.
+function logicalLine(buffer: TerminalLinkBuffer, lineNumber: number): { text: string; cells: Array<{ x: number; y: number }> } | null {
   const row = lineNumber - 1;
-  if (!buffer.getLine(row)) return [];
+  if (!buffer.getLine(row)) return null;
   let first = row;
   while (first > 0 && row - first < MAX_WRAPPED_ROWS && buffer.getLine(first)?.isWrapped) first -= 1;
   let last = row;
   while (last - row < MAX_WRAPPED_ROWS && buffer.getLine(last + 1)?.isWrapped) last += 1;
-
-  // The text of the whole line, and the cell each of its UTF-16 units sits in: a double-width character is one
-  // unit over two cells, an emoji two units in one.
   let text = "";
   const cells: Array<{ x: number; y: number }> = [];
   for (let y = first; y <= last; y += 1) {
@@ -49,6 +43,18 @@ export function findTerminalUrls(buffer: TerminalLinkBuffer, lineNumber: number)
       text += chars;
     }
   }
+  return { text, cells };
+}
+
+/**
+ * The web addresses that touch row `lineNumber` (1-based). A line too long for the pane is wrapped over several
+ * rows; they are read as the one line they are, so an address is found whole from any of its rows. Looking at
+ * one row at a time used to cut such an address at the pane's edge and open the wrong page.
+ */
+export function findTerminalUrls(buffer: TerminalLinkBuffer, lineNumber: number): TerminalUrlMatch[] {
+  const line = logicalLine(buffer, lineNumber);
+  if (!line) return [];
+  const { text, cells } = line;
 
   const matches: TerminalUrlMatch[] = [];
   for (const match of text.matchAll(URL_PATTERN)) {
@@ -58,6 +64,39 @@ export function findTerminalUrls(buffer: TerminalLinkBuffer, lineNumber: number)
     const end = cells[match.index + url.length - 1];
     if (!start || !end || start.y > lineNumber || end.y < lineNumber) continue;
     matches.push({ url, start: { ...start }, end: { ...end } });
+  }
+  return matches;
+}
+
+export type TerminalPathMatch = { path: string; start: { x: number; y: number }; end: { x: number; y: number } };
+
+// What may be a file: a drive path, or something with a folder in it ("src/app.ts", "..\lib\x.py"), with the
+// ":line" or ":line:column" agents and compilers add. Whether it is a file is for whoever can look on the disk.
+const PATH_PATTERN = /(?:[A-Za-z]:[\\/]|\.{1,2}[\\/])?(?:[\w@.+~-]+[\\/])+[\w@.+~-]+(?::\d+(?::\d+)?)?|[A-Za-z]:[\\/][\w@.+~-]+(?::\d+(?::\d+)?)?/g;
+const MAX_PATHS_PER_LINE = 12;
+
+/**
+ * The texts on row `lineNumber` (1-based) that look like file paths, without the ones inside a web address. A
+ * path's range covers its ":line:column"; the path itself does not carry it.
+ */
+export function findTerminalPaths(buffer: TerminalLinkBuffer, lineNumber: number): TerminalPathMatch[] {
+  const line = logicalLine(buffer, lineNumber);
+  if (!line) return [];
+  const { text, cells } = line;
+  const urls = Array.from(text.matchAll(URL_PATTERN), (match) => [match.index ?? 0, (match.index ?? 0) + match[0].length]);
+
+  const matches: TerminalPathMatch[] = [];
+  for (const match of text.matchAll(PATH_PATTERN)) {
+    if (match.index === undefined || matches.length >= MAX_PATHS_PER_LINE) continue;
+    const from = match.index;
+    // A sentence's full stop is not part of the name.
+    const shown = match[0].replace(/\.+$/, "");
+    const path = shown.replace(/(?::\d+){1,2}$/, "").replace(/\.+$/, "");
+    if (!path || urls.some(([urlStart, urlEnd]) => from < urlEnd && from + shown.length > urlStart)) continue;
+    const start = cells[from];
+    const end = cells[from + shown.length - 1];
+    if (!start || !end || start.y > lineNumber || end.y < lineNumber) continue;
+    matches.push({ path, start: { ...start }, end: { ...end } });
   }
   return matches;
 }

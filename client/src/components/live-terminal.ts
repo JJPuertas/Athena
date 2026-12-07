@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ILink, type ITheme } from "@xterm/xterm";
-import { findTerminalUrls, terminalLinkTarget } from "../terminal-links";
+import { findTerminalPaths, findTerminalUrls, terminalLinkTarget } from "../terminal-links";
 import {
   defaultTerminalAppearance,
   getTerminalAppearance,
@@ -17,7 +17,13 @@ import {
   type EmbeddedTerminalExitPayload,
 } from "../electron";
 import { terminalUsesMouseWheelProtocol } from "../embedded-scroll";
-import { clipboardTextFromOsc52, terminalClipboardKey, terminalViewKey, tidyCopiedText } from "../terminal-clipboard";
+import {
+  clipboardTextFromOsc52,
+  pasteNeedsConfirmation,
+  terminalClipboardKey,
+  terminalViewKey,
+  tidyCopiedText,
+} from "../terminal-clipboard";
 import { subscribeTerminalWindowReturn } from "../terminal-lifecycle";
 
 // One xterm per pane, kept for as long as the pane exists. A pane's view comes and goes (another workspace is
@@ -26,8 +32,6 @@ import { subscribeTerminalWindowReturn } from "../terminal-lifecycle";
 // were the modes its program had set. Here the view only moves the terminal's element in and out of the page;
 // the terminal keeps reading its pane's output while it is out, so scrolling up shows everything it printed.
 
-/** Lines a pane keeps above the screen. */
-export const TERMINAL_SCROLLBACK_LINES = 10_000;
 // The size panes are spawned with (embedded-terminal.ts): output that arrives before the first fit was laid
 // out for it.
 const SPAWN_COLS = 96;
@@ -75,10 +79,10 @@ if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV) {
 }
 
 /** The pane's terminal, created the first time its view shows. */
-export function liveTerminalFor(sessionId: string): LiveTerminal {
+export function liveTerminalFor(sessionId: string, workspace: string): LiveTerminal {
   let live = liveTerminals.get(sessionId);
   if (!live) {
-    live = createLiveTerminal(sessionId);
+    live = createLiveTerminal(sessionId, workspace);
     liveTerminals.set(sessionId, live);
   }
   return live;
@@ -164,7 +168,26 @@ function releaseWebglContexts(container: HTMLElement): void {
   }
 }
 
-function createLiveTerminal(sessionId: string): LiveTerminal {
+// Whether a text a pane printed is a file that exists, asked of the main process once in a while: the answer
+// only decides if the text is a link.
+const PATH_ANSWER_TTL_MS = 15_000;
+const pathAnswers = new Map<string, { at: number; path: string | null }>();
+
+async function existingPaths(workspace: string, candidates: string[]): Promise<Array<string | null>> {
+  const now = Date.now();
+  const unknown = candidates.filter((candidate) => {
+    const answer = pathAnswers.get(`${workspace}\n${candidate}`);
+    return !answer || now - answer.at > PATH_ANSWER_TTL_MS;
+  });
+  if (unknown.length > 0) {
+    const resolved = await desktop.resolveTerminalPaths(workspace, unknown).catch(() => [] as Array<string | null>);
+    unknown.forEach((candidate, index) => pathAnswers.set(`${workspace}\n${candidate}`, { at: now, path: resolved[index] ?? null }));
+    if (pathAnswers.size > 2_000) pathAnswers.clear();
+  }
+  return candidates.map((candidate) => pathAnswers.get(`${workspace}\n${candidate}`)?.path ?? null);
+}
+
+function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal {
   const initialAppearance = getTerminalAppearance();
   const terminal = new Terminal({
     // Blinking cursors keep xterm repainting even when output is idle. Keep
@@ -177,7 +200,8 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     fontFamily: terminalFontFamily(initialAppearance.font),
     fontSize: initialAppearance.fontSize,
     lineHeight: 1.2,
-    scrollback: TERMINAL_SCROLLBACK_LINES,
+    scrollback: initialAppearance.scrollback,
+    screenReaderMode: initialAppearance.screenReader,
     convertEol: false,
     theme: readTerminalTheme(),
     // Find marks its matches with decorations, which xterm still files under proposed API.
@@ -225,6 +249,34 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
   const changeFontSize = (next: number) => {
     requestTerminalAppearance({ ...getTerminalAppearance(), fontSize: next });
   };
+  // The files and folders a program names, when they exist: a click shows them in their folder.
+  const pathLinkDisposable = terminal.registerLinkProvider({
+    provideLinks: (bufferLineNumber, callback) => {
+      const found = findTerminalPaths(terminal.buffer.active, bufferLineNumber);
+      if (found.length === 0) {
+        callback(undefined);
+        return;
+      }
+      void existingPaths(workspace, found.map((match) => match.path)).then((resolved) => {
+        const links: ILink[] = [];
+        found.forEach((match, index) => {
+          const target = resolved[index];
+          if (!target) return;
+          links.push({
+            range: { start: match.start, end: match.end },
+            text: target,
+            decorations: { pointerCursor: true, underline: true },
+            activate: (event, path) => {
+              if (event.button === 0) void desktop.revealPath(path).catch(() => undefined);
+            },
+            hover: () => { host.title = `${target}\nClick to show it in its folder`; },
+            leave: () => host.removeAttribute("title"),
+          });
+        });
+        callback(links.length > 0 ? links : undefined);
+      });
+    },
+  });
   // The link under the pointer, for the tooltip and the right-click menu. An embedded link's text need not be
   // its address, so the address is shown before it is followed.
   let pointedLink: string | null = null;
@@ -312,6 +364,8 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
   let appearanceRequest = 0;
   const removeAppearance = subscribeTerminalAppearance((next) => {
     const request = ++appearanceRequest;
+    terminal.options.scrollback = next.scrollback;
+    terminal.options.screenReaderMode = next.screenReader;
     void whenTerminalFontReady(next).then(() => {
       if (disposed || request !== appearanceRequest) return;
       terminal.options.fontFamily = terminalFontFamily(next.font);
@@ -504,11 +558,25 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     return true;
   };
   const pasteClipboard = (whenEmpty = "") => {
-    void desktop.readClipboardText().catch(() => "").then((text) => {
+    void desktop.readClipboardText().catch(() => "").then(async (text) => {
       if (disposed) return;
+      if (!text) {
+        if (whenEmpty) void desktop.writeEmbeddedTerminal(sessionId, whenEmpty).catch(() => undefined);
+        return;
+      }
+      // A plain shell runs every pasted line as it arrives: the user sees them first. An agent takes the whole
+      // paste as text, so it never asks.
+      const lines = pasteNeedsConfirmation(text, terminal.modes.bracketedPasteMode);
+      if (lines > 0) {
+        const confirmed = await desktop.confirmMultilinePaste({ lines, preview: text.slice(0, 1_000) }).catch(() => false);
+        if (!confirmed || disposed) {
+          terminal.focus();
+          return;
+        }
+      }
       // paste() turns line breaks into the Enter a terminal sends and brackets the text when the program asked.
-      if (text) terminal.paste(text);
-      else if (whenEmpty) void desktop.writeEmbeddedTerminal(sessionId, whenEmpty).catch(() => undefined);
+      terminal.paste(text);
+      terminal.focus();
     });
   };
   // A program that draws its own selection copies by asking the terminal (OSC 52). xterm ignores the request
@@ -739,6 +807,7 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       removeExit();
       dataDisposable.dispose();
       programCopyDisposable.dispose();
+      pathLinkDisposable.dispose();
       linkDisposable.dispose();
       terminal.dispose();
     },

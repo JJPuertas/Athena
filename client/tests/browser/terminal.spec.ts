@@ -414,6 +414,15 @@ test("Ctrl+F finds text anywhere in the conversation and walks through the match
   await setIo(page, { written: [] });
   await page.keyboard.type("x");
   await expect.poll(async () => (await io(page)).written.join("")).toBe("x");
+
+  // Typing right after the shortcut loses nothing, and the last search is there to be replaced.
+  await page.keyboard.press("Control+f");
+  await page.keyboard.type("line 0200");
+  await expect(findBar(page).getByRole("searchbox")).toHaveValue("line 0200");
+  await expect(findBar(page)).toContainText("1 of 1");
+  await page.keyboard.press("Control+f");
+  await page.keyboard.type("0380");
+  await expect(findBar(page).getByRole("searchbox")).toHaveValue("0380");
 });
 
 test("buttons and Ctrl+Home / Ctrl+End jump to the start and the end of the conversation", async ({ page }) => {
@@ -474,4 +483,80 @@ test("Ctrl and the wheel, or Ctrl+Plus and Ctrl+Minus, change the size of the te
   await page.keyboard.press("Control+0");
   await expect.poll(size).toBe(12);
   await expect.poll(rowHeight).toBe(before);
+});
+
+const more = (page: Page) => page.evaluate(() => {
+  const state = (window as any).appTest.terminalIo;
+  return { pasteQuestions: state.pasteQuestions as any[], revealed: state.revealed as string[] };
+});
+
+test("pasting several lines into a shell asks first, because each line would run; an agent takes them as text", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "$ ");
+  await page.locator(".terminalPane .xterm-helper-textarea").focus();
+  const commands = "git stash" + "\n" + "git checkout main" + "\n" + "git clean -fd";
+
+  await setIo(page, { clipboard: commands, pasteAnswer: false });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await more(page)).pasteQuestions.length).toBe(1);
+  expect((await more(page)).pasteQuestions[0]).toMatchObject({ lines: 3 });
+  expect((await io(page)).written).toEqual([]);
+
+  await setIo(page, { pasteAnswer: true });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe(commands.replace(/\n/g, "\r"));
+
+  // One line never asks, and neither does a program that takes a paste as one piece of text.
+  await setIo(page, { clipboard: "git status", written: [] });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("git status");
+  await emit(page, id, "\x1b[?2004h");
+  await setIo(page, { clipboard: commands, written: [] });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toContain("git clean -fd");
+  expect((await more(page)).pasteQuestions.length).toBe(2);
+});
+
+test("a file an agent names can be clicked to show it in its folder, if it exists", async ({ page }) => {
+  await page.evaluate(() => {
+    Object.assign((window as any).appTest.terminalIo.existingPaths, {
+      "src/components/App.tsx": "/srv/work/client-portal/src/components/App.tsx",
+      "D:\\work\\notes.md": "D:\\work\\notes.md",
+    });
+  });
+  const id = await openShell(page);
+  await emit(page, id, "Edited src/components/App.tsx:42 and D:\\work\\notes.md, but not gone/away.txt or and/or.\r\n");
+  await expect.poll(() => screenText(page)).toContain("gone/away.txt");
+
+  await clickText(page, "components/App.tsx");
+  await expect.poll(async () => (await more(page)).revealed).toEqual(["/srv/work/client-portal/src/components/App.tsx"]);
+  await clickText(page, "notes.md");
+  await expect.poll(async () => (await more(page)).revealed.length).toBe(2);
+  expect((await more(page)).revealed[1]).toBe("D:\\work\\notes.md");
+  await clickText(page, "gone/away.txt");
+  await clickText(page, "and/or");
+  await page.waitForTimeout(300);
+  expect((await more(page)).revealed.length).toBe(2);
+});
+
+test("Settings: how many lines a pane keeps, and screen reader support", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).first().click();
+  const history = page.getByRole("group", { name: "History" });
+  await expect(history.getByRole("button", { name: "10,000" })).toHaveAttribute("aria-pressed", "true");
+  await history.getByRole("button", { name: "2,000" }).click();
+  await page.getByRole("group", { name: "Screen reader support" }).getByRole("button", { name: "On" }).click();
+  expect(await page.evaluate(() => [
+    localStorage.getItem("context-workspace:terminalScrollback"),
+    localStorage.getItem("context-workspace:terminalScreenReader"),
+  ])).toEqual(["2000", "1"]);
+
+  await page.getByRole("button", { name: "Command Room" }).first().click();
+  const id = await openShell(page);
+  await printConversation(page, id, 3000);
+  await scrollToTop(page);
+  // With 2,000 lines kept, the first thousand of 3,000 are gone.
+  expect(await screenText(page)).not.toContain("answer line 0001");
+  expect(await screenText(page)).toMatch(/answer line 1\d\d\d/);
+  // Screen readers get the terminal's text as a live region.
+  await expect(page.locator(".terminalPane .xterm-accessibility")).toHaveCount(1);
 });

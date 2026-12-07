@@ -1,4 +1,5 @@
 import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SAFE_EXTERNAL_PROTOCOLS = new Set(["http:", "https:"]);
@@ -41,4 +42,22 @@ export function localPathFromFileUrl(
   } catch {
     return null;
   }
+}
+
+/**
+ * The local path a text in a pane names, or null: as it is when absolute, inside the pane's workspace when not.
+ * Only a path on a local drive is ever looked at. A network path would make the machine knock on a server, and
+ * the text comes from whatever the agent printed.
+ */
+export function resolveLocalPath(workspace: string, candidate: string, platform: NodeJS.Platform = process.platform): string | null {
+  if (typeof candidate !== "string" || !candidate.trim() || candidate.length > 400 || candidate.includes("\0")) return null;
+  const flavour = platform === "win32" ? path.win32 : path.posix;
+  const isLocal = (value: string) => (platform === "win32" ? /^[A-Za-z]:[\\/]/.test(value) : value.startsWith("/") && !value.startsWith("//"));
+  const named = candidate.trim();
+  if (flavour.isAbsolute(named) || /^[A-Za-z]:/.test(named)) {
+    return isLocal(named) ? flavour.normalize(named) : null;
+  }
+  if (typeof workspace !== "string" || !isLocal(workspace)) return null;
+  const resolved = flavour.resolve(workspace, named);
+  return isLocal(resolved) ? resolved : null;
 }

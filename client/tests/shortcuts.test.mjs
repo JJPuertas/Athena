@@ -83,10 +83,20 @@ test("terminal appearance changes reach subscribers once", () => {
   const seen = [];
   const unsubscribe = subscribeTerminalAppearance((appearance) => seen.push(appearance));
   const start = getTerminalAppearance();
-  setTerminalAppearance({ font: "system", fontSize: 15 });
-  setTerminalAppearance({ font: "system", fontSize: 15 });
-  setTerminalAppearance({ font: "system", fontSize: 99 });
+  setTerminalAppearance({ ...start, font: "system", fontSize: 15 });
+  setTerminalAppearance({ ...start, font: "system", fontSize: 15 });
+  setTerminalAppearance({ ...start, font: "system", fontSize: 99 });
+  // The lines a pane keeps and screen reader support travel with the font; a size that is not offered falls back.
+  setTerminalAppearance({ font: "system", fontSize: 99, scrollback: 25_000, screenReader: true });
+  setTerminalAppearance({ font: "system", fontSize: 99, scrollback: 123, screenReader: true });
   unsubscribe();
   setTerminalAppearance(start);
-  assert.deepEqual(seen, [{ font: "system", fontSize: 15 }, { font: "system", fontSize: maxTerminalFontSize }]);
+  assert.deepEqual(seen, [
+    { ...start, font: "system", fontSize: 15 },
+    { ...start, font: "system", fontSize: maxTerminalFontSize },
+    { font: "system", fontSize: maxTerminalFontSize, scrollback: 25_000, screenReader: true },
+    { font: "system", fontSize: maxTerminalFontSize, scrollback: start.scrollback, screenReader: true },
+  ]);
+  assert.equal(start.scrollback, 10_000);
+  assert.equal(start.screenReader, false);
 });

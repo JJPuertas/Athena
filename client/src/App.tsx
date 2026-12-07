@@ -60,8 +60,12 @@ import {
   parseTerminalFontSize,
   handleTerminalAppearanceRequests,
   setTerminalAppearance as publishTerminalAppearance,
+  normalizeTerminalAppearance,
+  parseTerminalScrollback,
   terminalFontSizeStorageKey,
   terminalFontStorageKey,
+  terminalScreenReaderStorageKey,
+  terminalScrollbackStorageKey,
   type TerminalAppearance,
 } from "./terminal-appearance";
 import { isMacPlatform, shortcutKeysFor, type ShortcutId } from "./shortcuts";
@@ -170,6 +174,8 @@ function readTerminalAppearancePreference(read: (key: string) => string | null):
   return {
     font: parseTerminalFont(read(terminalFontStorageKey)) ?? defaultTerminalAppearance.font,
     fontSize: parseTerminalFontSize(read(terminalFontSizeStorageKey)) ?? defaultTerminalAppearance.fontSize,
+    scrollback: parseTerminalScrollback(read(terminalScrollbackStorageKey)) ?? defaultTerminalAppearance.scrollback,
+    screenReader: read(terminalScreenReaderStorageKey) === "1",
   };
 }
 
@@ -323,10 +329,12 @@ export function App() {
   useEffect(() => handleTerminalAppearanceRequests((next) => setTerminalAppearance(next)), []);
 
   function setTerminalAppearance(next: TerminalAppearance) {
-    const normalized = { font: next.font, fontSize: clampTerminalFontSize(next.fontSize) };
+    const normalized = normalizeTerminalAppearance(next);
     setTerminalAppearanceState(normalized);
     writeStorageValue(terminalFontStorageKey, normalized.font);
     writeStorageValue(terminalFontSizeStorageKey, String(normalized.fontSize));
+    writeStorageValue(terminalScrollbackStorageKey, String(normalized.scrollback));
+    writeStorageValue(terminalScreenReaderStorageKey, normalized.screenReader ? "1" : "0");
   }
 
   // window.prompt() is not implemented in Electron; this is the in-app equivalent.

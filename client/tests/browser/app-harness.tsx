@@ -96,6 +96,20 @@ const terminalIo = {
   opened: [] as string[],
   openedFiles: [] as string[],
 };
+// Pasting several lines where each one would run asks first; the files a pane names exist or not, and the ones
+// that do can be shown in their folder.
+Object.assign(terminalIo, {
+  pasteQuestions: [] as unknown[],
+  pasteAnswer: true,
+  existingPaths: {} as Record<string, string>,
+  revealed: [] as string[],
+});
+const more = terminalIo as typeof terminalIo & {
+  pasteQuestions: unknown[]; pasteAnswer: boolean; existingPaths: Record<string, string>; revealed: string[];
+};
+desktop.confirmMultilinePaste = async (request) => { more.pasteQuestions.push(request); return more.pasteAnswer; };
+desktop.resolveTerminalPaths = async (_workspace, paths) => paths.map((path) => more.existingPaths[path] ?? null);
+desktop.revealPath = async (path) => { more.revealed.push(path); return true; };
 desktop.openExternalUrl = async (url) => { terminalIo.opened.push(url); return true; };
 desktop.openFileLink = async (url) => { terminalIo.openedFiles.push(url); return true; };
 desktop.readClipboardText = async () => terminalIo.clipboard;
