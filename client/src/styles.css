@@ -355,6 +355,7 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
 }
+.appBody.sidebarCollapsed { grid-template-columns: 48px minmax(0, 1fr); }
 .appBody > .workspaceSurface { min-width: 0; }
 
 /* ── WORKSPACE SIDEBAR ────────────────────────────────────────────────────── */
@@ -371,6 +372,65 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   padding: var(--space-3) var(--space-3) var(--space-2);
   border-bottom: 1px solid var(--border);
 }
+.sidebarTop {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.sidebarProjects { flex: 1 1 auto; min-width: 0; }
+.sidebarToggle {
+  flex: 0 0 auto;
+  width: calc(var(--control-h) + 2px);
+  height: calc(var(--control-h) + 2px);
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color var(--dur-1) ease, color var(--dur-1) ease;
+}
+.sidebarToggle:hover { background: var(--hover); color: var(--text); }
+.sidebarWorkspaceInitial { display: none; }
+/* Folded: a rail with the toggle, Projects and one initial per workspace. */
+.workspaceSidebar.collapsed .sidebarTop {
+  flex-direction: column-reverse;
+  padding: var(--space-2) 4px;
+}
+.workspaceSidebar.collapsed .sidebarProjects {
+  flex: 0 0 auto;
+  width: calc(var(--control-h) + 2px);
+  padding: 0;
+  justify-content: center;
+}
+.workspaceSidebar.collapsed .sidebarProjects span,
+.workspaceSidebar.collapsed .sidebarWorkspaceMain > :not(.sidebarWorkspaceInitial),
+.workspaceSidebar.collapsed .sidebarWorkspaceClose,
+.workspaceSidebar.collapsed .sidebarSessions,
+.workspaceSidebar.collapsed .sidebarEmpty,
+.workspaceSidebar.collapsed .sidebarActions { display: none; }
+.workspaceSidebar.collapsed .sidebarWorkspaceList { padding-left: 4px; padding-right: 4px; }
+.workspaceSidebar.collapsed .sidebarWorkspaceRow { grid-template-columns: minmax(0, 1fr); }
+.workspaceSidebar.collapsed .sidebarWorkspaceMain,
+.workspaceSidebar.collapsed .sidebarWorkspace.hasAttention .sidebarWorkspaceMain {
+  height: calc(var(--control-h) + 2px);
+  min-height: 0;
+  padding: 0;
+  justify-content: center;
+}
+.workspaceSidebar.collapsed .sidebarWorkspaceInitial {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  background: var(--hover);
+  font-size: var(--fs-xs);
+  font-weight: var(--weight-strong);
+}
+.workspaceSidebar.collapsed .sidebarWorkspace.active .sidebarWorkspaceInitial { background: var(--accent); color: var(--surface-1); }
+/* An agent there wants attention: a ring, since the badge does not fit. */
+.workspaceSidebar.collapsed .sidebarWorkspace.hasAttention .sidebarWorkspaceInitial { box-shadow: 0 0 0 2px var(--accent); }
 .sidebarProjects,
 .sidebarWorkspaceRow {
   border-radius: var(--radius);
@@ -378,7 +438,6 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   transition: background-color var(--dur-1) ease, color var(--dur-1) ease;
 }
 .sidebarProjects {
-  width: 100%;
   height: calc(var(--control-h) + 2px);
   padding: 0 var(--space-3);
   display: flex;

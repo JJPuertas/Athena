@@ -163,6 +163,8 @@ const launchableAgents: Array<{ kind: EmbeddedTerminalKind; label: string; grid:
   { kind: "hermes", label: "Hermes", grid: false },
 ];
 
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "context-workspace:sidebarCollapsed";
+
 function readTerminalAppearancePreference(read: (key: string) => string | null): TerminalAppearance {
   return {
     font: parseTerminalFont(read(terminalFontStorageKey)) ?? defaultTerminalAppearance.font,
@@ -235,6 +237,14 @@ export function App() {
   const [previewTheme, setPreviewTheme] = useState<ThemeId | null>(null);
   const resolvedTheme = resolveTheme(uiTheme, prefersLight);
   const [density, setDensityState] = useState<Density>(() => readDensity());
+  // The sidebar folded to a rail; it stays as the user left it.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => storedValue(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1");
+  function toggleSidebar() {
+    setSidebarCollapsed((current) => {
+      writeStorageValue(SIDEBAR_COLLAPSED_STORAGE_KEY, current ? "0" : "1");
+      return !current;
+    });
+  }
   const [terminalAppearance, setTerminalAppearanceState] = useState<TerminalAppearance>(() => {
     // Publish synchronously: terminal panes read the store in their own
     // mount effects, which run before this component's effects.
@@ -1384,11 +1394,13 @@ export function App() {
         onNavigate={setActiveRoom}
         onOpenPalette={() => openPalette()}
       />
-      <div className="appBody">
+      <div className={sidebarCollapsed ? "appBody sidebarCollapsed" : "appBody"}>
         <WorkspaceSidebar
           workspaces={workspaceTabs}
           activeWorkspace={workspacePath}
           projectsActive={projectsVisible}
+          collapsed={sidebarCollapsed}
+          onToggleCollapsed={toggleSidebar}
           terminalSessions={embeddedSessions}
           attentionByWorkspace={workspaceAttention}
           sessionAttention={sessionAttention}

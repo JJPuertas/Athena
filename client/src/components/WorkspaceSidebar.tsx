@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, FolderPlus, LayoutGrid, Pencil, X, XCircle } from "lucide-react";
+import { FolderOpen, FolderPlus, LayoutGrid, PanelLeftClose, PanelLeftOpen, Pencil, X, XCircle } from "lucide-react";
 import type { EmbeddedTerminalSession, WorkspacePath } from "../electron";
 import type { SessionAttention, WorkspaceAttention } from "../workspace-attention";
 import { workspaceDisplayName, workspaceKey } from "../workspace-utils";
@@ -19,9 +19,11 @@ export function WorkspaceSidebar({
   workspaces,
   activeWorkspace,
   projectsActive,
+  collapsed = false,
   terminalSessions,
   attentionByWorkspace = {},
   sessionAttention = {},
+  onToggleCollapsed,
   onShowProjects,
   onSelect,
   onSelectSession,
@@ -38,6 +40,9 @@ export function WorkspaceSidebar({
   terminalSessions: EmbeddedTerminalSession[];
   attentionByWorkspace?: Record<string, WorkspaceAttention>;
   sessionAttention?: SessionAttention;
+  // Folded to a rail of initials, to leave the panes the width.
+  collapsed?: boolean;
+  onToggleCollapsed: () => void;
   onShowProjects: () => void;
   onSelect: (workspace: WorkspacePath) => void;
   onSelectSession: (session: EmbeddedTerminalSession) => void;
@@ -60,17 +65,28 @@ export function WorkspaceSidebar({
   }, [activeKey]);
 
   return (
-    <nav className="workspaceSidebar" aria-label="Workspaces">
+    <nav className={collapsed ? "workspaceSidebar collapsed" : "workspaceSidebar"} aria-label="Workspaces">
       <div className="sidebarTop">
         <button
           type="button"
           className={projectsActive ? "sidebarProjects active" : "sidebarProjects"}
           aria-current={projectsActive ? "page" : undefined}
+          aria-label="Projects"
           onClick={onShowProjects}
           title="All projects"
         >
           <LayoutGrid size={15} />
           <span>Projects</span>
+        </button>
+        <button
+          type="button"
+          className="sidebarToggle"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          onClick={onToggleCollapsed}
+        >
+          {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
         </button>
       </div>
       <ul className="sidebarWorkspaceList" ref={listRef} aria-label="Open workspaces">
@@ -108,9 +124,11 @@ export function WorkspaceSidebar({
                   type="button"
                   className="sidebarWorkspaceMain"
                   aria-current={active ? "true" : undefined}
+                  aria-label={collapsed ? name : undefined}
                   onClick={() => onSelect(workspace)}
                   title={`${name}\n${workspace.nativePath}\n${running} running`}
                 >
+                  <span className="sidebarWorkspaceInitial" aria-hidden="true">{Array.from(name)[0]?.toUpperCase() ?? "?"}</span>
                   <span className="sidebarWorkspaceName">{name}</span>
                   <WorkspaceActivity running={running} attention={attention} live={active} />
                 </button>

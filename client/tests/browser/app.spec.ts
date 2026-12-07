@@ -323,3 +323,27 @@ for (const theme of ["classic", "daylight"]) {
     await page.screenshot({ path: `${shots}/maximized-${theme}.png`, animations: "disabled" });
   });
 }
+
+test("the sidebar folds to a narrow rail and back, and stays as it was left", async ({ page }) => {
+  const width = async () => (await sidebar(page).boundingBox())!.width;
+  const wide = await width();
+  await sidebar(page).getByRole("button", { name: "Collapse sidebar" }).click();
+  expect(await width()).toBeLessThan(60);
+  // Names give way to initials; every workspace is still one click away, by name.
+  await expect(sidebar(page).locator(".sidebarWorkspaceName").first()).toBeHidden();
+  await expect(sidebar(page).getByRole("button", { name: "Add" })).toBeHidden();
+  await sidebar(page).getByRole("button", { name: "client-portal", exact: true }).click();
+  await expect(page.getByRole("tab", { name: /Terminals/ })).toBeVisible();
+  await expect(sidebar(page).locator(".sidebarWorkspace.active .sidebarWorkspaceInitial")).toHaveText("C");
+  await sidebar(page).getByRole("button", { name: "Projects" }).click();
+  await expect(cards(page)).toHaveCount(2);
+
+  await page.reload();
+  await expect(sidebar(page)).toBeVisible();
+  expect(await width()).toBeLessThan(60);
+  await sidebar(page).getByRole("button", { name: "Expand sidebar" }).click();
+  expect(await width()).toBe(wide);
+  await expect(row(page, "client-portal")).toBeVisible();
+  await page.reload();
+  await expect(sidebar(page).getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
+});
