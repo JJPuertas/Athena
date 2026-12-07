@@ -1106,7 +1106,7 @@ test("the README lists what each installed agent can run, Gemini's models includ
   assert.match(withoutList, /- gemini: /);
 });
 
-test("a worker whose pane stays still for ten minutes is reported once, and again only after it moved", async () => {
+test("a worker whose pane stays still for five minutes is reported once, and again only after it moved", async () => {
   const { engine, host, paths } = await setup();
   writeTask(paths, "01-codex-review.md");
   await scans(engine, host);
@@ -1114,13 +1114,13 @@ test("a worker whose pane stays still for ten minutes is reported once, and agai
   worker.lastOutputAt = host.clock;
 
   await scans(engine, host, 1, ORCHESTRATOR_STALL_MS - 5_000);
-  assert.deepEqual(messagesTo(host, "orch-1"), [], "not before the ten minutes are over");
+  assert.deepEqual(messagesTo(host, "orch-1"), [], "not before the five minutes are over");
   await scans(engine, host, 1, 5_000);
   let notices = messagesTo(host, "orch-1");
   assert.equal(notices.length, 1);
   assert.ok(notices[0].text.includes("Codex · review"), notices[0].text);
   assert.ok(notices[0].text.includes("01-codex-review.md"), notices[0].text);
-  assert.match(notices[0].text, /nothing has moved in its pane for 10 minutes/);
+  assert.match(notices[0].text, /nothing has moved in its pane for 5 minutes/);
   assert.match(notices[0].text, /only the user can answer/);
   assert.match(fs.readFileSync(paths.statusPath, "utf8"), /01-codex-review\.md \| Codex · review \| working; nothing moves in its pane/);
   assert.equal(messagesTo(host, worker.id).length, 0, "the worker itself is not written to");
@@ -1135,7 +1135,7 @@ test("a worker whose pane stays still for ten minutes is reported once, and agai
   await scans(engine, host, 1, ORCHESTRATOR_STALL_MS);
   notices = messagesTo(host, "orch-1");
   assert.equal(notices.length, 2);
-  assert.match(notices[1].text, /nothing has moved in its pane for 10 minutes/);
+  assert.match(notices[1].text, /nothing has moved in its pane for 5 minutes/);
 
   writeReply(paths, "01-codex-review.md");
   await scans(engine, host, 2);
@@ -1187,8 +1187,8 @@ test("the time ATHENA was closed does not count as a still pane or a long task",
 
   await scans(second.engine, host, 1, ORCHESTRATOR_STALL_MS);
   const notices = messagesTo(host, "orch-2");
-  assert.equal(notices.length, 1, "ten still minutes after it reopened are reported");
-  assert.match(notices[0].text, /nothing has moved in its pane for 10 minutes/);
+  assert.equal(notices.length, 1, "five still minutes after it reopened are reported");
+  assert.match(notices[0].text, /nothing has moved in its pane for 5 minutes/);
 
   // The notice is remembered across a restart: the same silence is not reported twice.
   const third = await setup({ workspace, host, restored: true, keepMessages: true });
