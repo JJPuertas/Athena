@@ -34,6 +34,10 @@ export const ORCHESTRATOR_FOLLOW_UP_GRACE_MS = 10_000;
 // How long after the mode is turned on (or restored) a working task's worker may be missing before ATHENA answers
 // for it. After a restart the workers come back one by one, possibly after their orchestrator.
 export const ORCHESTRATOR_MISSING_WORKER_GRACE_MS = 120_000;
+// How long nothing may move in the pane of a worker that owes a reply before its orchestrator is told.
+export const ORCHESTRATOR_STALL_MS = 10 * 60_000;
+// How long a task may go unanswered, its worker's pane still moving, before its orchestrator is told, once.
+export const ORCHESTRATOR_LONG_TASK_MS = 60 * 60_000;
 
 const TASK_FILE_PATTERN = /^(\d{2,})-(codex|claude|gemini)-([a-z0-9][a-z0-9-]{0,39})\.md$/i;
 const WORKER_KEY_PATTERN = /^(codex|claude|gemini)-([a-z0-9][a-z0-9-]{0,39})$/i;
@@ -208,6 +212,8 @@ export type OrchestratorPane = {
   providerSessionId?: string | null;
   // The mailbox id of the orchestrator ATHENA opened this pane for; absent for a pane the user opened.
   workerOf?: string | null;
+  // When the pane last printed anything (epoch ms); null when it has printed nothing since ATHENA started.
+  lastOutputAt?: number | null;
 };
 
 function workspaceRelative(workspace: string, target: string): string {
@@ -252,6 +258,8 @@ export type OrchestratorEngineOptions = {
   maxWorkers?: number;
   followUpGraceMs?: number;
   missingWorkerGraceMs?: number;
+  stallMs?: number;
+  longTaskMs?: number;
   setTimer?: (callback: () => unknown, delayMs: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   log?: (message: string, error?: unknown) => void;
@@ -284,6 +292,10 @@ type TaskRecord = {
   announcedAt: string | null;
   announceMessageId: string | null;
   noReplyNoticeAt: string | null;
+  // The orchestrator was told that nothing moves in the worker's pane; cleared when the pane moves again.
+  stalledNoticeAt: string | null;
+  // The orchestrator was told, once, that the task has taken long.
+  longTaskNoticeAt: string | null;
   supersededBy: string | null;
 };
 
@@ -334,6 +346,8 @@ export class OrchestratorEngine {
   private readonly maxWorkers: number;
   private readonly followUpGraceMs: number;
   private readonly missingWorkerGraceMs: number;
+  private readonly stallMs: number;
+  private readonly longTaskMs: number;
   private readonly setTimer: (callback: () => unknown, delayMs: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private readonly log: (message: string, error?: unknown) => void;
@@ -345,6 +359,8 @@ export class OrchestratorEngine {
     this.maxWorkers = options.maxWorkers ?? ORCHESTRATOR_MAX_WORKERS;
     this.followUpGraceMs = options.followUpGraceMs ?? ORCHESTRATOR_FOLLOW_UP_GRACE_MS;
     this.missingWorkerGraceMs = options.missingWorkerGraceMs ?? ORCHESTRATOR_MISSING_WORKER_GRACE_MS;
+    this.stallMs = options.stallMs ?? ORCHESTRATOR_STALL_MS;
+    this.longTaskMs = options.longTaskMs ?? ORCHESTRATOR_LONG_TASK_MS;
     this.setTimer = options.setTimer ?? ((callback, delayMs) => {
       const timer = setTimeout(callback, delayMs);
       timer.unref?.();
@@ -769,6 +785,8 @@ export class OrchestratorEngine {
       announcedAt: null,
       announceMessageId: null,
       noReplyNoticeAt: null,
+      stalledNoticeAt: null,
+      longTaskNoticeAt: null,
       supersededBy: null,
       ...fields,
     };
@@ -856,6 +874,35 @@ export class OrchestratorEngine {
         task.noReplyNoticeAt = new Date(now).toISOString();
         mailbox.dirty = true;
       }
+      if (task.state === "dispatched") await this.watchSilence(mailbox, file, task, this.findWorker(mailbox, panes, task));
+    }
+  }
+
+  // A worker that owes a reply and is neither answering nor closing: the orchestrator would wait for ever. It is
+  // told when nothing has moved in the worker's pane for a while (stuck, or stopped at a question nobody recognised),
+  // and once when the task has taken long while the pane still moves (a command of the worker's that never ends).
+  // Only the time ATHENA has been watching counts, not the time it was closed.
+  private async watchSilence(mailbox: Mailbox, file: string, task: TaskRecord, worker: OrchestratorPane | null): Promise<void> {
+    if (!worker) return;
+    const now = this.host.now();
+    const lastOutputAt = worker.lastOutputAt ?? 0;
+    if (task.stalledNoticeAt && lastOutputAt > Date.parse(task.stalledNoticeAt)) {
+      task.stalledNoticeAt = null;
+      mailbox.dirty = true;
+    }
+    const watchedSince = Math.max(Date.parse(task.at) || 0, mailbox.enabledAt);
+    if (!task.stalledNoticeAt && now - Math.max(watchedSince, lastOutputAt) >= this.stallMs) {
+      const sent = await this.send(mailbox.pane.id, stalledMessage(task.worker, file, this.stallMs));
+      if (!sent.ok) return;
+      task.stalledNoticeAt = new Date(now).toISOString();
+      mailbox.dirty = true;
+      return;
+    }
+    if (!task.stalledNoticeAt && !task.longTaskNoticeAt && now - watchedSince >= this.longTaskMs) {
+      const sent = await this.send(mailbox.pane.id, longTaskMessage(task.worker, file, this.longTaskMs));
+      if (!sent.ok) return;
+      task.longTaskNoticeAt = new Date(now).toISOString();
+      mailbox.dirty = true;
     }
   }
 
@@ -986,7 +1033,7 @@ export class OrchestratorEngine {
         this.log("Could not list the Gemini models.", error);
       }
     }
-    return readmeDocument({ paths: mailbox.paths, workspace: mailbox.workspace, maxWorkers: this.maxWorkers, own, installed, missing, geminiModels });
+    return readmeDocument({ paths: mailbox.paths, workspace: mailbox.workspace, maxWorkers: this.maxWorkers, own, installed, missing, geminiModels, stallMs: this.stallMs, longTaskMs: this.longTaskMs });
   }
 }
 
@@ -1032,6 +1079,18 @@ function askingUserMessage(worker: string, file: string): string {
 
 function noReplyMessage(worker: string, replyPath: string): string {
   return `ATHENA orchestrator: ${worker} finished a turn without writing its reply to ${replyPath}. It may be waiting for input or permission in its pane; ATHENA tells you when the reply appears.`;
+}
+
+function minutes(durationMs: number): number {
+  return Math.round(durationMs / 60_000);
+}
+
+function stalledMessage(worker: string, file: string, stillMs: number): string {
+  return `ATHENA orchestrator: ${worker} has not replied to ${file}, and nothing has moved in its pane for ${minutes(stillMs)} minutes. It may be stuck, or stopped at a question ATHENA did not recognise; if it is a question, only the user can answer it. Tell the user to look at that pane. To give up on it, write a task for the same worker with \`fresh: true\` (a new worker that first reads this one's work) or \`stop: true\`. ATHENA still tells you if the reply appears.`;
+}
+
+function longTaskMessage(worker: string, file: string, takenMs: number): string {
+  return `ATHENA orchestrator: ${worker} has been on ${file} for ${minutes(takenMs)} minutes without replying. Its pane is still moving, so it may be a long task, or a command of its own that never ends. If you expected the reply sooner, tell the user to look at that pane. ATHENA says this once, and still tells you when the reply appears.`;
 }
 
 function ignoredTasksMessage(files: string[], tasksDir: string): string {
@@ -1091,6 +1150,8 @@ type ReadmeInput = {
   installed: OrchestratorAgentKind[];
   missing: OrchestratorAgentKind[];
   geminiModels: string[] | null;
+  stallMs: number;
+  longTaskMs: number;
 };
 
 function readmeDocument(input: ReadmeInput): string {
@@ -1147,7 +1208,7 @@ function readmeDocument(input: ReadmeInput): string {
     "## Get the reply",
     "",
     `- The worker writes its answer to ${path.join(paths.repliesDir, "<same file name>")}`,
-    "- ATHENA sends you a message when a reply is ready, or when a worker stops without writing one. Do not poll: when you have nothing else to do, end your turn, and the message arrives as your next input.",
+    `- ATHENA sends you a message when a reply is ready, when a worker stops without writing one, when nothing has moved in a waiting worker's pane for ${minutes(input.stallMs)} minutes, and once when a task has taken ${minutes(input.longTaskMs)} minutes. Do not poll: when you have nothing else to do, end your turn, and the message arrives as your next input.`,
     "- If ATHENA cannot hand over a task, it writes that reply itself, saying why.",
     `- ${paths.statusPath} lists every task with its worker, state and reply path.`,
     "- Files in the tasks folder whose names do not follow the pattern are ignored, and you are told once.",
@@ -1201,7 +1262,7 @@ function taskStateLabel(task: TaskRecord): string {
   const settings = task.model && task.effort ? ` (${task.model} · ${task.effort})` : "";
   switch (task.state) {
     case "dispatched":
-      return `${task.noReplyNoticeAt ? "working; a turn ended without a reply" : "working"}${settings}`;
+      return `${task.stalledNoticeAt ? "working; nothing moves in its pane" : task.noReplyNoticeAt ? "working; a turn ended without a reply" : "working"}${settings}`;
     case "replied":
       return `replied${settings}`;
     case "not-dispatched":
@@ -1345,6 +1406,8 @@ function taskRecordFromJson(value: unknown): TaskRecord | null {
     announcedAt: text("announcedAt"),
     announceMessageId: text("announceMessageId"),
     noReplyNoticeAt: text("noReplyNoticeAt"),
+    stalledNoticeAt: text("stalledNoticeAt"),
+    longTaskNoticeAt: text("longTaskNoticeAt"),
     supersededBy: text("supersededBy"),
   };
 }

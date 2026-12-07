@@ -5,9 +5,11 @@ import path from "node:path";
 import test, { after } from "node:test";
 
 import {
+  ORCHESTRATOR_LONG_TASK_MS,
   ORCHESTRATOR_MAX_WORKERS,
   ORCHESTRATOR_MISSING_WORKER_GRACE_MS,
   ORCHESTRATOR_POLL_MS,
+  ORCHESTRATOR_STALL_MS,
   ORCHESTRATOR_UNSUPPORTED_MESSAGE,
   OrchestratorEngine,
   isOrchestratorId,
@@ -1102,4 +1104,96 @@ test("the README lists what each installed agent can run, Gemini's models includ
   const withoutList = fs.readFileSync(failed.paths.readmePath, "utf8");
   assert.doesNotMatch(withoutList, /gemini-4-neon-high/);
   assert.match(withoutList, /- gemini: /);
+});
+
+test("a worker whose pane stays still for ten minutes is reported once, and again only after it moved", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host);
+  const worker = workerPane(host, "Codex · review");
+  worker.lastOutputAt = host.clock;
+
+  await scans(engine, host, 1, ORCHESTRATOR_STALL_MS - 5_000);
+  assert.deepEqual(messagesTo(host, "orch-1"), [], "not before the ten minutes are over");
+  await scans(engine, host, 1, 5_000);
+  let notices = messagesTo(host, "orch-1");
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes("Codex · review"), notices[0].text);
+  assert.ok(notices[0].text.includes("01-codex-review.md"), notices[0].text);
+  assert.match(notices[0].text, /nothing has moved in its pane for 10 minutes/);
+  assert.match(notices[0].text, /only the user can answer/);
+  assert.match(fs.readFileSync(paths.statusPath, "utf8"), /01-codex-review\.md \| Codex · review \| working; nothing moves in its pane/);
+  assert.equal(messagesTo(host, worker.id).length, 0, "the worker itself is not written to");
+
+  await scans(engine, host, 3, ORCHESTRATOR_STALL_MS);
+  assert.equal(messagesTo(host, "orch-1").length, 1, "one notice for one silence");
+
+  // It moves again: the status forgets the silence, and a new one is reported.
+  worker.lastOutputAt = host.clock;
+  await scans(engine, host, 1);
+  assert.doesNotMatch(fs.readFileSync(paths.statusPath, "utf8"), /nothing moves/);
+  await scans(engine, host, 1, ORCHESTRATOR_STALL_MS);
+  notices = messagesTo(host, "orch-1");
+  assert.equal(notices.length, 2);
+  assert.match(notices[1].text, /nothing has moved in its pane for 10 minutes/);
+
+  writeReply(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  assert.equal(messagesTo(host, "orch-1").length, 3);
+  assert.match(messagesTo(host, "orch-1")[2].text, /is ready/);
+  await scans(engine, host, 2, ORCHESTRATOR_STALL_MS);
+  assert.equal(messagesTo(host, "orch-1").length, 3, "an answered task is no longer watched");
+});
+
+test("a worker that keeps moving is told about once, when its task has taken an hour", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host);
+  const worker = workerPane(host, "Codex · review");
+  const step = 9 * 60_000;
+  const busyPass = async () => {
+    host.clock += step;
+    worker.lastOutputAt = host.clock - 1_000;
+    await engine.scan();
+  };
+
+  for (let pass = 0; pass < Math.floor(ORCHESTRATOR_LONG_TASK_MS / step); pass += 1) await busyPass();
+  assert.deepEqual(messagesTo(host, "orch-1"), [], "a pane that moves is not reported as still");
+  await busyPass();
+  const notices = messagesTo(host, "orch-1");
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes("Codex · review"), notices[0].text);
+  assert.ok(notices[0].text.includes("01-codex-review.md"), notices[0].text);
+  assert.match(notices[0].text, /for 60 minutes without replying/);
+  assert.match(notices[0].text, /still moving/);
+
+  for (let pass = 0; pass < 10; pass += 1) await busyPass();
+  assert.equal(messagesTo(host, "orch-1").length, 1, "said once");
+});
+
+test("the time ATHENA was closed does not count as a still pane or a long task", async () => {
+  const workspace = newWorkspace();
+  const first = await setup({ workspace });
+  writeTask(first.paths, "01-codex-review.md");
+  await scans(first.engine, first.host, 2);
+
+  const host = fakeHost(workspace);
+  host.orchestrator.id = "orch-2";
+  host.clock = START + 3 * ORCHESTRATOR_LONG_TASK_MS;
+  host.panes.push({ id: "worker-41", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(host.clock).toISOString() });
+  const second = await setup({ workspace, host, restored: true, keepMessages: true });
+  await scans(second.engine, host, 2);
+  assert.deepEqual(messagesTo(host, "orch-2"), []);
+
+  await scans(second.engine, host, 1, ORCHESTRATOR_STALL_MS);
+  const notices = messagesTo(host, "orch-2");
+  assert.equal(notices.length, 1, "ten still minutes after it reopened are reported");
+  assert.match(notices[0].text, /nothing has moved in its pane for 10 minutes/);
+
+  // The notice is remembered across a restart: the same silence is not reported twice.
+  const third = await setup({ workspace, host, restored: true, keepMessages: true });
+  assert.ok(third.engine !== second.engine);
+  second.engine.shutdown();
+  await scans(third.engine, host, 1, ORCHESTRATOR_STALL_MS);
+  assert.equal(messagesTo(host, "orch-2").length, 1);
 });

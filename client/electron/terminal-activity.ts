@@ -38,6 +38,11 @@ export function isTerminalActive(terminalId: string, at = Date.now()): boolean {
     && at - current.lastInputAt < TERMINAL_INPUT_TIMEOUT_MS;
 }
 
+/** When the terminal last printed anything (epoch ms), or null when it has printed nothing yet. */
+export function terminalLastOutputAt(terminalId: string): number | null {
+  return activity.get(terminalId)?.lastOutputAt ?? null;
+}
+
 export function clearTerminalActivity(terminalId: string): void {
   activity.delete(terminalId);
 }
