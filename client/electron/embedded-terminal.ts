@@ -847,7 +847,9 @@ export async function spawnEmbeddedTerminal(
   const contextMode = resolveAgentContextMode(options.contextMode, options.task, options.contextText);
   const backendUrl = getBackendState().baseUrl;
   const controlUrl = getControlState().baseUrl;
-  const contextPrompt = kind === "shell" || kind === "hermes" || options.resumeSessionId || contextMode === "none"
+  // A resumed conversation is given no prompt, except a restarted orchestrator worker (a resume with an effort),
+  // whose next task goes in with the launch.
+  const contextPrompt = kind === "shell" || kind === "hermes" || (options.resumeSessionId && !effort) || contextMode === "none"
     ? null
     : writeAgentContextPrompt(
         cwd,
@@ -1044,8 +1046,8 @@ async function resumeOrchestrator(id: string): Promise<void> {
 }
 
 // Workers open like any other agent pane, with the model and effort their task chose, and pass the same memory
-// admission. A new worker gets its task at launch; a restarted one reopens its own conversation and gets the task
-// as a message. The pane label shows `<model> · <effort>`, and survives the session id being discovered.
+// admission. Each gets its task at launch, a restarted one along with the conversation it reopens. The pane label
+// shows `<model> · <effort>`, and survives the session id being discovered.
 async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWorkerLaunch): Promise<OrchestratorPane> {
   const admission = reserveLaunchAdmission({ source: "internal", kind: launch.kind, count: 1 });
   if (!admission.granted) throw new Error(admission.message);
@@ -1054,7 +1056,8 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
     const session = await spawnEmbeddedTerminal(workspace, {
       kind: launch.kind,
       title: launch.title,
-      ...(launch.task ? { task: launch.task, contextMode: "task" as const } : { contextMode: "none" as const }),
+      task: launch.task,
+      contextMode: "task",
       ...(launch.resumeSessionId ? { resumeSessionId: launch.resumeSessionId } : {}),
       ...(launch.model ? { model: launch.model } : {}),
       effort: launch.effort,

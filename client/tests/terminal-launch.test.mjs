@@ -572,3 +572,56 @@ test("session trust is for orchestrator workers alone, and Codex goes without it
   // Claude Code has no flag for it: it trusts a folder the user accepted, or one inside it.
   assert.equal(/trustedWorkspaces|trust_level/.test(launchCommand("claude", "/home/dev/project", null, null, null, null, "low", REPLIES)), false);
 });
+
+test("a resume with an effort takes a task at launch, the way each CLI wants it", () => {
+  const ws = "/home/dev/project";
+  // Claude: a positional prompt, kept apart from the flags that take several values.
+  assert.ok(launchResumeCommand("claude", ws, "s-1", { configPath: "/tmp/m.json" }, "opus", "high", REPLIES, "/tmp/p.md").includes(
+    `--effort 'high' --mcp-config '/tmp/m.json' --resume 's-1' -- "$(cat '/tmp/p.md')"`));
+  assert.ok(launchResumeCommand("gemini", ws, "c-1", null, null, "low", REPLIES, "/tmp/p.md").includes(
+    `--conversation 'c-1' --prompt-interactive "$(cat '/tmp/p.md')"`));
+  assert.ok(launchResumeCommand("codex", ws, "r-1", null, "gpt-x", "high", REPLIES, "/tmp/p.md").includes(
+    `--cd '/home/dev/project' 'r-1' -- "$(cat '/tmp/p.md')"`));
+
+  const claude = launchResumePowerShellCommand("claude", "C:/ws", "s-1", { configPath: "C:/tmp/m.json" }, "pwsh.exe", "opus", "xhigh", REPLIES, "C:/tmp/p.md");
+  assert.ok(claude.includes("$promptPath = 'C:/tmp/p.md'"), claude);
+  assert.ok(claude.includes("$prompt = [string](Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8 -ErrorAction Stop)"), claude);
+  assert.ok(claude.includes("$agentArgs += @('--resume', $sessionId, '--', $prompt)"), claude);
+  const gemini = launchResumePowerShellCommand("gemini", "C:/ws", "c-1", null, "pwsh.exe", null, "low", REPLIES, "C:/tmp/p.md");
+  assert.ok(gemini.includes("$agentArgs = $modelArgs + @('--conversation', $sessionId, '--prompt-interactive', $prompt)"), gemini);
+  const codex = launchResumePowerShellCommand("codex", "C:/ws", "r-1", null, "powershell.exe", null, "high", REPLIES, "C:/tmp/p.md");
+  assert.ok(codex.includes("@('resume') + $modelArgs + @('--cd', $workspace, $sessionId, '--', $prompt)"), codex);
+});
+
+test("a resume without an effort, or of an agent that takes none, never carries a task", () => {
+  const ws = "/home/dev/project";
+  const command = (launch) => launch.args.at(-1);
+  for (const kind of ["claude", "codex", "gemini", "opencode", "grok"]) {
+    assert.equal(command(terminalLaunch(kind, ws, "/tmp/p.md", "s-1")), command(terminalLaunch(kind, ws, null, "s-1")), kind);
+    assert.equal(launchResumeCommand(kind, ws, "s-1", null, null, null, null, null), launchResumeCommand(kind, ws, "s-1"), kind);
+  }
+  for (const kind of ["opencode", "grok"]) {
+    assert.equal(command(terminalLaunch(kind, ws, "/tmp/p.md", "s-1", null, null, null, "low")), command(terminalLaunch(kind, ws, null, "s-1")), kind);
+  }
+  // With an effort (an orchestrator worker), the task reaches the resume.
+  for (const kind of ["claude", "codex", "gemini"]) {
+    assert.ok(command(terminalLaunch(kind, ws, "/tmp/p.md", "s-1", null, null, null, "low", REPLIES)).includes("/tmp/p.md"), kind);
+  }
+});
+
+test("an orchestrator worker's pane ends when its agent does; every other pane keeps its shell", () => {
+  const ws = process.platform === "win32" ? "C:\\Work\\app" : "/home/dev/project";
+  // On Windows the pane's shell is told to stay (-NoExit); elsewhere the launch ends by starting a new shell.
+  const staysOpen = (launch) => launch.args.includes("-NoExit") || /exec bash -l$/.test(launch.args.at(-1));
+  for (const kind of ["claude", "codex", "gemini"]) {
+    assert.equal(staysOpen(terminalLaunch(kind, ws, "/tmp/p.md", undefined, null, null, null, "low", REPLIES)), false, `${kind} worker`);
+    assert.equal(staysOpen(terminalLaunch(kind, ws, null, "s-1", null, null, null, "low", REPLIES)), false, `${kind} worker, resumed`);
+    assert.equal(staysOpen(terminalLaunch(kind, ws, "/tmp/p.md")), true, kind);
+    assert.equal(staysOpen(terminalLaunch(kind, ws, null, "s-1")), true, `${kind}, resumed`);
+    assert.equal(staysOpen(terminalLaunch(kind, ws, null, undefined, null, null, "m", "low")), true, `${kind} with an effort but no mailbox`);
+  }
+  // A worker whose CLI is not installed ends too, instead of leaving a shell behind.
+  assert.equal(launchCommand("codex", "/ws", null, null, null, null, "low", REPLIES).includes("exec bash -l"), false);
+  assert.equal(launchResumeCommand("codex", "/ws", "r-1", null, null, "low", REPLIES).includes("exec bash -l"), false);
+  assert.equal(launchCommand("codex", "/ws", null).endsWith("exec bash -l"), true);
+});

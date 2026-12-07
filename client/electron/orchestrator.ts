@@ -209,8 +209,8 @@ function workspaceRelative(workspace: string, target: string): string {
 export type OrchestratorWorkerLaunch = {
   kind: OrchestratorAgentKind;
   title: string;
-  // The handoff given at launch; null for a worker resumed on its conversation, which gets its task as a message.
-  task: string | null;
+  // What the worker is told at launch: where its task is and where its reply goes.
+  task: string;
   // null runs the agent's own configured model.
   model: string | null;
   effort: AgentEffort;
@@ -270,7 +270,7 @@ type TaskRecord = {
   at: string;
   model: string | null;
   effort: AgentEffort | null;
-  // A follow-up handed over as a message; a new worker gets its task at launch and has none.
+  // A follow-up handed over as a message; a worker opened for the task gets it at launch and has none.
   handoffMessageId: string | null;
   workerPaneId: string | null;
   announcedAt: string | null;
@@ -594,15 +594,17 @@ export class OrchestratorEngine {
         return "done";
       }
       if (pass.launched) return "waiting";
-      if (existing.providerSessionId) return this.restartWorker(mailbox, task, existing, settings, pass);
+      if (existing.providerSessionId) return this.restartWorker(mailbox, task, existing, settings, context.files, pass);
       // Its conversation cannot be found yet: a successor takes over, reading what it did.
       return this.startWorker(mailbox, task, settings, context.files, pass, existing, true);
     }
-    return this.startWorker(mailbox, task, settings, context.files, pass, content.fresh ? existing : null, content.fresh);
+    // No pane to continue in (a first task, `fresh`, or a worker that is gone): whoever carried this name before
+    // left its tasks and replies, and the new worker reads them first.
+    return this.startWorker(mailbox, task, settings, context.files, pass, content.fresh ? existing : null, true);
   }
 
   // A new worker pane for the task, given the task at launch. With `withPredecessor`, the handoff first lists the
-  // earlier tasks and replies of the same name; `replacing` is the running pane it takes over from.
+  // earlier tasks and replies of the same name, if there are any; `replacing` is the running pane it takes over from.
   private async startWorker(
     mailbox: Mailbox,
     task: ParsedTaskFile,
@@ -654,22 +656,25 @@ export class OrchestratorEngine {
     }
   }
 
-  // The worker's settings changed: reopen its own conversation with the new ones. The task is handed over as a
-  // message once the reopened pane has had time to start, like any later task.
+  // The worker's settings changed: reopen its own conversation with the new ones. The task goes in with the launch,
+  // as a new worker's does: a message could be typed before the reopened agent is ready to read it.
   private async restartWorker(
     mailbox: Mailbox,
     task: ParsedTaskFile,
     existing: OrchestratorPane,
     settings: WorkerSettings,
+    contextFiles: string[],
     pass: Pass,
   ): Promise<DispatchOutcome> {
     const worker = orchestratorWorkerTitle(task.agent, task.name);
     await this.closeWorker(mailbox, existing, task.file, pass);
+    const taskPath = path.join(mailbox.paths.tasksDir, task.file);
+    const replyPath = path.join(mailbox.paths.repliesDir, task.file);
     try {
       const pane = await this.host.spawnWorker(mailbox.workspace, {
         kind: task.agent,
         title: worker,
-        task: null,
+        task: followUpMessage(mailbox.pane, taskPath, replyPath, contextFiles),
         model: launchModel(settings),
         effort: settings.effort,
         sessionLabel: settingsLabel(settings),
@@ -679,8 +684,8 @@ export class OrchestratorEngine {
       pass.panes.push(pane);
       pass.launched = true;
       mailbox.state.workers[workerKey(task.agent, task.name)] = settings;
-      mailbox.dirty = true;
-      return "waiting";
+      this.record(mailbox, task, "dispatched", { workerPaneId: pane.id, ...settings });
+      return "spawned";
     } catch (error) {
       delete mailbox.state.workers[workerKey(task.agent, task.name)];
       await this.refuse(mailbox, task, `ATHENA closed the worker "${worker}" to restart it with the new model or effort, but could not reopen it: ${errorText(error)}. Write a new task file to try again.`);
@@ -1078,6 +1083,7 @@ function readmeDocument(input: ReadmeInput): string {
     "  - `context-from: <agent>-<name>` (several, comma separated) makes the worker first read those workers' tasks and replies, so another agent can take over their work.",
     "  - `stop: true` closes the worker and frees its slot; that task needs no model, effort or prompt.",
     "- Restarting, replacing or stopping a worker drops the tasks it has not answered yet: they get no reply.",
+    "- A worker's pane ends when its agent does (it quit, crashed, or the user closed it). ATHENA then answers the tasks it left unanswered, saying so. A later task with the same `<agent>-<name>` opens a new worker, which first reads that name's earlier tasks and replies.",
     `- At most ${input.maxWorkers} workers running at once. A task that would need another one gets a reply from ATHENA instead; stop a worker you no longer need.`,
     "- Workers ask the user for their own permissions in their panes; nothing is approved for them in advance.",
     "",

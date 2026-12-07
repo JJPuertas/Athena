@@ -764,7 +764,7 @@ test("a new worker launches with the chosen model and effort, shown on its pane"
   ]);
 });
 
-test("a changed model or effort restarts the worker on its own conversation, then hands it the task", async () => {
+test("a changed model or effort restarts the worker on its own conversation, with the task given at launch", async () => {
   const { engine, host, paths } = await setup();
   writeTask(paths, "01-codex-review.md", taskText(PROMPT, { model: "default", effort: "low" }));
   await scans(engine, host, 2);
@@ -775,28 +775,75 @@ test("a changed model or effort restarts the worker on its own conversation, the
 
   assert.deepEqual(host.closed, [first.id]);
   assert.equal(host.spawned.length, 2);
-  const restart = host.spawned[1];
+  const { task, ...restart } = host.spawned[1];
   assert.deepEqual({ ...restart, workspace: undefined }, {
-    workspace: undefined, kind: "codex", title: "Codex · review", task: null, model: "gpt-x", effort: "xhigh",
+    workspace: undefined, kind: "codex", title: "Codex · review", model: "gpt-x", effort: "xhigh",
     sessionLabel: "gpt-x · xhigh", resumeSessionId: first.providerSessionId,
     repliesPath: host.spawned[0].repliesPath,
   });
+  // The task goes in with the launch: nothing is typed into a pane that is still starting.
+  assert.ok(task.includes(path.join(paths.tasksDir, "02-codex-review.md")), task);
+  assert.ok(task.includes(path.join(paths.repliesDir, "02-codex-review.md")), task);
   // ATHENA closed it: no "closed before replying" reply for the task it had not answered.
   await engine.paneExited(first.id);
   assert.equal(fs.existsSync(path.join(paths.repliesDir, "01-codex-review.md")), false);
   assert.equal(readState(paths).tasks["01-codex-review.md"].state, "superseded");
 
-  // The resumed pane gets the task once it has had time to start.
   const second = workerPane(host, "Codex · review");
-  assert.equal(messagesTo(host, second.id).length, 0);
+  const record = readState(paths).tasks["02-codex-review.md"];
+  assert.deepEqual([record.state, record.workerPaneId, record.model, record.effort], ["dispatched", second.id, "gpt-x", "xhigh"]);
   host.clock += 30_000;
-  await scans(engine, host, 1);
-  const handoffs = messagesTo(host, second.id);
-  assert.equal(handoffs.length, 1);
-  assert.ok(handoffs[0].text.includes(path.join(paths.tasksDir, "02-codex-review.md")));
-  assert.equal(host.spawned.length, 2);
   await scans(engine, host, 3);
+  assert.deepEqual(messagesTo(host, second.id), [], "the reopened pane is sent no message");
+  assert.equal(host.spawned.length, 2);
   assert.deepEqual(messagesTo(host, "orch-1"), [], "nothing was reported as a failure");
+});
+
+test("a restarted worker that takes over other workers' context is told to read it at launch", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-gemini-docs.md");
+  writeTask(paths, "02-codex-review.md", taskText(PROMPT, { model: "default", effort: "low" }));
+  await scans(engine, host, 3);
+  writeReply(paths, "01-gemini-docs.md");
+  host.clock += 30_000;
+  writeTask(paths, "03-codex-review.md", taskText("Check these findings.", { model: "default", effort: "high", "context-from": "gemini-docs" }));
+  await scans(engine, host, 2);
+
+  const restart = host.spawned.at(-1);
+  assert.equal(restart.resumeSessionId, workerPane(host, "Codex · review").providerSessionId);
+  const order = [
+    path.join(paths.tasksDir, "01-gemini-docs.md"),
+    path.join(paths.repliesDir, "01-gemini-docs.md"),
+    path.join(paths.tasksDir, "03-codex-review.md"),
+  ].map((file) => restart.task.indexOf(file));
+  assert.ok(order.every((index) => index >= 0), restart.task);
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "the context first, then the task");
+});
+
+test("a later task for a worker whose pane is gone opens a successor that reads the earlier work", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  writeReply(paths, "01-codex-review.md");
+  await scans(engine, host, 2);
+  const first = workerPane(host, "Codex · review");
+  // Its agent ended, or the user closed the pane.
+  host.panes = host.panes.filter((pane) => pane.id !== first.id);
+  await engine.paneExited(first.id);
+  host.clock += 30_000;
+  writeTask(paths, "02-codex-review.md", taskText("Now fix what you found."));
+  await scans(engine, host, 2);
+
+  assert.equal(host.spawned.length, 2);
+  const successor = host.spawned[1];
+  assert.equal(successor.resumeSessionId, null);
+  const order = [
+    path.join(paths.tasksDir, "01-codex-review.md"),
+    path.join(paths.repliesDir, "01-codex-review.md"),
+    path.join(paths.tasksDir, "02-codex-review.md"),
+  ].map((file) => successor.task.indexOf(file));
+  assert.ok(order.every((index) => index >= 0), successor.task);
+  assert.deepEqual([...order].sort((a, b) => a - b), order, "earlier work first, then the task");
 });
 
 test("a changed setting without a known session id starts a fresh successor that reads its predecessor's files", async () => {
