@@ -31,8 +31,10 @@ export type AgentConfig = {
   resumePowerShellCommand: string;
   // A resume that also sets the model or effort: $modelArgs spliced in. Only the agents that take an effort have it.
   resumeSettingsPowerShellCommand?: string;
+  // The same resume, also given $prompt as its first input: how a restarted orchestrator worker gets its task.
+  resumeTaskPowerShellCommand?: string;
   args: (cwd: string, promptPath: string | null, shell: "bash", mcp?: AgentMcpLaunch | null, newSessionId?: string | null, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null) => string;
-  resumeArgs: (cwd: string, sessionId: string, shell: "bash", mcp?: AgentMcpLaunch | null, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null) => string;
+  resumeArgs: (cwd: string, sessionId: string, shell: "bash", mcp?: AgentMcpLaunch | null, model?: string | null, effort?: AgentEffort | null, repliesPath?: string | null, promptPath?: string | null) => string;
 };
 
 // Reasoning effort, as Claude Code (`--effort`), the Antigravity CLI behind Gemini (`--effort`) and Codex
@@ -48,6 +50,11 @@ export function isAgentEffort(value: unknown): value is AgentEffort {
 // as its workers see it from the workspace they run in. Nothing else is ever pre-approved.
 export function isOrchestratorRepliesPath(value: unknown): value is string {
   return typeof value === "string" && /^\.athena\/orchestrator\/[0-9a-f]{8}\/replies$/.test(value);
+}
+
+// An orchestrator worker: a launch with an effort and the replies folder of its mailbox.
+function isOrchestratorWorkerLaunch(effort?: AgentEffort | null, repliesPath?: string | null): boolean {
+  return Boolean(effort) && isOrchestratorRepliesPath(repliesPath);
 }
 
 // The model and effort flags of a launch, as (flag, value) pairs. Without an effort this is exactly the
@@ -219,8 +226,13 @@ export function terminalLaunch(
   // A resume takes the model and effort only when an effort was chosen (orchestrator workers); a caller that
   // resumes with a model alone keeps the resume command it always had.
   const resumeModel = effort ? model : null;
+  // The same goes for a task: only a resume with an effort (a restarted worker) is given one.
+  const resumePromptPath = effort ? promptPath : null;
+  // A worker's pane ends when its agent does, so ATHENA can tell its orchestrator; any other pane keeps a shell.
+  const worker = isOrchestratorWorkerLaunch(effort, repliesPath);
   if (isWindows) {
     const shell = preferredWindowsPowerShell();
+    const agentShellArgs = ["-NoLogo", ...(worker ? [] : ["-NoExit"]), "-ExecutionPolicy", "Bypass", "-Command"];
     if (kind === "hermes" && resumeSessionId) {
       return {
         command: shell,
@@ -236,19 +248,24 @@ export function terminalLaunch(
     if (kind !== "shell" && resumeSessionId) {
       return {
         command: shell,
-        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchResumePowerShellCommand(kind, cwd, resumeSessionId, mcp, shell, resumeModel, effort, repliesPath)],
+        args: [...agentShellArgs, launchResumePowerShellCommand(kind, cwd, resumeSessionId, mcp, shell, resumeModel, effort, repliesPath, resumePromptPath)],
       };
     }
     if (kind !== "shell") {
       return {
         command: shell,
-        args: ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-Command", launchPowerShellCommand(kind, cwd, promptPath, mcp, newSessionId, model, shell, effort, repliesPath)],
+        args: [...agentShellArgs, launchPowerShellCommand(kind, cwd, promptPath, mcp, newSessionId, model, shell, effort, repliesPath)],
       };
     }
     return defaultShell();
   }
 
-  return { command: "bash", args: ["-lc", resumeSessionId ? launchResumeCommand(kind, cwd, resumeSessionId, mcp, resumeModel, effort, repliesPath) : launchCommand(kind, cwd, promptPath, mcp, newSessionId, model, effort, repliesPath)] };
+  return { command: "bash", args: ["-lc", resumeSessionId ? launchResumeCommand(kind, cwd, resumeSessionId, mcp, resumeModel, effort, repliesPath, resumePromptPath) : launchCommand(kind, cwd, promptPath, mcp, newSessionId, model, effort, repliesPath)] };
+}
+
+// What a bash pane does once its agent is gone: a shell for the user, except in a worker's pane, which ends.
+function afterAgentBash(worker: boolean, exitCode = 0): string {
+  return worker ? `exit ${exitCode}` : "exec bash -l";
 }
 
 export function launchCommand(
@@ -274,15 +291,16 @@ export function launchCommand(
 
   if (kind !== "shell") {
     const agent = agentConfig(kind);
+    const worker = isOrchestratorWorkerLaunch(effort, repliesPath);
     return [
       `cd ${quoteShell(cwd)}`,
       nvmLoadBashCommand(),
       promptPath
         ? `printf '\\033[36m[Context Workspace] %s Athena context: %s\\033[0m\\n' ${quoteShell(agent.label)} ${quoteShell(promptPath)}`
         : `printf '\\033[36m[Context Workspace] Launching %s\\033[0m\\n' ${quoteShell(agent.label)}`,
-      `if ! command -v ${quoteShell(agent.executable)} >/dev/null 2>&1; then printf '\\033[31m%s\\033[0m\\n' ${quoteShell(missingAgentMessage(kind, agent.executable, "linux"))}; exec bash -l; fi`,
+      `if ! command -v ${quoteShell(agent.executable)} >/dev/null 2>&1; then printf '\\033[31m%s\\033[0m\\n' ${quoteShell(missingAgentMessage(kind, agent.executable, "linux"))}; ${afterAgentBash(worker, 127)}; fi`,
       `${agent.executable} ${agent.args(cwd, promptPath, "bash", mcp, newSessionId, model, effort, repliesPath)}`.trimEnd(),
-      "exec bash -l",
+      worker ? "" : afterAgentBash(false),
     ].filter(Boolean).join("; ");
   }
 
@@ -318,6 +336,7 @@ export function launchResumeCommand(
   model?: string | null,
   effort?: AgentEffort | null,
   repliesPath?: string | null,
+  promptPath?: string | null,
 ): string {
   if (kind === "hermes") {
     return [
@@ -330,13 +349,14 @@ export function launchResumeCommand(
     ].join("; ");
   }
   const agent = agentConfig(kind);
+  const worker = isOrchestratorWorkerLaunch(effort, repliesPath);
   return [
     `cd ${quoteShell(cwd)}`,
     nvmLoadBashCommand(),
     `printf '\\033[36m[Context Workspace] Resuming %s session: %s\\033[0m\\n' ${quoteShell(agent.label)} ${quoteShell(resumeSessionId)}`,
-    `if ! command -v ${quoteShell(agent.executable)} >/dev/null 2>&1; then printf '\\033[31m%s\\033[0m\\n' ${quoteShell(missingAgentMessage(kind, agent.executable, "linux"))}; exec bash -l; fi`,
-    agent.resumeArgs(cwd, resumeSessionId, "bash", mcp, model, effort, repliesPath),
-    "exec bash -l",
+    `if ! command -v ${quoteShell(agent.executable)} >/dev/null 2>&1; then printf '\\033[31m%s\\033[0m\\n' ${quoteShell(missingAgentMessage(kind, agent.executable, "linux"))}; ${afterAgentBash(worker, 127)}; fi`,
+    agent.resumeArgs(cwd, resumeSessionId, "bash", mcp, model, effort, repliesPath, effort ? promptPath : null),
+    worker ? "" : afterAgentBash(false),
   ].filter(Boolean).join("; ");
 }
 
@@ -349,14 +369,18 @@ export function launchResumePowerShellCommand(
   model?: string | null,
   effort?: AgentEffort | null,
   repliesPath?: string | null,
+  promptPath?: string | null,
 ): string {
   const agent = agentConfig(kind);
   // Without a model or effort, or for an agent with no settings resume, this is the resume it always was.
   const settings = agent.resumeSettingsPowerShellCommand && launchSettingPairs(kind, model, effort, repliesPath, cwd).length > 0
     ? agent.resumeSettingsPowerShellCommand
     : null;
+  // A task goes only to a resume with an effort, for the agents that can take one there.
+  const task = settings && effort && promptPath ? agent.resumeTaskPowerShellCommand ?? null : null;
   return [
     `$workspace = ${quotePowerShell(cwd)}`,
+    task ? `$promptPath = ${quotePowerShell(promptPath ?? "")}` : "",
     `$sessionId = ${quotePowerShell(resumeSessionId)}`,
     `$agentCommand = ${quotePowerShell(agent.executable)}`,
     `$agentLabel = ${quotePowerShell(agent.label)}`,
@@ -369,7 +393,8 @@ export function launchResumePowerShellCommand(
     `if (-not $resolvedAgent) { Write-Host ${quotePowerShell(missingAgentMessage(kind, agent.executable, "win32"))} -ForegroundColor Red; return }`,
     ...(kind === "opencode" ? [selectOpenCodeBaselinePowerShell()] : []),
     ...(kind === "claude" ? [repairClaudeBinaryPowerShell()] : []),
-    settings ?? agent.resumePowerShellCommand,
+    task ? "$prompt = [string](Get-Content -LiteralPath $promptPath -Raw -Encoding UTF8 -ErrorAction Stop)" : "",
+    task ?? settings ?? agent.resumePowerShellCommand,
     invokePowerShellAgent(kind, powerShellExecutable),
   ].filter(Boolean).join("; ");
 }
@@ -425,11 +450,13 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
       powerShellCommandWithoutPrompt: "$agentArgs = @() + $modelArgs",
       resumePowerShellCommand: "$agentArgs = @('--conversation', $sessionId)",
       resumeSettingsPowerShellCommand: "$agentArgs = $modelArgs + @('--conversation', $sessionId)",
+      resumeTaskPowerShellCommand: "$agentArgs = $modelArgs + @('--conversation', $sessionId, '--prompt-interactive', $prompt)",
       args: (cwd, promptPath, _shell, _mcp, _newSessionId, model, effort, repliesPath) => [
         launchSettingsBash("gemini", model, effort, repliesPath, cwd).trim(),
         promptPath ? `--prompt-interactive "$(cat ${quoteShell(promptPath)})"` : "",
       ].filter(Boolean).join(" "),
-      resumeArgs: (cwd, sessionId, _shell, _mcp, model, effort, repliesPath) => `agy${launchSettingsBash("gemini", model, effort, repliesPath, cwd)} --conversation ${quoteShell(sessionId)}`,
+      resumeArgs: (cwd, sessionId, _shell, _mcp, model, effort, repliesPath, promptPath) =>
+        `agy${launchSettingsBash("gemini", model, effort, repliesPath, cwd)} --conversation ${quoteShell(sessionId)}${promptPath ? ` --prompt-interactive "$(cat ${quoteShell(promptPath)})"` : ""}`,
     };
   }
   if (kind === "grok") {
@@ -477,6 +504,8 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
       resumePowerShellCommand: "$agentArgs = @(); if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId)",
       // The settings go first: --mcp-config takes every value that follows it up to the next flag.
       resumeSettingsPowerShellCommand: "$agentArgs = @() + $modelArgs; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId)",
+      // `--` ends the flags, so the task is read as the prompt whatever it starts with.
+      resumeTaskPowerShellCommand: "$agentArgs = @() + $modelArgs; if ($mcpConfigPath) { $agentArgs += @('--mcp-config', $mcpConfigPath) }; $agentArgs += @('--resume', $sessionId, '--', $prompt)",
       args: (_cwd, promptPath, _shell, mcp, newSessionId, model, effort, repliesPath) => [
         launchSettingsBash("claude", model, effort, repliesPath).trim(),
         newSessionId ? `--session-id ${quoteShell(newSessionId)}` : "",
@@ -484,12 +513,13 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
         mcp?.configPath && promptPath ? "--" : "",
         promptPath ? `"$(cat ${quoteShell(promptPath)})"` : "",
       ].filter(Boolean).join(" "),
-      resumeArgs: (_cwd, sessionId, _shell, mcp, model, effort, repliesPath) => [
+      resumeArgs: (_cwd, sessionId, _shell, mcp, model, effort, repliesPath, promptPath) => [
         "claude",
         launchSettingsBash("claude", model, effort, repliesPath).trim(),
         mcp?.configPath ? `--mcp-config ${quoteShell(mcp.configPath)}` : "",
         "--resume",
         quoteShell(sessionId),
+        promptPath ? `-- "$(cat ${quoteShell(promptPath)})"` : "",
       ].filter(Boolean).join(" "),
     };
   }
@@ -503,12 +533,13 @@ export function agentConfig(kind: EmbeddedTerminalKind): AgentConfig {
     resumePowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume', '--cd', $workspace, $sessionId)",
     // `codex resume` takes its own --model and -c; the settings follow the subcommand.
     resumeSettingsPowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume') + $modelArgs + @('--cd', $workspace, $sessionId)",
+    resumeTaskPowerShellCommand: "$agentArgs = @('-c', 'shell_environment_policy.inherit=all') + $mcpConfigArgs + @('resume') + $modelArgs + @('--cd', $workspace, $sessionId, '--', $prompt)",
     args: (cwd, promptPath, _shell, mcp, _newSessionId, model, effort, repliesPath) => {
       const base = `-c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)}${launchSettingsBash("codex", model, effort, repliesPath, cwd)} --cd ${quoteShell(cwd)}`;
       return promptPath ? `${base} -- "$(cat ${quoteShell(promptPath)})"` : base;
     },
-    resumeArgs: (cwd, sessionId, _shell, mcp, model, effort, repliesPath) =>
-      `codex -c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)} resume${launchSettingsBash("codex", model, effort, repliesPath, cwd)} --cd ${quoteShell(cwd)} ${quoteShell(sessionId)}`,
+    resumeArgs: (cwd, sessionId, _shell, mcp, model, effort, repliesPath, promptPath) =>
+      `codex -c shell_environment_policy.inherit=all${codexMcpBashArgs(mcp)} resume${launchSettingsBash("codex", model, effort, repliesPath, cwd)} --cd ${quoteShell(cwd)} ${quoteShell(sessionId)}${promptPath ? ` -- "$(cat ${quoteShell(promptPath)})"` : ""}`,
   };
 }
 

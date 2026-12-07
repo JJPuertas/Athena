@@ -142,6 +142,10 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         // Workers of Gemini and Codex: the session trust for their folder arrives whole, quotes and backslashes included.
         launchPowerShellCommand("gemini", folder, prompt, null, null, null, builderShell, "low", ".athena/orchestrator/0a1b2c3d/replies"),
         launchResumePowerShellCommand("codex", folder, "r-1", null, builderShell, null, "low", ".athena/orchestrator/0a1b2c3d/replies"),
+        // A restarted worker: the conversation it reopens and its next task, both in one launch.
+        launchResumePowerShellCommand("claude", folder, "s-1", null, builderShell, null, "low", ".athena/orchestrator/0a1b2c3d/replies", prompt),
+        launchResumePowerShellCommand("gemini", folder, "c-1", null, builderShell, null, "medium", null, prompt),
+        launchResumePowerShellCommand("codex", folder, "r-1", null, builderShell, "gpt-x", "xhigh", null, prompt),
       ]), [
         ["--model", "opus", "--effort", "high", text],
         ["--model", "gemini-4-neon-high", "--effort", "xhigh", "--prompt-interactive", text],
@@ -154,6 +158,9 @@ for (const shell of windows ? ["powershell.exe", "pwsh.exe"] : ["pwsh"]) {
         ["--effort", "low", "--settings", JSON.stringify({ trustedWorkspaces: [folder] }), "--prompt-interactive", text],
         ["-c", "shell_environment_policy.inherit=all", "resume", "-c", 'model_reasoning_effort="low"',
           ...(/[.=]/.test(folder) ? [] : ["-c", `projects.${folder}.trust_level=trusted`]), "--cd", folder, "r-1"],
+        ["--allowedTools", "Edit(.athena/orchestrator/0a1b2c3d/replies/**)", "--effort", "low", "--resume", "s-1", "--", text],
+        ["--effort", "medium", "--conversation", "c-1", "--prompt-interactive", text],
+        ["-c", "shell_environment_policy.inherit=all", "resume", "--model", "gpt-x", "-c", 'model_reasoning_effort="xhigh"', "--cd", folder, "r-1", "--", text],
       ]);
     });
     await t.test("Codex's quoted effort override survives a custom PowerShell launcher", () => {
