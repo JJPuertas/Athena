@@ -19,15 +19,15 @@ const labels = (items) => items.map((item) => (item.separator ? "---" : `${item.
 
 test("the terminal menu offers Copy only when there is a selection, and always Paste and Select All", async () => {
   const { terminalContextMenuItems } = await loadMenuModule();
-  assert.deepEqual(labels(terminalContextMenuItems({ hasSelection: false, link: null })), ["Copy (off)", "Paste", "---", "Select All"]);
-  assert.deepEqual(labels(terminalContextMenuItems({ hasSelection: true, link: null })), ["Copy", "Paste", "---", "Select All"]);
+  assert.deepEqual(labels(terminalContextMenuItems({ hasSelection: false, link: null })), ["Copy (off)", "Paste", "---", "Select All", "Find…"]);
+  assert.deepEqual(labels(terminalContextMenuItems({ hasSelection: true, link: null })), ["Copy", "Paste", "---", "Select All", "Find…"]);
 });
 
 test("over a link the menu leads with opening it and copying its address", async () => {
   const { terminalContextMenuItems } = await loadMenuModule();
   const items = terminalContextMenuItems({ hasSelection: false, link: "https://example.com/docs" });
   assert.deepEqual(labels(items).slice(0, 3), ["Open Link", "Copy Link Address", "---"]);
-  assert.deepEqual(items.filter((item) => !item.separator).map((item) => item.choice), ["openLink", "copyLink", "copy", "paste", "selectAll"]);
+  assert.deepEqual(items.filter((item) => !item.separator).map((item) => item.choice), ["openLink", "copyLink", "copy", "paste", "selectAll", "find"]);
 });
 
 test("a request from the page is taken at face value only where it is well formed", async () => {

@@ -58,6 +58,7 @@ import {
   defaultTerminalAppearance,
   parseTerminalFont,
   parseTerminalFontSize,
+  handleTerminalAppearanceRequests,
   setTerminalAppearance as publishTerminalAppearance,
   terminalFontSizeStorageKey,
   terminalFontStorageKey,
@@ -317,6 +318,9 @@ export function App() {
     setDensityState(next);
     writeDensity(next);
   }
+
+  // A pane asks for a change too (Ctrl and the wheel over its terminal).
+  useEffect(() => handleTerminalAppearanceRequests((next) => setTerminalAppearance(next)), []);
 
   function setTerminalAppearance(next: TerminalAppearance) {
     const normalized = { font: next.font, fontSize: clampTerminalFontSize(next.fontSize) };

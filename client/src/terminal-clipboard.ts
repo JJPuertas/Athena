@@ -53,3 +53,29 @@ export function clipboardTextFromOsc52(data: string): string | null {
 export function tidyCopiedText(selection: string): string {
   return selection.replace(/[ \t]+(?=\r?\n|$)/g, "");
 }
+
+export type TerminalViewKey = "find" | "top" | "bottom" | "zoomIn" | "zoomOut" | "zoomReset";
+
+/**
+ * What a key press means for the view of a pane, if anything: finding text, jumping to the start or the end of
+ * the conversation, and the size of the text. Ctrl+Home and Ctrl+End are only taken while the terminal holds a
+ * conversation to move in; a full-screen program (an editor, Codex) gets them.
+ */
+export function terminalViewKey(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "metaKey">,
+  hasScrollback: boolean,
+  mac = isMac,
+): TerminalViewKey | null {
+  if (event.altKey) return null;
+  const command = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!command) return null;
+  const key = event.key.toLowerCase();
+  if (key === "f") return "find";
+  if (event.shiftKey && key !== "+" && key !== "=") return null;
+  if (key === "home") return hasScrollback ? "top" : null;
+  if (key === "end") return hasScrollback ? "bottom" : null;
+  if (key === "+" || key === "=") return "zoomIn";
+  if (key === "-") return "zoomOut";
+  if (key === "0") return "zoomReset";
+  return null;
+}

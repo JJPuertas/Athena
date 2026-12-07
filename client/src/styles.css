@@ -1320,7 +1320,70 @@ input[type="range"] { accent-color: var(--accent); }
   background: var(--terminal);
 }
 /* The pane's terminal: it outlives this view and is moved in and out of it (live-terminal.ts). */
-.embeddedTerminalHost { width: 100%; height: 100%; }
+.embeddedTerminalHost,
+.embeddedTerminalSlot { width: 100%; height: 100%; }
+/* Find in a pane's conversation: a small bar over its top right corner. */
+.terminalFind {
+  position: absolute;
+  top: 8px;
+  right: 18px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-1);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.28);
+  font-size: var(--fs-xs);
+}
+.terminalFind input {
+  width: 190px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--terminal);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.terminalFind input:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.terminalFindCount { min-width: 68px; color: var(--text-muted); text-align: center; white-space: nowrap; }
+.terminalFind button,
+.terminalJump {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
+  color: var(--text-muted);
+}
+.terminalFind button:hover:not(:disabled),
+.terminalJump:hover { background: var(--hover); color: var(--text); }
+.terminalFind button:disabled { opacity: 0.4; }
+/* Jump to the start or the end of the conversation: quiet until the pointer comes near. */
+.terminalJumps {
+  position: absolute;
+  right: 20px;
+  bottom: 10px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.terminalJump {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  opacity: 0.55;
+  transition: opacity var(--dur-1) ease, background-color var(--dur-1) ease;
+}
+.embeddedTerminalMount:hover .terminalJump,
+.terminalJump:focus-visible { opacity: 1; }
 .embeddedTerminalMount .xterm { height: 100%; max-width: 100%; }
 .embeddedTerminalMount .xterm-screen,
 .embeddedTerminalMount .xterm-helpers,
