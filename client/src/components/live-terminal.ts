@@ -45,6 +45,11 @@ export type LiveTerminal = {
 };
 
 const liveTerminals = new Map<string, LiveTerminal>();
+// A copy run from source (npm run dev) lets a debugger read what each pane's terminal holds: that is how the
+// live checks see a conversation the way the user does. Vite drops this from a built app.
+if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV) {
+  (window as unknown as { __athenaLiveTerminals?: typeof liveTerminals }).__athenaLiveTerminals = liveTerminals;
+}
 
 /** The pane's terminal, created the first time its view shows. */
 export function liveTerminalFor(sessionId: string): LiveTerminal {
