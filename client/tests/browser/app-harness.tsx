@@ -70,7 +70,57 @@ desktop.setEmbeddedTerminalOrchestrator = async (id, enabled) => {
   return updated;
 };
 
+// The output side of that main process. It keeps everything a pane printed, but a view that attaches is
+// replayed only the last `retainedChars` of it, as the real one does (embedded-terminal.ts). Whatever the
+// user types, pastes or the terminal answers lands in `written`.
+type DataListener = Parameters<typeof desktop.onEmbeddedTerminalDataFor>[1];
+const streams = new Map<string, { all: string; sequence: number; listeners: Set<DataListener> }>();
+const streamOf = (id: string) => {
+  let stream = streams.get(id);
+  if (!stream) {
+    stream = { all: "", sequence: 0, listeners: new Set() };
+    streams.set(id, stream);
+  }
+  return stream;
+};
+const terminalIo = {
+  retainedChars: 200_000,
+  attaches: [] as string[],
+  written: [] as Array<{ id: string; data: string }>,
+};
+desktop.attachEmbeddedTerminalStream = async (id) => {
+  const stream = streamOf(id);
+  terminalIo.attaches.push(id);
+  const cut = stream.all.length > terminalIo.retainedChars;
+  return {
+    id,
+    epoch: "harness",
+    buffer: cut ? `\x1bc[cut]\r\n${stream.all.slice(-terminalIo.retainedChars)}` : stream.all,
+    throughSequence: stream.sequence,
+  };
+};
+desktop.onEmbeddedTerminalDataFor = (id, listener) => {
+  streamOf(id).listeners.add(listener);
+  return () => streamOf(id).listeners.delete(listener);
+};
+desktop.ackEmbeddedTerminalData = () => {};
+desktop.writeEmbeddedTerminal = async (id, data) => {
+  terminalIo.written.push({ id, data });
+  return panes.get(id)!;
+};
+desktop.resizeEmbeddedTerminal = async (id) => panes.get(id)!;
+
 (window as any).appTest = {
+  terminalIo,
+  paneIds: () => [...panes.keys()],
+  // The pane's program printed this.
+  emitOutput(id: string, data: string) {
+    const stream = streamOf(id);
+    stream.all += data;
+    stream.sequence += 1;
+    const payload = { id, epoch: "harness", fromSequence: stream.sequence, sequence: stream.sequence, data, reset: false };
+    for (const listener of stream.listeners) listener(payload);
+  },
   closeWorkspace(nativePath: string) {
     for (const listener of closeListeners) listener({ workspace: { nativePath, wslPath: null, displayPath: nativePath } });
   },

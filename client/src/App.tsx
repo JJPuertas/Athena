@@ -38,6 +38,7 @@ import {
   type WorkspacePath,
 } from "./electron";
 import { AthenaMark } from "./components/AthenaMark";
+import { retainLiveTerminals } from "./components/live-terminal";
 import { AgentInstallDialog } from "./components/AgentInstallDialog";
 import athenaMarkUrl from "./assets/athena-mark.png";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
@@ -631,6 +632,8 @@ export function App() {
 
   useEffect(() => {
     embeddedSessionsRef.current = embeddedSessions;
+    // A pane's terminal lives as long as the pane, whichever workspace is showing.
+    retainLiveTerminals(embeddedSessions.map((session) => session.id));
     embeddedSessionWorkspaceKeysRef.current = new Map(
       embeddedSessions.map((session) => [session.id, normalizeWorkspaceKey(session.workspace)]),
     );
