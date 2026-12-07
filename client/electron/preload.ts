@@ -157,7 +157,7 @@ export type WorkspaceApi = {
   writeClipboardText: (text: string) => Promise<void>;
   showTerminalContextMenu: (
     request: { hasSelection: boolean; link: string | null },
-  ) => Promise<"copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null>;
+  ) => Promise<"copy" | "paste" | "selectAll" | "find" | "openLink" | "copyLink" | null>;
   openExternalUrl: (url: string) => Promise<boolean>;
   openFileLink: (url: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;

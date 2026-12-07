@@ -54,3 +54,27 @@ test("copied text loses the padding a program painted at the end of each line, a
   assert.equal(tidyCopiedText("  indented stays\n\n  blank line above stays   "), "  indented stays\n\n  blank line above stays");
   assert.equal(tidyCopiedText("   "), "");
 });
+
+test("keys of the view: find, the two ends of the conversation and the size of the text", async () => {
+  const { terminalViewKey } = await import("../src/terminal-clipboard.ts");
+  assert.equal(terminalViewKey(key("f", ctrl), false, false), "find");
+  assert.equal(terminalViewKey(key("F", ctrlShift), true, false), "find");
+  assert.equal(terminalViewKey(key("Home", ctrl), true, false), "top");
+  assert.equal(terminalViewKey(key("End", ctrl), true, false), "bottom");
+  assert.equal(terminalViewKey(key("=", ctrl), false, false), "zoomIn");
+  assert.equal(terminalViewKey(key("+", ctrlShift), false, false), "zoomIn");
+  assert.equal(terminalViewKey(key("-", ctrl), false, false), "zoomOut");
+  assert.equal(terminalViewKey(key("0", ctrl), false, false), "zoomReset");
+});
+
+test("Ctrl+Home and Ctrl+End stay with a program that has no conversation above it; plain keys are never taken", async () => {
+  const { terminalViewKey } = await import("../src/terminal-clipboard.ts");
+  assert.equal(terminalViewKey(key("Home", ctrl), false, false), null);
+  assert.equal(terminalViewKey(key("End", ctrl), false, false), null);
+  assert.equal(terminalViewKey(key("f"), true, false), null);
+  assert.equal(terminalViewKey(key("Home"), true, false), null);
+  assert.equal(terminalViewKey(key("f", { ctrlKey: true, altKey: true }), true, false), null);
+  // On macOS the command key does it, and Ctrl+F stays with the program.
+  assert.equal(terminalViewKey(key("f", { metaKey: true }), true, true), "find");
+  assert.equal(terminalViewKey(key("f", ctrl), true, true), null);
+});

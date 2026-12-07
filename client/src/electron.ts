@@ -60,7 +60,7 @@ export type EmbeddedTerminalExitPayload = {
 
 // What a right click in a pane's terminal can offer, and what the user picked from the native menu.
 export type TerminalContextMenuRequest = { hasSelection: boolean; link: string | null };
-export type TerminalContextMenuChoice = "copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null;
+export type TerminalContextMenuChoice = "copy" | "paste" | "selectAll" | "find" | "openLink" | "copyLink" | null;
 
 export type EmbeddedTerminalDataSubscriptionOptions = {
   ackMode?: "after-dispatch" | "manual";

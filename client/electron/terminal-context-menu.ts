@@ -3,7 +3,7 @@ import { Menu, type BrowserWindow, type MenuItemConstructorOptions } from "elect
 // The menu a right click opens in a pane's terminal. The terminal is not a text field, so Chromium offers
 // nothing there on its own: the pane says what is under the pointer and gets back what the user picked.
 
-export type TerminalContextMenuChoice = "copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null;
+export type TerminalContextMenuChoice = "copy" | "paste" | "selectAll" | "find" | "openLink" | "copyLink" | null;
 export type TerminalContextMenuRequest = { hasSelection: boolean; link: string | null };
 export type TerminalContextMenuItem =
   | { separator: true }
@@ -30,6 +30,7 @@ export function terminalContextMenuItems(request: TerminalContextMenuRequest): T
     { choice: "paste", label: "Paste", enabled: true, shortcut: "Ctrl+V" },
     { separator: true },
     { choice: "selectAll", label: "Select All", enabled: true },
+    { choice: "find", label: "Find…", enabled: true, shortcut: "Ctrl+F" },
   );
   return items;
 }

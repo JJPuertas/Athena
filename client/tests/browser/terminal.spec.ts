@@ -374,3 +374,104 @@ test("text copied from a program that pads its rows comes without the padding", 
   await expect.poll(async () => (await io(page)).clipboard).toContain("second row");
   expect((await io(page)).clipboard.split(/\r?\n/).slice(0, 2)).toEqual(["first row", "second row"]);
 });
+
+// Finding one's way in a long conversation.
+const findBar = (page: Page) => page.getByRole("search", { name: "Find in terminal" });
+
+test("Ctrl+F finds text anywhere in the conversation and walks through the matches", async ({ page }) => {
+  const id = await openShell(page);
+  let text = "";
+  for (let line = 1; line <= 400; line += 1) {
+    text += `answer line ${String(line).padStart(4, "0")}${[20, 200, 380].includes(line) ? " has the NEEDLE" : ""}\r\n`;
+  }
+  await emit(page, id, text);
+  await expect.poll(() => screenText(page)).toContain("answer line 0400");
+
+  await page.locator(".terminalPane .xterm-helper-textarea").focus();
+  await page.keyboard.press("Control+f");
+  await expect(findBar(page)).toBeVisible();
+  await expect(findBar(page).getByRole("searchbox")).toBeFocused();
+  // Case does not matter.
+  await page.keyboard.type("needle");
+  await expect(findBar(page)).toContainText("of 3");
+  const seen = new Set<string>();
+  for (let step = 0; step < 3; step += 1) {
+    const shown = (await screenText(page)).match(/answer line (\d+) has the NEEDLE/);
+    expect(shown, "the match is scrolled into view").not.toBeNull();
+    seen.add(shown![1]);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(150);
+  }
+  expect([...seen].sort()).toEqual(["0020", "0200", "0380"]);
+  await page.keyboard.press("Shift+Enter");
+  await expect(findBar(page)).toContainText("of 3");
+
+  await page.keyboard.type(" that is nowhere");
+  await expect(findBar(page)).toContainText("No results");
+  // Escape closes it and typing goes to the program again.
+  await page.keyboard.press("Escape");
+  await expect(findBar(page)).toHaveCount(0);
+  await setIo(page, { written: [] });
+  await page.keyboard.type("x");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("x");
+});
+
+test("buttons and Ctrl+Home / Ctrl+End jump to the start and the end of the conversation", async ({ page }) => {
+  const id = await openShell(page);
+  const top = page.getByRole("button", { name: "Scroll to top" });
+  const bottom = page.getByRole("button", { name: "Scroll to bottom" });
+  // Nothing to scroll yet: no buttons.
+  await emit(page, id, "$ ");
+  await expect(top).toHaveCount(0);
+  await expect(bottom).toHaveCount(0);
+
+  await printConversation(page, id, 600);
+  await expect(bottom).toHaveCount(0);
+  await top.click();
+  await expect.poll(() => screenText(page)).toContain("answer line 0001");
+  await expect(top).toHaveCount(0);
+  await bottom.click();
+  await expect.poll(() => screenText(page)).toContain("answer line 0600");
+
+  await page.locator(".terminalPane .xterm-helper-textarea").focus();
+  await page.keyboard.press("Control+Home");
+  await expect.poll(() => screenText(page)).toContain("answer line 0001");
+  await page.keyboard.press("Control+End");
+  await expect.poll(() => screenText(page)).toContain("answer line 0600");
+  expect((await io(page)).written).toEqual([]);
+
+  // A full-screen program has no conversation above it in the terminal: the keys are its own, and no buttons.
+  await emit(page, id, "\x1b[?1049hfull screen");
+  await expect.poll(() => screenText(page)).toContain("full screen");
+  await expect(top).toHaveCount(0);
+  await page.keyboard.press("Control+Home");
+  await expect.poll(async () => (await io(page)).written.join("")).toContain("\x1b[1;5H");
+});
+
+test("Ctrl and the wheel, or Ctrl+Plus and Ctrl+Minus, change the size of the text; Ctrl+0 puts it back", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "some text\r\n$ ");
+  await expect.poll(() => screenText(page)).toContain("some text");
+  const size = () => page.evaluate(() => Number(localStorage.getItem("context-workspace:terminalFontSize") ?? "12"));
+  const rowHeight = async () => (await page.locator(".terminalPane .xterm-rows > div").first().boundingBox())!.height;
+  const before = await rowHeight();
+
+  await page.locator(".terminalPane .xterm-screen").hover();
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -100);
+  await page.mouse.wheel(0, -100);
+  await page.keyboard.up("Control");
+  await expect.poll(size).toBe(14);
+  await expect.poll(rowHeight).toBeGreaterThan(before);
+  // The wheel with Ctrl is not sent on as scrolling.
+  expect((await io(page)).written).toEqual([]);
+
+  await page.locator(".terminalPane .xterm-helper-textarea").focus();
+  await page.keyboard.press("Control+Minus");
+  await expect.poll(size).toBe(13);
+  await page.keyboard.press("Control+Equal");
+  await expect.poll(size).toBe(14);
+  await page.keyboard.press("Control+0");
+  await expect.poll(size).toBe(12);
+  await expect.poll(rowHeight).toBe(before);
+});

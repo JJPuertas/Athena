@@ -1,9 +1,12 @@
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import type { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal, type ILink, type ITheme } from "@xterm/xterm";
 import { findTerminalUrls, terminalLinkTarget } from "../terminal-links";
 import {
+  defaultTerminalAppearance,
   getTerminalAppearance,
+  requestTerminalAppearance,
   subscribeTerminalAppearance,
   terminalFontFamily,
   type TerminalAppearance,
@@ -14,7 +17,7 @@ import {
   type EmbeddedTerminalExitPayload,
 } from "../electron";
 import { terminalUsesMouseWheelProtocol } from "../embedded-scroll";
-import { clipboardTextFromOsc52, terminalClipboardKey, tidyCopiedText } from "../terminal-clipboard";
+import { clipboardTextFromOsc52, terminalClipboardKey, terminalViewKey, tidyCopiedText } from "../terminal-clipboard";
 import { subscribeTerminalWindowReturn } from "../terminal-lifecycle";
 
 // One xterm per pane, kept for as long as the pane exists. A pane's view comes and goes (another workspace is
@@ -35,8 +38,20 @@ const DRAG_SELECTS_AFTER_PX = 4;
 
 type FitRequest = { refresh?: boolean; focus?: boolean };
 
+/** Where the view is in the conversation the terminal holds. */
+export type TerminalViewState = { scrollable: boolean; atTop: boolean; atBottom: boolean };
+export type TerminalFindResults = { index: number; count: number };
+
 export type LiveTerminal = {
   readonly terminal: Terminal;
+  /** Find text in everything the terminal holds, forwards or backwards from the last match. */
+  find: (text: string, direction: "next" | "previous" | "typing") => void;
+  clearFind: () => void;
+  scrollToTop: () => void;
+  scrollToBottom: () => void;
+  viewState: () => TerminalViewState;
+  /** The view of this terminal: told when the user asks to find, the matches, and where the view is. */
+  subscribe: (listener: TerminalViewListener) => () => void;
   /** Show the terminal inside `container`, which sizes it. */
   attach: (container: HTMLDivElement, active: boolean) => void;
   /** Take it out of `container`; it keeps reading the pane's output. */
@@ -44,6 +59,12 @@ export type LiveTerminal = {
   setActive: (active: boolean) => void;
   focus: () => void;
   dispose: () => void;
+};
+
+export type TerminalViewListener = {
+  findRequested?: () => void;
+  findResults?: (results: TerminalFindResults) => void;
+  viewChanged?: (state: TerminalViewState) => void;
 };
 
 const liveTerminals = new Map<string, LiveTerminal>();
@@ -159,6 +180,8 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     scrollback: TERMINAL_SCROLLBACK_LINES,
     convertEol: false,
     theme: readTerminalTheme(),
+    // Find marks its matches with decorations, which xterm still files under proposed API.
+    allowProposedApi: true,
     // The links agents embed in their output (OSC 8). Left to xterm they went through a confirm() and a
     // window.open() that the app blocks, so none of them ever opened.
     linkHandler: {
@@ -170,6 +193,38 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
   });
   const fit = new FitAddon();
   terminal.loadAddon(fit);
+  const search = new SearchAddon();
+  terminal.loadAddon(search);
+  const listeners = new Set<TerminalViewListener>();
+  const findResultsDisposable = search.onDidChangeResults((results) => {
+    for (const listener of listeners) listener.findResults?.({ index: results.resultIndex, count: results.resultCount });
+  });
+  // Where the view is in the conversation: the buttons that jump to its start and end follow this.
+  const viewState = (): TerminalViewState => {
+    const buffer = terminal.buffer.active;
+    const scrollable = buffer.type === "normal" && buffer.baseY > 0;
+    return { scrollable, atTop: !scrollable || buffer.viewportY <= 0, atBottom: !scrollable || buffer.viewportY >= buffer.baseY };
+  };
+  let lastView = "";
+  let viewFrame = 0;
+  const announceView = () => {
+    if (viewFrame) return;
+    viewFrame = window.requestAnimationFrame(() => {
+      viewFrame = 0;
+      if (disposed) return;
+      const state = viewState();
+      const key = `${state.scrollable}${state.atTop}${state.atBottom}`;
+      if (key === lastView) return;
+      lastView = key;
+      for (const listener of listeners) listener.viewChanged?.(state);
+    });
+  };
+  const scrollDisposable = terminal.onScroll(announceView);
+  const writeParsedDisposable = terminal.onWriteParsed(announceView);
+  const bufferChangeDisposable = terminal.buffer.onBufferChange(announceView);
+  const changeFontSize = (next: number) => {
+    requestTerminalAppearance({ ...getTerminalAppearance(), fontSize: next });
+  };
   // The link under the pointer, for the tooltip and the right-click menu. An embedded link's text need not be
   // its address, so the address is shown before it is followed.
   let pointedLink: string | null = null;
@@ -464,6 +519,17 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     return true;
   });
   terminal.attachCustomKeyEventHandler((event) => {
+    const view = terminalViewKey(event, viewState().scrollable);
+    if (view) {
+      event.preventDefault();
+      if (event.type !== "keydown") return false;
+      if (view === "find") for (const listener of listeners) listener.findRequested?.();
+      else if (view === "top") terminal.scrollToTop();
+      else if (view === "bottom") terminal.scrollToBottom();
+      else if (view === "zoomReset") changeFontSize(defaultTerminalAppearance.fontSize);
+      else changeFontSize(getTerminalAppearance().fontSize + (view === "zoomIn" ? 1 : -1));
+      return false;
+    }
     const action = terminalClipboardKey(event, terminal.hasSelection());
     if (!action) return true;
     // Taken from the terminal on the way down and on the way up, so its program never sees half of the key.
@@ -488,7 +554,8 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
         else if (choice === "copy") copySelection();
         else if (choice === "paste") pasteClipboard();
         else if (choice === "selectAll") terminal.selectAll();
-        if (choice !== "selectAll") terminal.focus();
+        else if (choice === "find") for (const listener of listeners) listener.findRequested?.();
+        if (choice !== "selectAll" && choice !== "find") terminal.focus();
       });
   };
   host.addEventListener("contextmenu", openContextMenu, true);
@@ -574,6 +641,15 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     event.stopPropagation();
   };
   host.addEventListener("wheel", stopWheelPropagation);
+  // Ctrl and the wheel change the size of the text, as in a browser. Taken before the terminal scrolls or
+  // passes the wheel on to its program.
+  const zoomWithWheel = (event: WheelEvent) => {
+    if (!event.ctrlKey || event.deltaY === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    changeFontSize(getTerminalAppearance().fontSize + (event.deltaY < 0 ? 1 : -1));
+  };
+  host.addEventListener("wheel", zoomWithWheel, { capture: true, passive: false });
   let removeWindowReturn: (() => void) | null = null;
 
   const detach = (from: HTMLDivElement) => {
@@ -591,6 +667,28 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
 
   const live: LiveTerminal = {
     terminal,
+    find(text, direction) {
+      if (!text) {
+        search.clearDecorations();
+        for (const listener of listeners) listener.findResults?.({ index: -1, count: 0 });
+        return;
+      }
+      // While the user types, the match under way grows instead of jumping to the next one.
+      const options = { caseSensitive: false, incremental: direction === "typing", decorations: findDecorations() };
+      if (direction === "previous") search.findPrevious(text, options);
+      else search.findNext(text, options);
+    },
+    clearFind() {
+      search.clearDecorations();
+      terminal.clearSelection();
+    },
+    scrollToTop: () => terminal.scrollToTop(),
+    scrollToBottom: () => terminal.scrollToBottom(),
+    viewState,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     attach(into, nextActive) {
       if (disposed) return;
       active = nextActive;
@@ -625,6 +723,13 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       pendingWrites.length = 0;
       beforeAttach.length = 0;
       host.removeEventListener("wheel", stopWheelPropagation);
+      host.removeEventListener("wheel", zoomWithWheel, true);
+      if (viewFrame) window.cancelAnimationFrame(viewFrame);
+      listeners.clear();
+      findResultsDisposable.dispose();
+      scrollDisposable.dispose();
+      writeParsedDisposable.dispose();
+      bufferChangeDisposable.dispose();
       host.removeEventListener("contextmenu", openContextMenu, true);
       host.removeEventListener("mousedown", watchPress, true);
       host.removeEventListener("mousemove", watchDrag, true);
@@ -639,6 +744,30 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     },
   };
   return live;
+}
+
+// How Find marks its matches: every match in a soft tone of the accent, the current one in the accent itself.
+// Decorations take plain #rrggbb colors.
+function findDecorations() {
+  const root = getComputedStyle(document.documentElement);
+  const hex = (name: string, fallback: string) => {
+    const value = root.getPropertyValue(name).trim();
+    return /^#[0-9a-f]{6}$/i.test(value) ? value : fallback;
+  };
+  const accent = hex("--accent", "#60a5fa");
+  const background = hex("--terminal", "#03050a");
+  return {
+    matchBackground: mixHex(accent, background, 0.35),
+    matchOverviewRuler: accent,
+    activeMatchBackground: accent,
+    activeMatchColorOverviewRuler: accent,
+  };
+}
+
+function mixHex(color: string, base: string, amount: number): string {
+  const channel = (value: string, at: number) => Number.parseInt(value.slice(at, at + 2), 16);
+  return `#${[1, 3, 5].map((at) => Math.round(channel(color, at) * amount + channel(base, at) * (1 - amount))
+    .toString(16).padStart(2, "0")).join("")}`;
 }
 
 function disposeQuietly(addon: { dispose: () => void }): void {

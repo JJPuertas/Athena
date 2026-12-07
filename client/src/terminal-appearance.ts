@@ -69,6 +69,22 @@ export function setTerminalAppearance(next: TerminalAppearance): void {
   for (const listener of listeners) listener(current);
 }
 
+// A change asked for from a pane (Ctrl and the wheel). The App owns the setting and saves it, so it takes the
+// request; without an App (a test harness) the change is applied as it is.
+let changeHandler: ((next: TerminalAppearance) => void) | null = null;
+
+export function handleTerminalAppearanceRequests(handler: (next: TerminalAppearance) => void): () => void {
+  changeHandler = handler;
+  return () => {
+    if (changeHandler === handler) changeHandler = null;
+  };
+}
+
+export function requestTerminalAppearance(next: TerminalAppearance): void {
+  if (changeHandler) changeHandler(next);
+  else setTerminalAppearance(next);
+}
+
 export function subscribeTerminalAppearance(listener: (appearance: TerminalAppearance) => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);

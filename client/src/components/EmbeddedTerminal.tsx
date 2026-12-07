@@ -1,6 +1,12 @@
 import { DragEvent, memo, useEffect, useRef, useState } from "react";
+import { ArrowDownToLine, ArrowUpToLine, ChevronDown, ChevronUp, X } from "lucide-react";
 import { desktop, type EmbeddedTerminalSession } from "../electron";
-import { liveTerminalFor, peekLiveTerminal } from "./live-terminal";
+import {
+  liveTerminalFor,
+  peekLiveTerminal,
+  type TerminalFindResults,
+  type TerminalViewState,
+} from "./live-terminal";
 import "@xterm/xterm/css/xterm.css";
 
 type Props = {
@@ -22,14 +28,48 @@ function EmbeddedTerminalView({ session, active = true }: Props) {
   const activeRef = useRef(active);
   const dragDepthRef = useRef(0);
   const [imageDropActive, setImageDropActive] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [findResults, setFindResults] = useState<TerminalFindResults | null>(null);
+  const [view, setView] = useState<TerminalViewState>({ scrollable: false, atTop: true, atBottom: true });
+  const findInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const live = liveTerminalFor(session.id);
     live.attach(container, activeRef.current);
-    return () => live.detach(container);
+    setView(live.viewState());
+    const unsubscribe = live.subscribe({
+      findRequested: () => {
+        setFindOpen(true);
+        // Asked again while open: back to the box, with its text ready to be replaced.
+        window.requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      },
+      findResults: setFindResults,
+      viewChanged: setView,
+    });
+    return () => {
+      unsubscribe();
+      live.detach(container);
+    };
   }, [session.id]);
+
+  function find(direction: "next" | "previous" | "typing", text = findText) {
+    if (!text) setFindResults(null);
+    peekLiveTerminal(session.id)?.find(text, direction);
+  }
+
+  function closeFind() {
+    setFindOpen(false);
+    setFindResults(null);
+    const live = peekLiveTerminal(session.id);
+    live?.clearFind();
+    live?.focus();
+  }
 
   useEffect(() => {
     activeRef.current = active;
@@ -72,15 +112,91 @@ function EmbeddedTerminalView({ session, active = true }: Props) {
     void desktop.writeEmbeddedTerminal(session.id, `${pasted} `).catch(() => undefined);
   }
 
+  const findCount = !findText
+    ? ""
+    : !findResults || findResults.count === 0
+      ? "No results"
+      : findResults.index >= 0 ? `${findResults.index + 1} of ${findResults.count}` : `${findResults.count} found`;
+  const nothingFound = !findText || !findResults || findResults.count === 0;
+
   return (
     <div
       className={imageDropActive ? "embeddedTerminalMount imageDropActive" : "embeddedTerminalMount"}
-      ref={containerRef}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-    />
+    >
+      {/* The pane's terminal is moved in and out of this element (live-terminal.ts). */}
+      <div className="embeddedTerminalSlot" ref={containerRef} />
+      {findOpen && (
+        <form
+          className="terminalFind"
+          role="search"
+          aria-label="Find in terminal"
+          onSubmit={(event) => event.preventDefault()}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              closeFind();
+            } else if (event.key === "Enter") {
+              event.preventDefault();
+              find(event.shiftKey ? "previous" : "next");
+            }
+          }}
+        >
+          <input
+            ref={findInputRef}
+            type="search"
+            value={findText}
+            placeholder="Find"
+            aria-label="Find in this pane"
+            spellCheck={false}
+            onChange={(event) => {
+              setFindText(event.target.value);
+              find("typing", event.target.value);
+            }}
+          />
+          <span className="terminalFindCount" aria-live="polite">{findCount}</span>
+          <button type="button" disabled={nothingFound} onClick={() => find("previous")} title="Previous match (Shift+Enter)" aria-label="Previous match">
+            <ChevronUp size={14} />
+          </button>
+          <button type="button" disabled={nothingFound} onClick={() => find("next")} title="Next match (Enter)" aria-label="Next match">
+            <ChevronDown size={14} />
+          </button>
+          <button type="button" onClick={closeFind} title="Close (Esc)" aria-label="Close find">
+            <X size={14} />
+          </button>
+        </form>
+      )}
+      {view.scrollable && (!view.atTop || !view.atBottom) && (
+        <div className="terminalJumps">
+          {!view.atTop && (
+            <button
+              type="button"
+              className="terminalJump"
+              onClick={() => peekLiveTerminal(session.id)?.scrollToTop()}
+              title="Scroll to top (Ctrl+Home)"
+              aria-label="Scroll to top"
+            >
+              <ArrowUpToLine size={14} />
+            </button>
+          )}
+          {!view.atBottom && (
+            <button
+              type="button"
+              className="terminalJump"
+              onClick={() => peekLiveTerminal(session.id)?.scrollToBottom()}
+              title="Scroll to bottom (Ctrl+End)"
+              aria-label="Scroll to bottom"
+            >
+              <ArrowDownToLine size={14} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
