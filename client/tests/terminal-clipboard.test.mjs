@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { terminalClipboardKey } from "../src/terminal-clipboard.ts";
+import { clipboardTextFromOsc52, terminalClipboardKey } from "../src/terminal-clipboard.ts";
 
 const key = (name, modifiers = {}) => ({ key: name, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...modifiers });
 const ctrl = { ctrlKey: true };
@@ -32,4 +32,25 @@ test("on macOS nothing is taken: the Edit menu owns Cmd+C and Cmd+V, and Ctrl+C 
   assert.equal(terminalClipboardKey(key("c", ctrl), true, true), null);
   assert.equal(terminalClipboardKey(key("v", ctrl), false, true), null);
   assert.equal(terminalClipboardKey(key("c", { metaKey: true }), true, true), null);
+});
+
+const osc52 = (text, targets = "c") => `${targets};${Buffer.from(text, "utf8").toString("base64")}`;
+
+test("a program's copy request carries its text, whatever the target it names", () => {
+  assert.equal(clipboardTextFromOsc52(osc52("plain text")), "plain text");
+  assert.equal(clipboardTextFromOsc52(osc52("año ✓ \u{1f680}", "")), "año ✓ \u{1f680}");
+  assert.equal(clipboardTextFromOsc52(osc52("two\nlines", "pc")), "two\nlines");
+});
+
+test("a request to read the clipboard, an empty one or a malformed one copies nothing", () => {
+  for (const refused of ["c;?", "c;", "c", "", "c;not base64!", "c;%%%"]) {
+    assert.equal(clipboardTextFromOsc52(refused), null, JSON.stringify(refused));
+  }
+});
+
+test("copied text loses the padding a program painted at the end of each line, and nothing else", async () => {
+  const { tidyCopiedText } = await import("../src/terminal-clipboard.ts");
+  assert.equal(tidyCopiedText("first row      \r\nsecond row \t \nthird"), "first row\r\nsecond row\nthird");
+  assert.equal(tidyCopiedText("  indented stays\n\n  blank line above stays   "), "  indented stays\n\n  blank line above stays");
+  assert.equal(tidyCopiedText("   "), "");
 });

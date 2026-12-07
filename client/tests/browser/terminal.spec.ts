@@ -318,3 +318,59 @@ test("a right click on a link offers to open it or copy its address", async ({ p
   await expect.poll(async () => (await io(page)).menus.length).toBe(3);
   expect((await io(page)).menus.at(-1)).toMatchObject({ link: null });
 });
+
+test("a program that copies through the terminal (OSC 52) reaches the clipboard; it can never read it", async ({ page }) => {
+  const id = await openShell(page);
+  // OpenCode copies what the user selects inside it this way.
+  const text = "copied by the program: año ✓";
+  const encoded = Buffer.from(text, "utf8").toString("base64");
+  await emit(page, id, `\x1b]52;c;${encoded}\x07done`);
+  await expect.poll(async () => (await io(page)).clipboard).toBe(text);
+
+  // A request to read the clipboard is not answered: what the user copied elsewhere is none of the program's business.
+  await setIo(page, { clipboard: "a password", written: [] });
+  await emit(page, id, "\x1b]52;c;?\x07\x1b]52;c;not base64!\x07");
+  await emit(page, id, "after");
+  await expect.poll(() => screenText(page)).toContain("after");
+  expect(await io(page)).toMatchObject({ clipboard: "a password", written: [] });
+});
+
+test("dragging selects text even in a program that captures the mouse, which still gets the clicks", async ({ page }) => {
+  const id = await openShell(page);
+  // Codex and OpenCode ask for every mouse event. A terminal then selects only with Shift held.
+  await emit(page, id, "\x1b[?1003h\x1b[?1006hdrag across this sentence to copy it\r\nsecond row   \r\n");
+  await expect.poll(() => screenText(page)).toContain("second row");
+  const reports = async (pattern: RegExp) => ((await io(page)).written.join("").match(pattern) ?? []).length;
+
+  await selectWithMouse(page, "across this sentence");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard).toBe("across this sentence");
+  // The program saw the button go down and up where the drag began, and nothing of the drag itself.
+  expect(await reports(/\x1b\[<0;\d+;\d+M/g)).toBe(1);
+  expect(await reports(/\x1b\[<0;\d+;\d+m/g)).toBe(1);
+  expect(await reports(/\x1b\[<32;/g)).toBe(0);
+
+  // A click without a drag is the program's, and drops what was selected.
+  await selectWithMouse(page, "second row");
+  await setIo(page, { written: [] });
+  const box = await locate(page, "copy it");
+  await page.mouse.click(box.x + 5, box.y + box.height / 2);
+  expect(await reports(/\x1b\[<0;\d+;\d+M/g)).toBe(1);
+  expect(await reports(/\x1b\[<0;\d+;\d+m/g)).toBe(1);
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).written.join("")).toContain("\x03");
+  expect((await io(page)).clipboard).toBe("across this sentence");
+});
+
+test("text copied from a program that pads its rows comes without the padding", async ({ page }) => {
+  const id = await openShell(page);
+  // Gemini and Codex paint every row to the pane's edge with spaces.
+  await emit(page, id, `first row${" ".repeat(40)}\r\nsecond row${" ".repeat(40)}\r\n`);
+  await expect.poll(() => screenText(page)).toContain("second row");
+  await setIo(page, { menuChoice: "selectAll" });
+  const box = await locate(page, "first row");
+  await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard).toContain("second row");
+  expect((await io(page)).clipboard.split(/\r?\n/).slice(0, 2)).toEqual(["first row", "second row"]);
+});
