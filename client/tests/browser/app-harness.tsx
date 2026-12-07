@@ -87,6 +87,17 @@ const terminalIo = {
   retainedChars: 200_000,
   attaches: [] as string[],
   written: [] as Array<{ id: string; data: string }>,
+  // The system clipboard, and the native menu a right click opens: what it was asked to offer and what the
+  // user picks from it.
+  clipboard: "",
+  menus: [] as unknown[],
+  menuChoice: null as string | null,
+};
+desktop.readClipboardText = async () => terminalIo.clipboard;
+desktop.writeClipboardText = async (text) => { terminalIo.clipboard = text; };
+desktop.showTerminalContextMenu = async (request) => {
+  terminalIo.menus.push(request);
+  return terminalIo.menuChoice as Awaited<ReturnType<typeof desktop.showTerminalContextMenu>>;
 };
 desktop.attachEmbeddedTerminalStream = async (id) => {
   const stream = streamOf(id);

@@ -115,3 +115,112 @@ test("closing a pane drops its terminal: a pane opened later starts clean", asyn
   await expect(rows(page)).toBeVisible();
   expect(await screenText(page)).not.toContain("answer line");
 });
+
+// Copy and paste, the way every Windows program does it.
+const io = (page: Page) => page.evaluate(() => {
+  const state = (window as any).appTest.terminalIo;
+  return { clipboard: state.clipboard as string, written: state.written.map((write: any) => write.data as string), menus: state.menus as any[] };
+});
+const setIo = (page: Page, changes: Record<string, unknown>) =>
+  page.evaluate((next) => Object.assign((window as any).appTest.terminalIo, next), changes);
+
+// Where a piece of text sits on the terminal's screen, in page coordinates.
+async function locate(page: Page, text: string) {
+  const box = await page.evaluate((needle) => {
+    const walker = document.createTreeWalker(document.querySelector(".terminalPane .xterm-rows")!, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const at = (node.textContent ?? "").indexOf(needle);
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + needle.length);
+      const rect = range.getBoundingClientRect();
+      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    }
+    return null;
+  }, text);
+  if (!box) throw new Error(`"${text}" is not on the terminal's screen`);
+  return box;
+}
+
+async function selectWithMouse(page: Page, text: string): Promise<void> {
+  const box = await locate(page, text);
+  const y = box.y + box.height / 2;
+  await page.mouse.move(box.x + 1, y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, y, { steps: 4 });
+  await page.mouse.move(box.x + box.width - 1, y, { steps: 4 });
+  await page.mouse.up();
+}
+
+test("Ctrl+C copies what is selected instead of interrupting the agent; with nothing selected it interrupts", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "The answer is forty-two today.\r\n$ ");
+  await expect.poll(() => screenText(page)).toContain("forty-two");
+
+  await selectWithMouse(page, "forty-two");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard).toBe("forty-two");
+  expect((await io(page)).written.join("")).not.toContain("\x03");
+
+  // Copying drops the selection, so the next Ctrl+C reaches the program.
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).written.join("")).toContain("\x03");
+
+  await selectWithMouse(page, "answer");
+  await page.keyboard.press("Control+Shift+c");
+  await expect.poll(async () => (await io(page)).clipboard).toBe("answer");
+});
+
+test("Ctrl+V pastes the clipboard, wrapped as a paste when the agent asked for that", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "$ ");
+  await page.locator(".terminalPane .xterm-helper-textarea").focus();
+
+  await setIo(page, { clipboard: "first line\nsecond line" });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("first line\rsecond line");
+
+  // An agent turns bracketed paste on, so a pasted line break is text and not Enter.
+  await setIo(page, { written: [] });
+  await emit(page, id, "\x1b[?2004h");
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("\x1b[200~first line\rsecond line\x1b[201~");
+
+  await setIo(page, { written: [], clipboard: "third" });
+  await page.keyboard.press("Shift+Insert");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("\x1b[200~third\x1b[201~");
+  await setIo(page, { written: [] });
+  await page.keyboard.press("Control+Shift+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("\x1b[200~third\x1b[201~");
+
+  // No text to paste (an image, say): the key goes to the agent, which may read the clipboard itself.
+  await setIo(page, { written: [], clipboard: "" });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("\x16");
+});
+
+test("a right click offers Copy and Paste", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "pick this phrase up\r\n$ ");
+  await expect.poll(() => screenText(page)).toContain("pick this");
+
+  await selectWithMouse(page, "this phrase");
+  await setIo(page, { menuChoice: "copy" });
+  const box = await locate(page, "this phrase");
+  await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
+  await expect.poll(async () => (await io(page)).clipboard).toBe("this phrase");
+  expect((await io(page)).menus.at(-1)).toMatchObject({ hasSelection: true });
+
+  await setIo(page, { menuChoice: "paste", clipboard: "pasted from the menu", written: [] });
+  await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("pasted from the menu");
+  // The selection was copied and dropped, so the second menu had nothing to copy.
+  expect((await io(page)).menus.at(-1)).toMatchObject({ hasSelection: false });
+
+  await setIo(page, { menuChoice: "selectAll" });
+  await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
+  await setIo(page, { menuChoice: "copy" });
+  await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
+  await expect.poll(async () => (await io(page)).clipboard).toContain("pick this phrase up");
+});

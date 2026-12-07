@@ -13,6 +13,7 @@ import {
   type EmbeddedTerminalExitPayload,
 } from "../electron";
 import { terminalUsesMouseWheelProtocol } from "../embedded-scroll";
+import { terminalClipboardKey } from "../terminal-clipboard";
 import { subscribeTerminalWindowReturn } from "../terminal-lifecycle";
 
 // One xterm per pane, kept for as long as the pane exists. A pane's view comes and goes (another workspace is
@@ -405,6 +406,50 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
     void desktop.writeEmbeddedTerminal(sessionId, data).catch(() => undefined);
   });
 
+  // Copy and paste as every Windows program does them. A terminal sends Ctrl+C and Ctrl+V to its program, so
+  // out of the box nothing could be copied with the keyboard and pasting only worked from a menu.
+  const copySelection = (): boolean => {
+    const selected = terminal.getSelection();
+    if (!selected) return false;
+    void desktop.writeClipboardText(selected).catch(() => undefined);
+    terminal.clearSelection();
+    return true;
+  };
+  const pasteClipboard = (whenEmpty = "") => {
+    void desktop.readClipboardText().catch(() => "").then((text) => {
+      if (disposed) return;
+      // paste() turns line breaks into the Enter a terminal sends and brackets the text when the program asked.
+      if (text) terminal.paste(text);
+      else if (whenEmpty) void desktop.writeEmbeddedTerminal(sessionId, whenEmpty).catch(() => undefined);
+    });
+  };
+  terminal.attachCustomKeyEventHandler((event) => {
+    const action = terminalClipboardKey(event, terminal.hasSelection());
+    if (!action) return true;
+    // Taken from the terminal on the way down and on the way up, so its program never sees half of the key.
+    event.preventDefault();
+    if (event.type !== "keydown") return false;
+    if (action === "copy") copySelection();
+    // No text on the clipboard (an image, say): Ctrl+V reaches the program, which may read the clipboard itself.
+    else pasteClipboard(event.key.toLowerCase() === "v" && !event.shiftKey ? "\x16" : "");
+    return false;
+  });
+  const openContextMenu = (event: MouseEvent) => {
+    // The terminal's own handling moves a hidden text field under the pointer for the browser's menu.
+    event.preventDefault();
+    event.stopPropagation();
+    void desktop.showTerminalContextMenu({ hasSelection: terminal.hasSelection(), link: null })
+      .catch(() => null)
+      .then((choice) => {
+        if (disposed) return;
+        if (choice === "copy") copySelection();
+        else if (choice === "paste") pasteClipboard();
+        else if (choice === "selectAll") terminal.selectAll();
+        if (choice !== "selectAll") terminal.focus();
+      });
+  };
+  host.addEventListener("contextmenu", openContextMenu, true);
+
   const removeData = desktop.onEmbeddedTerminalDataFor(sessionId, enqueuePayload, { ackMode: "manual" });
   void attachStream();
   const removeExit = desktop.onEmbeddedTerminalExit((payload) => {
@@ -507,6 +552,7 @@ function createLiveTerminal(sessionId: string): LiveTerminal {
       pendingWrites.length = 0;
       beforeAttach.length = 0;
       host.removeEventListener("wheel", stopWheelPropagation);
+      host.removeEventListener("contextmenu", openContextMenu, true);
       removeAppearance();
       themeObserver.disconnect();
       removeData();

@@ -58,6 +58,10 @@ export type EmbeddedTerminalExitPayload = {
   throughSequence?: number;
 };
 
+// What a right click in a pane's terminal can offer, and what the user picked from the native menu.
+export type TerminalContextMenuRequest = { hasSelection: boolean; link: string | null };
+export type TerminalContextMenuChoice = "copy" | "paste" | "selectAll" | "openLink" | "copyLink" | null;
+
 export type EmbeddedTerminalDataSubscriptionOptions = {
   ackMode?: "after-dispatch" | "manual";
 };
@@ -252,6 +256,10 @@ type WorkspaceApi = {
   checkAgentCli: (kind: AgentCliKind) => Promise<AgentCliStatus>;
   refreshAgentPath: () => Promise<boolean>;
   getDroppedFilePaths: (files: File[]) => Promise<string[]>;
+  // The system clipboard, through the main process: it works whatever has the focus, with no permission prompt.
+  readClipboardText: () => Promise<string>;
+  writeClipboardText: (text: string) => Promise<void>;
+  showTerminalContextMenu: (request: TerminalContextMenuRequest) => Promise<TerminalContextMenuChoice>;
   openExternalUrl: (url: string) => Promise<boolean>;
   openPath: (path: string) => Promise<boolean>;
   // Native notification; clicking it raises the window and fires onAttentionActivate.
@@ -427,6 +435,10 @@ const browserFallback: WorkspaceApi = {
   },
   async refreshAgentPath() { return false; },
   async getDroppedFilePaths(files: File[]) { return files.map((file) => file.name).filter(Boolean); },
+  async readClipboardText() { return navigator.clipboard?.readText().catch(() => "") ?? ""; },
+  async writeClipboardText(text: string) { await navigator.clipboard?.writeText(text).catch(() => undefined); },
+  // The preview has no native menus.
+  async showTerminalContextMenu() { return null; },
   async openExternalUrl(url: string) {
     if (!/^https?:\/\//i.test(url)) return false;
     window.open(url, "_blank", "noopener,noreferrer");
