@@ -103,6 +103,7 @@ import {
   isTerminalActive,
   recordTerminalInputActivity,
   recordTerminalOutputActivity,
+  terminalLastOutputAt,
 } from "./terminal-activity.js";
 import { TerminalAttentionTracker } from "./terminal-attention.js";
 import {
@@ -1113,6 +1114,7 @@ function orchestratorPane(session: EmbeddedTerminalSession, restore?: Restorable
     createdAt: session.createdAt,
     providerSessionId: session.providerSessionId,
     workerOf: orchestratorIdOfRepliesPath(restore?.launchSettings?.repliesPath),
+    lastOutputAt: terminalLastOutputAt(session.id),
   };
 }
 

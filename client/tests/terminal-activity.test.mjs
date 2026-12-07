@@ -9,6 +9,7 @@ import {
   recordTerminalInputActivity,
   recordTerminalOutputActivity,
   resetTerminalActivityForTests,
+  terminalLastOutputAt,
 } from "../dist-electron/terminal-activity.js";
 
 test.beforeEach(() => resetTerminalActivityForTests());
@@ -41,4 +42,15 @@ test("clearing terminal activity removes stale busy state", () => {
   clearTerminalActivity("term-1");
 
   assert.equal(isTerminalActive("term-1", 1_001), false);
+});
+
+test("the last output time of a terminal is kept until its activity is cleared", () => {
+  assert.equal(terminalLastOutputAt("term-1"), null);
+  recordTerminalInputActivity("term-1", 1_000);
+  assert.equal(terminalLastOutputAt("term-1"), null, "input is not output");
+  recordTerminalOutputActivity("term-1", 2_000);
+  recordTerminalOutputActivity("term-1", 4_000);
+  assert.equal(terminalLastOutputAt("term-1"), 4_000);
+  clearTerminalActivity("term-1");
+  assert.equal(terminalLastOutputAt("term-1"), null);
 });
