@@ -127,15 +127,28 @@ const setIo = (page: Page, changes: Record<string, unknown>) =>
 // Where a piece of text sits on the terminal's screen, in page coordinates.
 async function locate(page: Page, text: string) {
   const box = await page.evaluate((needle) => {
-    const walker = document.createTreeWalker(document.querySelector(".terminalPane .xterm-rows")!, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const at = (node.textContent ?? "").indexOf(needle);
+    // A row's text may be split over several elements (a link is drawn apart from what surrounds it).
+    for (const row of Array.from(document.querySelectorAll(".terminalPane .xterm-rows > div"))) {
+      // Spaces are drawn as non-breaking spaces; they are the same length, so positions still hold.
+      const at = (row.textContent ?? "").replace(/\u00a0/g, " ").indexOf(needle);
       if (at < 0) continue;
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
       const range = document.createRange();
-      range.setStart(node, at);
-      range.setEnd(node, at + needle.length);
-      const rect = range.getBoundingClientRect();
-      return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      let seen = 0;
+      let started = false;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const length = (node.textContent ?? "").length;
+        if (!started && at < seen + length) {
+          range.setStart(node, at - seen);
+          started = true;
+        }
+        if (started && at + needle.length <= seen + length) {
+          range.setEnd(node, at + needle.length - seen);
+          const rect = range.getBoundingClientRect();
+          return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+        }
+        seen += length;
+      }
     }
     return null;
   }, text);
@@ -223,4 +236,85 @@ test("a right click offers Copy and Paste", async ({ page }) => {
   await setIo(page, { menuChoice: "copy" });
   await page.mouse.click(box.x + 4, box.y + box.height / 2, { button: "right" });
   await expect.poll(async () => (await io(page)).clipboard).toContain("pick this phrase up");
+});
+
+// Links: the ones agents embed in their output (OSC 8, where the text shown need not be the address) and plain
+// addresses printed as text.
+const opened = (page: Page) => page.evaluate(() => {
+  const state = (window as any).appTest.terminalIo;
+  return { web: state.opened as string[], files: state.openedFiles as string[] };
+});
+const embedded = (address: string, text: string) => `\x1b]8;;${address}\x1b\\${text}\x1b]8;;\x1b\\`;
+
+async function clickText(page: Page, text: string, button: "left" | "right" = "left"): Promise<void> {
+  const box = await locate(page, text);
+  const x = box.x + Math.min(box.width / 2, 12);
+  const y = box.y + box.height / 2;
+  // The terminal only looks for a link under the pointer once it has moved there.
+  await page.mouse.move(x - 2, y);
+  await page.mouse.move(x, y, { steps: 3 });
+  await page.waitForTimeout(250);
+  await page.mouse.click(x, y, { button });
+}
+
+test("a link an agent embeds in its output opens with one click, whatever its text says", async ({ page }) => {
+  const id = await openShell(page);
+  const address = "https://example.com/pull/128?tab=files#diff-9f2c";
+  await emit(page, id, `Opened ${embedded(address, "the pull request")} for you.\r\n`);
+  await expect.poll(() => screenText(page)).toContain("the pull request");
+  let dialogs = 0;
+  page.on("dialog", (dialog) => { dialogs += 1; void dialog.dismiss(); });
+
+  await clickText(page, "the pull request");
+  await expect.poll(async () => (await opened(page)).web).toEqual([address]);
+  expect(dialogs).toBe(0);
+});
+
+test("an embedded link to a file is shown in its folder; any other kind of address is not opened", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, `Wrote ${embedded("file:///srv/work/client-portal/notes/plan.md", "plan.md")} and `
+    + `${embedded("javascript:alert(1)", "a script")} and ${embedded("vscode://file/srv/x", "an editor link")}.\r\n`);
+  await expect.poll(() => screenText(page)).toContain("an editor link");
+
+  await clickText(page, "plan.md");
+  await expect.poll(async () => (await opened(page)).files).toEqual(["file:///srv/work/client-portal/notes/plan.md"]);
+  await clickText(page, "a script");
+  await clickText(page, "an editor link");
+  await page.waitForTimeout(300);
+  expect(await opened(page)).toEqual({ web: [], files: ["file:///srv/work/client-portal/notes/plan.md"] });
+});
+
+test("an address too long for one row opens whole, from any of its rows", async ({ page }) => {
+  const id = await openShell(page);
+  const address = `https://example.com/authorize?state=${"a1b2c3d4".repeat(40)}&done=yes`;
+  await emit(page, id, `Sign in at ${address} to continue.\r\n`);
+  await expect.poll(() => screenText(page)).toContain("to continue.");
+
+  // Its last row holds the end of the address and no "https://" of its own.
+  await clickText(page, "&done=yes");
+  await expect.poll(async () => (await opened(page)).web).toEqual([address]);
+  await clickText(page, "https://example.com/authorize");
+  await expect.poll(async () => (await opened(page)).web).toEqual([address, address]);
+});
+
+test("a right click on a link offers to open it or copy its address", async ({ page }) => {
+  const id = await openShell(page);
+  const address = "https://example.com/docs/getting-started";
+  await emit(page, id, `Read ${embedded(address, "the guide")} or ${address}/faq first.\r\n`);
+  await expect.poll(() => screenText(page)).toContain("the guide");
+
+  await setIo(page, { menuChoice: "copyLink" });
+  await clickText(page, "the guide", "right");
+  await expect.poll(async () => (await io(page)).clipboard).toBe(address);
+  expect((await io(page)).menus.at(-1)).toMatchObject({ link: address });
+
+  await setIo(page, { menuChoice: "openLink" });
+  await clickText(page, "getting-started/faq", "right");
+  await expect.poll(async () => (await opened(page)).web).toEqual([`${address}/faq`]);
+
+  // Away from any link the menu has no link entries.
+  await setIo(page, { menuChoice: null });
+  await clickText(page, "first", "right");
+  await expect.poll(async () => (await io(page)).menus.length).toBe(3);
+  expect((await io(page)).menus.at(-1)).toMatchObject({ link: null });
 });
