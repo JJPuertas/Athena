@@ -13,6 +13,7 @@
 
 import type { AgentMcpLaunch } from "./agent-mcp.js";
 import { AGENT_CLIS, missingAgentMessage } from "./agent-cli.js";
+import { hostStatePath } from "./host-runtime.js";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import {
   defaultShell,
@@ -593,7 +594,7 @@ export function repairClaudeBinaryPowerShell(): string {
     "    }",
     "    $claudeProbeKey = $claudeProbeParts -join '|'",
     "  } catch { $claudeProbeKey = $null }",
-    "  $claudeProbeCache = Join-Path $HOME '.context-workspace\\claude-launch-probe.txt'",
+    `  $claudeProbeCache = ${quotePowerShell(hostStatePath("claude-launch-probe.txt"))}`,
     "  $claudeLaunchReady = $false",
     "  if ($claudeProbeKey -and (Test-Path -LiteralPath $claudeProbeCache)) {",
     "    try { $claudeLaunchReady = ((Get-Content -LiteralPath $claudeProbeCache -Raw -Encoding UTF8 -ErrorAction Stop).Trim() -eq $claudeProbeKey) } catch { $claudeLaunchReady = $false }",

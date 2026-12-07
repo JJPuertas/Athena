@@ -35,7 +35,7 @@ export const ORCHESTRATOR_FOLLOW_UP_GRACE_MS = 10_000;
 // for it. After a restart the workers come back one by one, possibly after their orchestrator.
 export const ORCHESTRATOR_MISSING_WORKER_GRACE_MS = 120_000;
 // How long nothing may move in the pane of a worker that owes a reply before its orchestrator is told.
-export const ORCHESTRATOR_STALL_MS = 10 * 60_000;
+export const ORCHESTRATOR_STALL_MS = 5 * 60_000;
 // How long a task may go unanswered, its worker's pane still moving, before its orchestrator is told, once.
 export const ORCHESTRATOR_LONG_TASK_MS = 60 * 60_000;
 

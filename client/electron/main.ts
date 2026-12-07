@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, dialog, nativeTheme, powerMonitor, shell, nativeImage, type MenuItemConstructorOptions, type NativeImage } from "electron";
 import isDev from "electron-is-dev";
 import { configureHostRuntime, hostStatePath } from "./host-runtime.js";
-import { applyDevelopmentProfile } from "./development-profile.js";
+import { APP_ID, applyAppProfile } from "./app-profile.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -22,7 +22,6 @@ import { startControlServer, stopControlServer } from "./control-server.js";
 import { normalizeExternalUrl } from "./external-links.js";
 import { beginAthenaLaunch, markAthenaCleanExit, pauseTerminalRestore } from "./launch-state.js";
 import { checkDiskSpace, formatBytes, DISK_WARN_BYTES } from "./disk-guard.js";
-import { installManagedAgentSkills } from "./agent-skills.js";
 import {
   beginGraphicsLaunch,
   chooseGraphicsMode,
@@ -43,9 +42,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const appRoot = path.resolve(__dirname, "..");
 
-// A copy run from source keeps its state and Electron profile apart from the installed app. This must stay ahead of
-// everything that reads either, and of the `ready` event.
-const developmentProfile = applyDevelopmentProfile(app);
+// This app keeps its state and Electron profile apart from the official ATHENA's, and a copy run from source apart
+// from the installed one. This must stay ahead of everything that reads either (the single-instance lock is taken on
+// the profile), and of the `ready` event.
+applyAppProfile(app);
 
 configureHostRuntime({
   broadcast: (channel, payload) => {
@@ -317,7 +317,7 @@ initializeOwnedGraphicsLaunch(singleInstanceLock, () => {
   // Start Menu shortcut (appId in electron-builder.yml), so the running window groups with the shortcut and pinned
   // icon instead of showing as a separate Electron button. Dev runs keep their own id.
   if (process.platform === "win32" && app.isPackaged) {
-    app.setAppUserModelId("app.athena.workspace");
+    app.setAppUserModelId(APP_ID);
   }
 
   app.on("second-instance", () => {
@@ -339,15 +339,8 @@ if (singleInstanceLock) {
     // npm's documented default is used.
     void resolveNpmGlobalPrefix();
     await runDiskPreflight();
-    // The agent skill is machine-wide and belongs to the installed app; a copy run from source must not replace it
-    // with its own.
-    if (!developmentProfile) {
-      try {
-        installManagedAgentSkills();
-      } catch (error) {
-        console.error("Failed to install managed agent skills:", error);
-      }
-    }
+    // The agents' athena-context-workspace skill is machine-wide and belongs to the official ATHENA this app lives
+    // next to, so nothing installs it from here (agent-skills.ts): it would replace that app's copy.
     installApplicationMenu();
     // Linux/macOS system shutdown; Windows uses the window's session-end.
     powerMonitor.on("shutdown", () => persistStateForSessionEnd("shutdown"));

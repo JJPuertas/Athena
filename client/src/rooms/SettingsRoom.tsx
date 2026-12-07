@@ -91,7 +91,7 @@ const HERMES_BRIDGE_SNIPPET = `mcp_servers:
     timeout: 120
     connect_timeout: 30
     env:
-      CONTEXT_WORKSPACE_BACKEND_STATE: "~/.context-workspace/backend.json"`;
+      CONTEXT_WORKSPACE_BACKEND_STATE: "~/.athena-fork/backend.json"`;
 
 // "Match system" first, then every theme in registry order.
 const themeChoices: ThemePreference[] = ["system", ...themes.map((theme) => theme.id)];
