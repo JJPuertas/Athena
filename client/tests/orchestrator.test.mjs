@@ -67,6 +67,8 @@ function fakeHost(workspace, overrides = {}, orchestratorKind = "claude") {
         workspace: spawnWorkspace,
         createdAt: new Date(host.clock).toISOString(),
         providerSessionId: request.resumeSessionId ?? (host.sessionIds ? `session-${number}` : null),
+        // As ATHENA does: a worker's pane remembers the mailbox whose replies folder it was launched with.
+        workerOf: request.repliesPath.split("/")[2],
       };
       host.spawned.push({ workspace: spawnWorkspace, ...request });
       host.panes.push(pane);
@@ -326,6 +328,7 @@ test("a later task for the same worker goes to its running pane as a message", a
   await scans(engine, host);
   assert.equal(host.spawned.length, 1);
   const worker = host.panes.find((pane) => pane.title === "Claude · tests");
+  writeReply(paths, "01-claude-tests.md");
 
   writeTask(paths, "02-CLAUDE-Tests.md", taskText("Now add a test for the empty input case."));
   // A pane that has only just opened is still starting its agent: wait before typing into it.
@@ -588,6 +591,134 @@ test("a notice or follow-up lost to a restart is sent again after the restore", 
   assert.ok(handoffs[0].text.includes(path.join(second.paths.tasksDir, "02-codex-review.md")));
   await scans(second.engine, host, 3);
   assert.equal(host.messages.length, 2);
+});
+
+test("after ATHENA restarts, a worker that had not answered is told once to go on", async () => {
+  const workspace = newWorkspace();
+  const first = await setup({ workspace });
+  writeTask(first.paths, "01-codex-review.md");
+  writeTask(first.paths, "02-claude-tests.md");
+  await scans(first.engine, first.host, 3);
+  writeReply(first.paths, "02-claude-tests.md");
+  await scans(first.engine, first.host, 2);
+
+  // ATHENA restarts with the Codex worker in the middle of its task: its pane comes back on the same conversation.
+  const host = fakeHost(workspace);
+  host.orchestrator.id = "orch-2";
+  host.panes.push(
+    { id: "worker-41", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START).toISOString() },
+    { id: "worker-42", kind: "claude", title: "Claude · tests", workspace, createdAt: new Date(START).toISOString() },
+  );
+  const second = await setup({ workspace, host, restored: true, keepMessages: true });
+  await scans(second.engine, host, 2);
+  assert.deepEqual(host.messages, [], "not while the restored pane is still starting");
+  host.clock += 30_000;
+  await scans(second.engine, host, 3);
+  const reminders = messagesTo(host, "worker-41");
+  assert.equal(reminders.length, 1);
+  assert.ok(reminders[0].text.includes(path.join(second.paths.tasksDir, "01-codex-review.md")), reminders[0].text);
+  assert.ok(reminders[0].text.includes(path.join(second.paths.repliesDir, "01-codex-review.md")), reminders[0].text);
+  assert.deepEqual(messagesTo(host, "worker-42"), [], "a worker that had answered is left alone");
+  assert.deepEqual(host.spawned, []);
+
+  // A turn that ended before the reminder reached it is not a turn without a reply.
+  host.messageStates.set(reminders[0].id, "pending");
+  second.engine.noteAttention({ id: "worker-41", kind: "update", reason: "turn-complete", message: null });
+  await scans(second.engine, host, 2);
+  assert.deepEqual(messagesTo(host, "orch-2"), []);
+
+  writeReply(second.paths, "01-codex-review.md");
+  await scans(second.engine, host, 2);
+  assert.equal(messagesTo(host, "orch-2").length, 1);
+  assert.equal(messagesTo(host, "worker-41").length, 1);
+});
+
+test("a task answered while ATHENA was closed needs no reminder, and turning the mode off and on sends none", async () => {
+  const workspace = newWorkspace();
+  const first = await setup({ workspace });
+  writeTask(first.paths, "01-codex-review.md");
+  await scans(first.engine, first.host, 2);
+  writeReply(first.paths, "01-codex-review.md");
+
+  const host = fakeHost(workspace);
+  host.panes.push({ id: "worker-51", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START - 60_000).toISOString() });
+  const second = await setup({ workspace, host, restored: true, keepMessages: true });
+  await scans(second.engine, host, 3);
+  assert.deepEqual(messagesTo(host, "worker-51"), []);
+  assert.equal(messagesTo(host, "orch-1").length, 1, "the reply is announced");
+
+  const third = await setup();
+  writeTask(third.paths, "01-codex-review.md");
+  await scans(third.engine, third.host, 2);
+  await third.engine.disable("orch-1");
+  await third.engine.enable(third.host.orchestrator, MAILBOX_ID);
+  third.host.clock += 30_000;
+  await scans(third.engine, third.host, 3);
+  assert.deepEqual(messagesTo(third.host, workerPane(third.host, "Codex · review").id), []);
+});
+
+test("a second task for a worker waits until it has answered the task it was opened with", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  writeTask(paths, "02-codex-review.md", taskText("Then check the tests."));
+  await scans(engine, host, 2);
+  assert.equal(host.spawned.length, 1);
+  const worker = workerPane(host, "Codex · review");
+  // The pane may still be starting, or busy with its first task: nothing is typed into it yet.
+  host.clock += 60_000;
+  await scans(engine, host, 3);
+  assert.deepEqual(messagesTo(host, worker.id), []);
+  assert.match(fs.readFileSync(paths.statusPath, "utf8"), /02-codex-review\.md \| Codex · review \| waiting to be handed over/);
+
+  writeReply(paths, "01-codex-review.md");
+  await scans(engine, host, 3);
+  const handoffs = messagesTo(host, worker.id);
+  assert.equal(handoffs.length, 1);
+  assert.ok(handoffs[0].text.includes(path.join(paths.tasksDir, "02-codex-review.md")));
+  assert.equal(host.spawned.length, 1);
+});
+
+test("a second task is also handed over once the worker's first turn ended without a reply", async () => {
+  const { engine, host, paths } = await setup();
+  writeTask(paths, "01-codex-review.md");
+  writeTask(paths, "02-codex-review.md", taskText("Then check the tests."));
+  await scans(engine, host, 2);
+  const worker = workerPane(host, "Codex · review");
+  host.clock += 60_000;
+  engine.noteAttention({ id: worker.id, kind: "update", reason: "turn-complete", message: null });
+  await scans(engine, host, 3);
+  assert.equal(messagesTo(host, "orch-1").length, 1, "the orchestrator is told about the turn without a reply");
+  assert.equal(messagesTo(host, worker.id).length, 1);
+});
+
+test("two orchestrators in one folder that use the same worker name get a worker each", async () => {
+  const { engine, host, paths, workspace } = await setup();
+  const other = { id: "orch-9", kind: "codex", title: "Codex", workspace, createdAt: new Date(START - 60_000).toISOString(), providerSessionId: null };
+  host.panes.push(other);
+  await engine.enable(other, "1b2c3d4e", { restored: true });
+  const otherPaths = orchestratorMailboxPaths(workspace, "1b2c3d4e");
+
+  writeTask(paths, "01-gemini-docs.md");
+  await scans(engine, host, 2);
+  writeTask(otherPaths, "01-gemini-docs.md");
+  host.clock += 30_000;
+  await scans(engine, host, 3);
+  assert.equal(host.spawned.length, 2, "the second orchestrator does not borrow the first one's worker");
+  const [mine, theirs] = host.panes.filter((pane) => pane.title === "Gemini · docs");
+  assert.deepEqual([mine.workerOf, theirs.workerOf], [MAILBOX_ID, "1b2c3d4e"]);
+
+  // Each follow-up and each stop reaches the orchestrator's own worker.
+  writeReply(paths, "01-gemini-docs.md");
+  writeReply(otherPaths, "01-gemini-docs.md");
+  await scans(engine, host, 2);
+  host.clock += 30_000;
+  writeTask(otherPaths, "02-gemini-docs.md", taskText("Now the API section."));
+  await scans(engine, host, 2);
+  assert.equal(messagesTo(host, theirs.id).length, 1);
+  assert.deepEqual(messagesTo(host, mine.id), []);
+  writeTask(paths, "02-gemini-docs.md", "stop: true\n");
+  await scans(engine, host, 2);
+  assert.deepEqual(host.closed, [mine.id]);
 });
 
 test("turning the mode off and on keeps the mailbox and does not dispatch twice", async () => {
