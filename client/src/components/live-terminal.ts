@@ -230,11 +230,14 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
     return { scrollable, atTop: !scrollable || buffer.viewportY <= 0, atBottom: !scrollable || buffer.viewportY >= buffer.baseY };
   };
   let lastView = "";
-  let viewFrame = 0;
+  let viewPending = false;
+  // Once per burst of output, and not tied to the window painting: a window that is covered paints nothing,
+  // and the buttons would be stale when it comes back.
   const announceView = () => {
-    if (viewFrame) return;
-    viewFrame = window.requestAnimationFrame(() => {
-      viewFrame = 0;
+    if (viewPending) return;
+    viewPending = true;
+    queueMicrotask(() => {
+      viewPending = false;
       if (disposed) return;
       const state = viewState();
       const key = `${state.scrollable}${state.atTop}${state.atBottom}`;
@@ -792,7 +795,6 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
       beforeAttach.length = 0;
       host.removeEventListener("wheel", stopWheelPropagation);
       host.removeEventListener("wheel", zoomWithWheel, true);
-      if (viewFrame) window.cancelAnimationFrame(viewFrame);
       listeners.clear();
       findResultsDisposable.dispose();
       scrollDisposable.dispose();
