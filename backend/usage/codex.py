@@ -13,8 +13,8 @@ and the ``accountId`` the app-server reports is checked against it.
 Starting the app-server makes Codex refresh a login that has gone stale, and a
 refresh rotates the refresh token in ``auth.json``. A monitor must not do that
 to a home nobody is using (or race a session that is), so a home is only
-probed while its login is fresh: an unexpired access token, refreshed within
-the last week. Codex's own sessions keep an active home fresh.
+probed while Codex itself would not refresh it: see ``_fresh_until``, which
+copies Codex's own rule. Codex's own sessions keep an active home fresh.
 """
 
 from __future__ import annotations
@@ -55,8 +55,9 @@ RATE_LIMITS_TIMEOUT_SECONDS = 12.0
 ACCOUNT_READ_TIMEOUT_SECONDS = 3.0
 AUTH_CLAIMS = "https://api.openai.com/auth"
 CLIENT_INFO = {"name": "athena-usage", "title": "Athena usage monitor", "version": "1"}
-# Codex refreshes a login on use once it is about 8 days old (access tokens last
-# 10). Stop probing a day earlier so the monitor never triggers that refresh.
+# Codex refreshes an access token that has a JWT expiry only within 5 minutes of
+# it (access tokens last 10 days); only a token without one falls back to the
+# 8-day ``last_refresh`` rule. Both margins keep the monitor short of that refresh.
 FRESH_LOGIN_SECONDS = 7 * 24 * 3600
 ACCESS_TOKEN_MARGIN_SECONDS = 3600
 
@@ -167,15 +168,22 @@ class CodexUsageAdapter:
 
     @staticmethod
     def _fresh_until(tokens: dict[str, Any], auth: dict[str, Any]) -> datetime | None:
-        """When probing would start forcing Codex to refresh this login."""
-        limits: list[datetime] = []
+        """When probing would start forcing Codex to refresh this login.
+
+        Mirrors ``proactive_refresh_reason`` in Codex's
+        ``codex-rs/login/src/auth/manager.rs`` (checked on 0.175.0; the rule
+        dates from openai/codex#23546, 2026-05-28): when the access token has a
+        JWT expiry, Codex looks only at that expiry and ignores ``last_refresh``.
+        Taking the earlier of the two, as this did before, blanked the meter
+        from day 7 to day 10 of every login while Codex was in daily use.
+        """
         access_expiry = parse_timestamp(decode_jwt_claims(tokens.get("access_token")).get("exp"))
         if access_expiry is not None:
-            limits.append(access_expiry - timedelta(seconds=ACCESS_TOKEN_MARGIN_SECONDS))
+            return access_expiry - timedelta(seconds=ACCESS_TOKEN_MARGIN_SECONDS)
         last_refresh = parse_timestamp(auth.get("last_refresh"))
         if last_refresh is not None:
-            limits.append(last_refresh + timedelta(seconds=FRESH_LOGIN_SECONDS))
-        return min(limits) if limits else None
+            return last_refresh + timedelta(seconds=FRESH_LOGIN_SECONDS)
+        return None
 
     def signed_out_hint(self, home: ProviderHome) -> str:
         if home.source == "default":

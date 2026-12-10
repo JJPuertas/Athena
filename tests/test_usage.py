@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import sys
 import textwrap
 import threading
@@ -483,16 +484,29 @@ def test_codex_never_probes_a_login_it_would_force_codex_to_refresh(tmp_path: Pa
     now = time.time()
     iso = lambda seconds_ago: datetime.fromtimestamp(now - seconds_ago, timezone.utc).isoformat()
     write_codex_home(tmp_path / "fresh", user="u1", account="a1", email="a@example.com", access_exp=now + 6 * 86400, last_refresh=iso(4 * 86400))
-    write_codex_home(tmp_path / "idle", user="u2", account="a2", email="b@example.com", access_exp=now + 2 * 86400, last_refresh=iso(8 * 86400))
+    # Codex (>= openai/codex#23546) refreshes a token with a JWT expiry only near
+    # that expiry, so a login last refreshed 8 days ago is still safe to probe.
+    write_codex_home(tmp_path / "day8", user="u2", account="a2", email="b@example.com", access_exp=now + 2 * 86400, last_refresh=iso(8 * 86400))
     write_codex_home(tmp_path / "lapsed", user="u3", account="a3", email="c@example.com", access_exp=now - 80 * 86400, last_refresh=iso(90 * 86400))
     write_codex_home(tmp_path / "ending", user="u4", account="a4", email="d@example.com", access_exp=now + 600)
-    homes = ":".join(str(tmp_path / name) for name in ("fresh", "idle", "lapsed", "ending"))
+    # Without a JWT expiry Codex falls back to its 8-day rule; Athena stops at 7.
+    write_codex_home(tmp_path / "opaque-idle", user="u5", account="a5", email="e@example.com", last_refresh=iso(7.5 * 86400))
+    write_codex_home(tmp_path / "opaque-fresh", user="u6", account="a6", email="f@example.com", last_refresh=iso(3 * 86400))
+    names = ("fresh", "day8", "lapsed", "ending", "opaque-idle", "opaque-fresh")
+    homes = os.pathsep.join(str(tmp_path / name) for name in names)
     adapter = CodexUsageAdapter(home_dir=tmp_path, env={"CONTEXT_WORKSPACE_USAGE_CODEX_HOMES": homes})
 
     states = {home.label: adapter.read_identity(home).credential_state for home in adapter.discover_homes()}
 
-    assert states == {"fresh": "ok", "idle": "expired", "lapsed": "expired", "ending": "expired"}
-    assert "rotates" in adapter.expired_hint(adapter.discover_homes()[1])
+    assert states == {
+        "fresh": "ok",
+        "day8": "ok",
+        "lapsed": "expired",
+        "ending": "expired",
+        "opaque-idle": "expired",
+        "opaque-fresh": "ok",
+    }
+    assert "rotates" in adapter.expired_hint(adapter.discover_homes()[2])
 
 
 class ScriptedSession:
