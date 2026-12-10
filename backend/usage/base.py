@@ -102,6 +102,21 @@ class ProbeResult:
         return cls(ok=False, error_kind=kind, message=message, retry_after_seconds=retry_after_seconds)
 
 
+@dataclass
+class RecordedUsage:
+    """Quota windows a CLI wrote down on its own (Codex logs them after each turn).
+
+    The fallback for a login the service will not probe: reading it costs no
+    network call and no credential refresh, but it is only as recent as
+    ``recorded_at``. An adapter offers it through an optional
+    ``recorded_usage(home)`` method.
+    """
+
+    windows: list[UsageWindow]
+    plan: str | None
+    recorded_at: datetime
+
+
 class UsageAdapter(Protocol):
     provider: str
     display_name: str

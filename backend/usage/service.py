@@ -10,6 +10,10 @@ Records are keyed by provider plus a hash of the account's stable identity,
 not by config home. Two homes signed into one account share a record; a home
 that signs into a different account gets a fresh record, and a record whose
 account is no longer signed in anywhere is dropped along with its windows.
+
+A login the service will not probe (``expired``) shows instead what the CLI
+last wrote down itself, if its adapter offers ``recorded_usage``: marked
+``stale``, with the time it was recorded.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from .base import AccountIdentity, ProbeResult, ProviderHome, UsageAdapter, UsageWindow, iso
+from .base import AccountIdentity, ProbeResult, ProviderHome, RecordedUsage, UsageAdapter, UsageWindow, iso
 
 REFRESH_INTERVAL_ENV = "CONTEXT_WORKSPACE_USAGE_REFRESH_SECONDS"
 DEFAULT_REFRESH_INTERVAL_SECONDS = 300.0
@@ -325,15 +329,40 @@ class UsageService:
 
     def _payload(self, accounts: Iterable[_Account]) -> dict[str, Any]:
         now = self._clock()
+        accounts = list(accounts)
+        # Read from disk before taking the lock; only logins that are not probed need it.
+        recorded = {
+            account.key: self._recorded(account) for account in accounts if account.identity.credential_state == "expired"
+        }
         with self._lock:
-            records = [self._record(account, self._entries.get(account.key), now) for account in accounts]
+            records = [
+                self._record(account, self._entries.get(account.key), now, recorded.get(account.key)) for account in accounts
+            ]
         return {
             "accounts": records,
             "generated_at": iso(_utc(now)),
             "refresh_interval_seconds": int(self._interval),
         }
 
-    def _record(self, account: _Account, entry: _Entry | None, now: float) -> dict[str, Any]:
+    @staticmethod
+    def _recorded(account: _Account) -> RecordedUsage | None:
+        """The newest reading the CLI wrote down itself, across the account's homes."""
+        read = getattr(account.adapter, "recorded_usage", None)
+        if not callable(read):
+            return None
+        newest: RecordedUsage | None = None
+        for home in account.homes:
+            try:
+                usage = read(home)
+            except Exception:  # a fallback must never break the payload
+                continue
+            if usage is not None and (newest is None or usage.recorded_at > newest.recorded_at):
+                newest = usage
+        return newest
+
+    def _record(
+        self, account: _Account, entry: _Entry | None, now: float, recorded: RecordedUsage | None = None
+    ) -> dict[str, Any]:
         identity = account.identity
         current = _utc(now)
         # Windows whose reset time has passed describe a period that is over.
@@ -368,6 +397,18 @@ class UsageService:
         else:
             status, message = "ok", None
 
+        fetched_at = entry.fetched_at if entry else None
+        # A login Athena will not probe can still show what the CLI last wrote
+        # down itself, when that is newer than the last probe. A login the
+        # provider rejected (identity "ok", probe "auth") never gets here.
+        if state == "expired" and recorded is not None and (fetched_at is None or recorded.recorded_at.timestamp() > fetched_at):
+            recorded_windows = [window for window in recorded.windows if window.is_open(current)]
+            if recorded_windows:
+                windows = recorded_windows
+                fetched_at = recorded.recorded_at.timestamp()
+                status = "stale"
+                message = f"Last reading {account.adapter.display_name} recorded in its own session log. {message}"
+
         # Logins Athena will not probe get no promise of a next check.
         next_refresh = self._next_refresh(entry, windows, now) if state == "ok" else None
         return {
@@ -388,7 +429,7 @@ class UsageService:
             # Only a fresh reading on a working login counts as live.
             "stale": bool(windows) and (not fresh or status != "ok"),
             "refreshing": refreshing,
-            "fetched_at": iso(_utc(entry.fetched_at)) if entry and entry.fetched_at else None,
+            "fetched_at": iso(_utc(fetched_at)) if fetched_at else None,
             "checked_at": iso(_utc(entry.checked_at)) if entry and entry.checked_at else None,
             "next_refresh_at": iso(_utc(next_refresh)) if next_refresh else None,
         }

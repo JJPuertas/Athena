@@ -13,8 +13,14 @@ and the ``accountId`` the app-server reports is checked against it.
 Starting the app-server makes Codex refresh a login that has gone stale, and a
 refresh rotates the refresh token in ``auth.json``. A monitor must not do that
 to a home nobody is using (or race a session that is), so a home is only
-probed while its login is fresh: an unexpired access token, refreshed within
-the last week. Codex's own sessions keep an active home fresh.
+probed while Codex itself would not refresh it: see ``_fresh_until``, which
+copies Codex's own rule. Codex's own sessions keep an active home fresh.
+
+For a login that is not probed, ``recorded_usage`` reads the limits Codex
+itself logged in the home's session rollouts (``sessions/YYYY/MM/DD/
+rollout-*.jsonl``, a ``token_count`` event after every turn). That needs no
+app-server and no refresh, so the meter keeps a recent reading even if Codex
+changes when it refreshes again.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -37,6 +43,7 @@ from .base import (
     AccountIdentity,
     ProbeResult,
     ProviderHome,
+    RecordedUsage,
     UsageWindow,
     content_fingerprint,
     env_paths,
@@ -55,10 +62,19 @@ RATE_LIMITS_TIMEOUT_SECONDS = 12.0
 ACCOUNT_READ_TIMEOUT_SECONDS = 3.0
 AUTH_CLAIMS = "https://api.openai.com/auth"
 CLIENT_INFO = {"name": "athena-usage", "title": "Athena usage monitor", "version": "1"}
-# Codex refreshes a login on use once it is about 8 days old (access tokens last
-# 10). Stop probing a day earlier so the monitor never triggers that refresh.
+# Codex refreshes an access token that has a JWT expiry only within 5 minutes of
+# it (access tokens last 10 days); only a token without one falls back to the
+# 8-day ``last_refresh`` rule. Both margins keep the monitor short of that refresh.
 FRESH_LOGIN_SECONDS = 7 * 24 * 3600
 ACCESS_TOKEN_MARGIN_SECONDS = 3600
+SESSIONS_DIR_NAME = "sessions"
+# A weekly window is the longest Codex reports, so older logs hold no open one.
+RECORDED_LOOKBACK_SECONDS = 8 * 24 * 3600
+RECORDED_MAX_FILES = 4
+# Codex logs a token_count event after every turn, so the newest one is near the
+# end of the file; only this much of each file's tail is read.
+RECORDED_TAIL_BYTES = 4 * 1024 * 1024
+RECORDED_CACHE_SECONDS = 15.0
 
 
 class RpcSession(Protocol):
@@ -70,6 +86,8 @@ class RpcSession(Protocol):
 
 
 SessionFactory = Callable[[ProviderHome], RpcSession]
+# The newest ``rate_limits`` snapshot per limit bucket, with when Codex logged it.
+RolloutEvents = dict[str, tuple[datetime, dict[str, Any]]]
 
 
 class RpcError(Exception):
@@ -99,6 +117,9 @@ class CodexUsageAdapter:
         self._sessions: set[RpcSession] = set()
         self._sessions_lock = threading.Lock()
         self._closed = False
+        self._recorded_cache: dict[Path, tuple[float, RecordedUsage | None]] = {}
+        # Per home: each rollout read, keyed by its (size, mtime) when read.
+        self._rollout_cache: dict[Path, dict[Path, tuple[tuple[int, int], RolloutEvents]]] = {}
 
     # ------------------------------------------------------------- discovery
 
@@ -167,15 +188,22 @@ class CodexUsageAdapter:
 
     @staticmethod
     def _fresh_until(tokens: dict[str, Any], auth: dict[str, Any]) -> datetime | None:
-        """When probing would start forcing Codex to refresh this login."""
-        limits: list[datetime] = []
+        """When probing would start forcing Codex to refresh this login.
+
+        Mirrors ``proactive_refresh_reason`` in Codex's
+        ``codex-rs/login/src/auth/manager.rs`` (checked on 0.175.0; the rule
+        dates from openai/codex#23546, 2026-05-28): when the access token has a
+        JWT expiry, Codex looks only at that expiry and ignores ``last_refresh``.
+        Taking the earlier of the two, as this did before, blanked the meter
+        from day 7 to day 10 of every login while Codex was in daily use.
+        """
         access_expiry = parse_timestamp(decode_jwt_claims(tokens.get("access_token")).get("exp"))
         if access_expiry is not None:
-            limits.append(access_expiry - timedelta(seconds=ACCESS_TOKEN_MARGIN_SECONDS))
+            return access_expiry - timedelta(seconds=ACCESS_TOKEN_MARGIN_SECONDS)
         last_refresh = parse_timestamp(auth.get("last_refresh"))
         if last_refresh is not None:
-            limits.append(last_refresh + timedelta(seconds=FRESH_LOGIN_SECONDS))
-        return min(limits) if limits else None
+            return last_refresh + timedelta(seconds=FRESH_LOGIN_SECONDS)
+        return None
 
     def signed_out_hint(self, home: ProviderHome) -> str:
         if home.source == "default":
@@ -245,6 +273,61 @@ class CodexUsageAdapter:
             return ProbeResult.failure("unavailable", "Codex reported no rate-limit windows for this account.")
         return ProbeResult(ok=True, windows=windows, plan=plan or identity.plan, email=email)
 
+    # -------------------------------------------------------- recorded usage
+
+    def recorded_usage(self, home: ProviderHome) -> RecordedUsage | None:
+        """The last limits Codex itself wrote to this home's session logs.
+
+        Codex logs the account's rate limits with every ``token_count`` event,
+        so a home in use always has a recent reading, and reading it starts no
+        app-server and refreshes nothing. Events from before the current login
+        was written are skipped: they may belong to an account this home was
+        signed into before.
+        """
+        now = self._clock()
+        cached = self._recorded_cache.get(home.path)
+        if cached is not None and 0 <= now - cached[0] < RECORDED_CACHE_SECONDS:
+            return cached[1]
+        try:
+            usage = self._read_recorded(home, now)
+        except (OSError, ValueError):
+            usage = None
+        self._recorded_cache[home.path] = (now, usage)
+        return usage
+
+    def _read_recorded(self, home: ProviderHome, now: float) -> RecordedUsage | None:
+        auth_path = home.path / "auth.json"
+        login_at = parse_timestamp(json_object(read_bytes(auth_path)).get("last_refresh"))
+        if login_at is None:
+            login_at = datetime.fromtimestamp(auth_path.stat().st_mtime, timezone.utc)
+
+        previous = self._rollout_cache.get(home.path, {})
+        current: dict[Path, tuple[tuple[int, int], RolloutEvents]] = {}
+        newest: RolloutEvents = {}
+        for path in recent_rollouts(home.path / SESSIONS_DIR_NAME, now - RECORDED_LOOKBACK_SECONDS, RECORDED_MAX_FILES):
+            try:
+                stat = path.stat()
+                key = (stat.st_size, stat.st_mtime_ns)
+                cached = previous.get(path)
+                events = cached[1] if cached is not None and cached[0] == key else read_rate_limit_events(path, RECORDED_TAIL_BYTES)
+            except OSError:
+                continue
+            current[path] = (key, events)
+            for limit_id, (when, limits) in events.items():
+                if when >= login_at and (limit_id not in newest or when > newest[limit_id][0]):
+                    newest[limit_id] = (when, limits)
+        # Only files still in the look-back stay cached; an unchanged file is not re-read.
+        self._rollout_cache[home.path] = current
+        if not newest:
+            return None
+
+        windows, plan = parse_rate_limits(recorded_rate_limits(newest))
+        # Without a reset time there is no telling whether an old window is still open.
+        windows = [window for window in windows if window.resets_at is not None]
+        if not windows:
+            return None
+        return RecordedUsage(windows=windows, plan=plan, recorded_at=max(when for when, _ in newest.values()))
+
     def close(self) -> None:
         """Reap any app-server still running, e.g. when the backend shuts down."""
         with self._sessions_lock:
@@ -308,6 +391,95 @@ def parse_rate_limits(response: dict[str, Any]) -> tuple[list[UsageWindow], str 
                 )
             )
     return windows, plan
+
+
+def recent_rollouts(root: Path, since: float, limit: int) -> list[Path]:
+    """The ``limit`` most recently written rollouts under ``root/YYYY/MM/DD``.
+
+    A day folder is the day a session started (local time), and a session can
+    keep writing for days, so every folder in the look-back is listed, with a
+    day of slack for the time zone.
+    """
+    cutoff = datetime.fromtimestamp(since, timezone.utc).date() - timedelta(days=1)
+    candidates: list[tuple[float, Path]] = []
+    for year in _numbered_dirs(root):
+        if int(year.name) < cutoff.year:
+            continue
+        for month in _numbered_dirs(year):
+            if (int(year.name), int(month.name)) < (cutoff.year, cutoff.month):
+                continue
+            for day in _numbered_dirs(month):
+                try:
+                    started = date(int(year.name), int(month.name), int(day.name))
+                except ValueError:
+                    continue
+                if started < cutoff:
+                    continue
+                for path in day.glob("rollout-*.jsonl"):
+                    try:
+                        written = path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if written >= since:
+                        candidates.append((written, path))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in candidates[:limit]]
+
+
+def read_rate_limit_events(path: Path, tail_bytes: int) -> RolloutEvents:
+    """The newest ``rate_limits`` snapshot per limit bucket in a rollout's tail."""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        start = max(0, size - tail_bytes)
+        handle.seek(start)
+        data = handle.read(size - start)
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # cut by the seek
+    events: RolloutEvents = {}
+    for line in reversed(lines):
+        if b'"rate_limits"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:  # a line Codex is still writing, or not UTF-8
+            continue
+        payload = event.get("payload") if isinstance(event, dict) else None
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        when = parse_timestamp(event.get("timestamp"))
+        if isinstance(limits, dict) and when is not None:
+            events.setdefault(_text(limits.get("limit_id")) or "codex", (when, limits))
+    return events
+
+
+def recorded_rate_limits(snapshots: RolloutEvents) -> dict[str, Any]:
+    """Rollout ``rate_limits`` (snake_case) in the app-server's shape, for ``parse_rate_limits``."""
+    by_id: dict[str, Any] = {}
+    for limit_id, (when, limits) in snapshots.items():
+        bucket: dict[str, Any] = {"limitId": limit_id, "limitName": limits.get("limit_name"), "planType": limits.get("plan_type")}
+        for slot in ("primary", "secondary"):
+            window = limits.get(slot)
+            if not isinstance(window, dict):
+                continue
+            resets_at = window.get("resets_at")
+            countdown = window.get("resets_in_seconds")  # older Codex releases
+            if resets_at is None and isinstance(countdown, (int, float)) and not isinstance(countdown, bool):
+                resets_at = when.timestamp() + countdown
+            bucket[slot] = {
+                "usedPercent": window.get("used_percent"),
+                "windowDurationMins": window.get("window_minutes"),
+                "resetsAt": resets_at,
+            }
+        by_id[limit_id] = bucket
+    return {"rateLimitsByLimitId": by_id}
+
+
+def _numbered_dirs(path: Path) -> list[Path]:
+    try:
+        return [child for child in path.iterdir() if child.name.isdigit() and child.is_dir()]
+    except OSError:
+        return []
 
 
 def _account_part(stable_id: str | None) -> str | None:

@@ -356,6 +356,13 @@ profile label, `~`-relative path), never tokens. A window whose reset time
 has passed is dropped rather than shown. Numbers that are not from a fresh
 reading are marked `stale`, and unknown quota is omitted, never shown as 0%.
 
+A Codex probe would make Codex refresh a login that is due, and a refresh
+rotates the saved credentials, so `codex app-server` is only started while
+Codex itself would not refresh: the same rule Codex uses, which looks at the
+access token's expiry. Outside that, the meter shows the last limits Codex
+wrote to its own session logs (`<CODEX_HOME>/sessions/**/rollout-*.jsonl`),
+marked `stale` with the time they were recorded.
+
 These are provider-reported limits. Local transcript token counts are a
 separate thing and are not mixed in. Claude Code on macOS keeps its login in the
 Keychain, which this does not read.

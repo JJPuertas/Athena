@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import sys
 import textwrap
 import threading
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.memory import HermesMemoryStore
-from backend.usage import AccountIdentity, ProbeResult, ProviderHome, UsageService, UsageWindow
+from backend.usage import AccountIdentity, ProbeResult, ProviderHome, RecordedUsage, UsageService, UsageWindow
 from backend.usage.claude import ClaudeUsageAdapter, parse_usage_payload
 from backend.usage.codex import AppServerSession, CodexUsageAdapter, RpcError, parse_rate_limits
 
@@ -483,16 +484,96 @@ def test_codex_never_probes_a_login_it_would_force_codex_to_refresh(tmp_path: Pa
     now = time.time()
     iso = lambda seconds_ago: datetime.fromtimestamp(now - seconds_ago, timezone.utc).isoformat()
     write_codex_home(tmp_path / "fresh", user="u1", account="a1", email="a@example.com", access_exp=now + 6 * 86400, last_refresh=iso(4 * 86400))
-    write_codex_home(tmp_path / "idle", user="u2", account="a2", email="b@example.com", access_exp=now + 2 * 86400, last_refresh=iso(8 * 86400))
+    # Codex (>= openai/codex#23546) refreshes a token with a JWT expiry only near
+    # that expiry, so a login last refreshed 8 days ago is still safe to probe.
+    write_codex_home(tmp_path / "day8", user="u2", account="a2", email="b@example.com", access_exp=now + 2 * 86400, last_refresh=iso(8 * 86400))
     write_codex_home(tmp_path / "lapsed", user="u3", account="a3", email="c@example.com", access_exp=now - 80 * 86400, last_refresh=iso(90 * 86400))
     write_codex_home(tmp_path / "ending", user="u4", account="a4", email="d@example.com", access_exp=now + 600)
-    homes = ":".join(str(tmp_path / name) for name in ("fresh", "idle", "lapsed", "ending"))
+    # Without a JWT expiry Codex falls back to its 8-day rule; Athena stops at 7.
+    write_codex_home(tmp_path / "opaque-idle", user="u5", account="a5", email="e@example.com", last_refresh=iso(7.5 * 86400))
+    write_codex_home(tmp_path / "opaque-fresh", user="u6", account="a6", email="f@example.com", last_refresh=iso(3 * 86400))
+    names = ("fresh", "day8", "lapsed", "ending", "opaque-idle", "opaque-fresh")
+    homes = os.pathsep.join(str(tmp_path / name) for name in names)
     adapter = CodexUsageAdapter(home_dir=tmp_path, env={"CONTEXT_WORKSPACE_USAGE_CODEX_HOMES": homes})
 
     states = {home.label: adapter.read_identity(home).credential_state for home in adapter.discover_homes()}
 
-    assert states == {"fresh": "ok", "idle": "expired", "lapsed": "expired", "ending": "expired"}
-    assert "rotates" in adapter.expired_hint(adapter.discover_homes()[1])
+    assert states == {
+        "fresh": "ok",
+        "day8": "ok",
+        "lapsed": "expired",
+        "ending": "expired",
+        "opaque-idle": "expired",
+        "opaque-fresh": "ok",
+    }
+    assert "rotates" in adapter.expired_hint(adapter.discover_homes()[2])
+
+
+def write_codex_rollout(home: Path, started: datetime, events: list[tuple[datetime, dict | None]]) -> Path:
+    """A rollout file as Codex writes it: one JSON event per line, in its start day's folder."""
+    folder = home / "sessions" / f"{started:%Y}" / f"{started:%m}" / f"{started:%d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-{started:%Y-%m-%dT%H-%M-%S}-test.jsonl"
+    lines = [json.dumps({"timestamp": started.isoformat(), "type": "session_meta", "payload": {"cwd": "/work"}})]
+    for stamp, limits in events:
+        event = {"type": "token_count", "info": None, "rate_limits": limits}
+        lines.append(json.dumps({"timestamp": stamp.isoformat().replace("+00:00", "Z"), "type": "event_msg", "payload": event}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    written = (events[-1][0] if events else started).timestamp()
+    os.utime(path, (written, written))
+    return path
+
+
+def recorded_weekly(percent: float, resets_at: datetime = NOW + timedelta(days=3)) -> dict:
+    return {
+        "limit_id": "codex",
+        "limit_name": None,
+        "plan_type": "prolite",
+        "primary": {"used_percent": percent, "window_minutes": 10080, "resets_at": int(resets_at.timestamp())},
+        "secondary": None,
+    }
+
+
+def test_codex_reads_the_last_limits_it_recorded_in_its_session_logs(tmp_path: Path) -> None:
+    home = tmp_path / ".codex"
+    write_codex_home(home, user="u1", account="a1", email="a@example.com", access_exp=NOW.timestamp() + 600, last_refresh=(NOW - timedelta(days=9)).isoformat())
+    # A long session started two days ago and still writing, and a newer one that went quiet.
+    write_codex_rollout(home, NOW - timedelta(days=2), [(NOW - timedelta(days=2), recorded_weekly(20)), (NOW - timedelta(minutes=5), recorded_weekly(46))])
+    write_codex_rollout(home, NOW - timedelta(hours=3), [(NOW - timedelta(hours=3), recorded_weekly(40)), (NOW - timedelta(hours=1), recorded_weekly(41)), (NOW - timedelta(minutes=50), None)])
+    adapter = CodexUsageAdapter(home_dir=tmp_path, env={}, clock=NOW.timestamp)
+
+    usage = adapter.recorded_usage(adapter.discover_homes()[0])
+
+    assert usage is not None
+    assert usage.recorded_at == NOW - timedelta(minutes=5)
+    assert usage.plan == "Prolite"
+    # Same ids and labels as a live probe, so the meter treats both alike.
+    assert [(window.id, window.label, window.used_percent) for window in usage.windows] == [("codex:10080", "Weekly", 46.0)]
+    assert usage.windows[0].resets_at == datetime.fromtimestamp(int((NOW + timedelta(days=3)).timestamp()), timezone.utc)
+
+
+def test_codex_recorded_limits_skip_other_logins_old_logs_and_unknown_resets(tmp_path: Path) -> None:
+    home = tmp_path / ".codex"
+    write_codex_home(home, user="u1", account="a1", email="a@example.com", access_exp=NOW.timestamp() + 600, last_refresh=(NOW - timedelta(hours=2)).isoformat())
+    fresh_adapter = lambda: CodexUsageAdapter(home_dir=tmp_path, env={}, clock=NOW.timestamp)
+    codex_home = fresh_adapter().discover_homes()[0]
+
+    assert fresh_adapter().recorded_usage(codex_home) is None  # no sessions folder at all
+
+    # Written before this login: the home may have been signed into another account.
+    write_codex_rollout(home, NOW - timedelta(hours=5), [(NOW - timedelta(hours=3), recorded_weekly(70))])
+    # Past the look-back: no weekly window can still be open.
+    write_codex_rollout(home, NOW - timedelta(days=12), [(NOW - timedelta(days=12), recorded_weekly(5))])
+    assert fresh_adapter().recorded_usage(codex_home) is None
+
+    # Older Codex releases logged a countdown instead of a reset time; a window with neither is dropped.
+    older_format = {"primary": {"used_percent": 12.5, "window_minutes": 300, "resets_in_seconds": 3600}, "secondary": {"used_percent": 3, "window_minutes": 10080}}
+    write_codex_rollout(home, NOW - timedelta(hours=1), [(NOW - timedelta(minutes=30), older_format)])
+    usage = fresh_adapter().recorded_usage(codex_home)
+
+    assert usage is not None
+    assert usage.recorded_at == NOW - timedelta(minutes=30)
+    assert [(window.id, window.used_percent, window.resets_at) for window in usage.windows] == [("codex:300", 12.5, NOW + timedelta(minutes=30))]
 
 
 class ScriptedSession:
@@ -658,6 +739,7 @@ class FakeAdapter:
         self.gate: threading.Event | None = None
         self.during_probe = None
         self.unreadable: set[str] = set()
+        self.recorded: dict[str, RecordedUsage] = {}
 
     def add(self, label: str, account: str | None) -> None:
         self.homes[label] = account
@@ -691,6 +773,9 @@ class FakeAdapter:
 
     def expired_hint(self, home: ProviderHome) -> str:
         return f"Token for {home.label} expired; the CLI refreshes it."
+
+    def recorded_usage(self, home: ProviderHome) -> RecordedUsage | None:
+        return self.recorded.get(home.label)
 
 
 def window_result(account: str, percent: float, resets_at: datetime | None = None) -> ProbeResult:
@@ -1024,6 +1109,67 @@ def test_expired_login_keeps_recent_windows_but_never_as_live() -> None:
     assert record["status"] == "expired"
     assert record["windows"][0]["used_percent"] == 10.0
     assert record["stale"] is True
+
+
+def recorded_session(percent: float, recorded_at: datetime, resets_at: datetime = NOW + timedelta(hours=2)) -> RecordedUsage:
+    return RecordedUsage(windows=[UsageWindow("session-acct-a", "Session", percent, resets_at, 300)], plan=None, recorded_at=recorded_at)
+
+
+def test_expired_login_shows_what_the_cli_recorded_without_probing() -> None:
+    adapter, clock = FakeAdapter(), FakeClock()
+    adapter.add("default", "acct-a")
+    adapter.states["default"] = "expired"
+    adapter.recorded["default"] = recorded_session(46, NOW - timedelta(minutes=4))
+    service = make_service(adapter, clock)
+
+    record = only(settle_after_schedule(service))
+
+    assert adapter.probes == []
+    assert record["status"] == "stale"
+    assert record["stale"] is True
+    assert [(window["id"], window["used_percent"]) for window in record["windows"]] == [("session-acct-a", 46.0)]
+    assert record["fetched_at"] == "2026-09-29T11:56:00Z"
+    assert "session log" in record["message"]
+    assert "Token for default expired; the CLI refreshes it." in record["message"]
+    assert record["next_refresh_at"] is None
+
+    # Once every recorded window has reset, nothing is left to show but the expired login.
+    clock.advance(3 * 3600)
+    record = only(settle_after_schedule(service))
+    assert record["status"] == "expired"
+    assert record["windows"] == []
+    assert adapter.probes == []
+
+
+def test_expired_login_shows_the_newer_of_its_last_probe_and_the_cli_record() -> None:
+    adapter, clock = FakeAdapter(), FakeClock()
+    adapter.add("default", "acct-a")
+    service = make_service(adapter, clock)
+    settle_after_schedule(service)  # probed live at NOW: 10%
+
+    adapter.states["default"] = "expired"
+    adapter.recorded["default"] = recorded_session(55, NOW - timedelta(minutes=10))
+    clock.advance(30)
+    record = only(settle_after_schedule(service))
+    assert (record["status"], record["windows"][0]["used_percent"]) == ("expired", 10.0)
+
+    adapter.recorded["default"] = recorded_session(55, NOW + timedelta(seconds=20))
+    record = only(settle_after_schedule(service))
+    assert (record["status"], record["windows"][0]["used_percent"]) == ("stale", 55.0)
+
+
+def test_rejected_login_is_not_hidden_behind_recorded_limits() -> None:
+    adapter, clock = FakeAdapter(), FakeClock()
+    adapter.add("default", "acct-a")
+    adapter.results["acct-a"] = ProbeResult.failure("auth", "Rejected.")
+    adapter.recorded["default"] = recorded_session(46, NOW - timedelta(minutes=4))
+    service = make_service(adapter, clock)
+
+    record = only(settle_after_schedule(service))
+
+    assert record["status"] == "expired"
+    assert record["windows"] == []
+    assert "Sign in to default." in record["message"]
 
 
 def test_signed_out_account_drops_its_cached_windows() -> None:
