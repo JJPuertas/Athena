@@ -394,6 +394,17 @@ Every agent launch starts **Clean** unless a task or curated context is
 supplied. Agent panes receive a generated Athena prompt path only for task or
 curated launches. Clean launches receive no prompt path.
 
+Panes still open when Athena quits are saved and come back, resuming their
+conversations, when their project is opened again. A saved pane is only dropped
+when the user closes it or it ends on its own. If a project's folder is not
+there when it is opened (a drive that is not plugged in, a folder that moved),
+its saved panes stay saved and a dialog lists them. While it is open, Athena
+looks for the folder every few seconds and brings the panes back as soon as it
+is there. **Retry** checks again at once, **Cancel** keeps them for the next
+time, and **Forget** drops them. The same dialog reports panes that could not
+start or whose conversation no longer exists. A pane whose folder disappears
+while it runs, and that ends because of it, stays saved too.
+
 ## Hermes Memory
 
 The backend uses `HermesManager` and `HermesMemoryStore` to find Hermes status and read/write memory.

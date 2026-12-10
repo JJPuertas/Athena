@@ -79,10 +79,13 @@ import {
   selectEmbeddedTerminalRestoreEntries,
   SESSION_DISCOVERY_GRACE_MS,
   restorableTerminalFromJson,
+  shouldForgetRestoreEntryOnExit,
+  unrestoredTerminal,
   type OrchestratorRestoreState,
   type RestorableTerminal,
   type RestoreSessionLookups,
   type SessionFileCandidate,
+  type UnrestoredTerminal,
 } from "./terminal-restore-policy.js";
 import {
   newOrchestratorId,
@@ -198,6 +201,19 @@ export type SendAgentMessageResult = {
   message: AgentMessage;
   terminal: EmbeddedTerminalSession | null;
   queued: boolean;
+};
+
+export type { UnrestoredTerminal } from "./terminal-restore-policy.js";
+
+/**
+ * What restoring a workspace did: the panes it has running now (restored, or already live) and the saved panes that
+ * did not come back, with why. Those stay saved. `inProgress` is true when another restore was still running, so this
+ * one did nothing and has no news about saved panes.
+ */
+export type EmbeddedTerminalRestoreResult = {
+  sessions: EmbeddedTerminalSession[];
+  unrestored: UnrestoredTerminal[];
+  inProgress: boolean;
 };
 
 type ManagedTerminal = {
@@ -501,18 +517,21 @@ export function findEmbeddedTerminal(target: string): EmbeddedTerminalSession | 
   }
 }
 
-export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Promise<EmbeddedTerminalSession[]> {
+export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Promise<EmbeddedTerminalRestoreResult> {
   if (isTerminalRestorePaused()) {
     console.warn("[Athena] Terminal restore is paused because the previous launch did not exit cleanly.");
-    return listEmbeddedTerminals();
+    return { sessions: listEmbeddedTerminals(), unrestored: [], inProgress: false };
   }
-  if (restoreInFlight) return listEmbeddedTerminals();
+  if (restoreInFlight) return { sessions: listEmbeddedTerminals(), unrestored: [], inProgress: true };
   restoreInFlight = true;
   try {
     const restored: EmbeddedTerminalSession[] = [];
     const entries = readRestoreEntries();
-    const plan = selectEmbeddedTerminalRestoreEntries(entries, allowedWorkspaces, terminals.keys());
-    writeRestoreEntries([...plan.retained, ...plan.live]);
+    const plan = selectEmbeddedTerminalRestoreEntries(entries, allowedWorkspaces, terminals.keys(), workspaceAvailable);
+    // A saved pane leaves the list only when it is about to launch (it is saved again under its new id). One whose
+    // folder is not there stays saved for when it is: a project on a drive that is not plugged in keeps its agents.
+    if (plan.restore.length > 0) writeRestoreEntries([...plan.retained, ...plan.live, ...plan.unavailable]);
+    const unrestored: UnrestoredTerminal[] = plan.unavailable.map((entry) => unrestoredTerminal(entry, "workspace-unavailable"));
     for (const entry of plan.live) {
       const liveSession = terminals.get(entry.id)?.session;
       if (liveSession) restored.push({ ...liveSession });
@@ -520,10 +539,17 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
     let attemptedRestore = false;
     for (let index = 0; index < plan.restore.length; index += 1) {
       const entry = plan.restore[index];
-      if (!fs.existsSync(entry.workspace)) continue;
+      if (!workspaceAvailable(entry.workspace)) {
+        // Gone since the plan was made: the drive was unplugged while earlier panes were launching.
+        preserveDeferredRestoreEntries([entry]);
+        unrestored.push(unrestoredTerminal(entry, "workspace-unavailable"));
+        continue;
+      }
       const admission = reserveLaunchAdmission({ source: "restore", kind: entry.kind, count: 1 });
       if (!admission.granted) {
-        preserveDeferredRestoreEntries(plan.restore.slice(index));
+        const deferred = plan.restore.slice(index);
+        preserveDeferredRestoreEntries(deferred);
+        unrestored.push(...deferred.map((item) => unrestoredTerminal(item, "launch-deferred", admission.message)));
         console.warn(`[Athena] ${admission.message} Saved restore entries were preserved for a later retry.`);
         break;
       }
@@ -538,6 +564,7 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
           // this entry for explicit user recovery while restoring independent
           // entries after it.
           preserveDeferredRestoreEntries([entry]);
+          unrestored.push(unrestoredTerminal(entry, "session-missing"));
           console.warn(
             `[Athena] Restore deferred for ${entry.title}: saved provider session identity is unavailable. `
             + "No fresh session was launched.",
@@ -571,23 +598,28 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
             if (settleMs > 0 && index < plan.restore.length - 1) await delay(settleMs);
           } else {
             preserveDeferredRestoreEntries(plan.restore.slice(index));
+            unrestored.push(unrestoredTerminal(entry, "launch-failed", session.error));
+            unrestored.push(...plan.restore.slice(index + 1).map((item) => unrestoredTerminal(item, "launch-deferred")));
             stopAfterAttempt = true;
           }
         }
       } catch (error) {
         // A provider/session-store failure must not consume the current entry or
-        // every entry after it. Preserve the unstarted plan before surfacing the
-        // error; the existing idempotency filter prevents a later retry from
+        // every entry after it. Preserve the unstarted plan and report it, so the
+        // user can retry; the existing idempotency filter prevents a retry from
         // duplicating any terminal that did start.
         preserveDeferredRestoreEntries(plan.restore.slice(index));
-        throw error;
+        console.warn(`[Athena] Restore of ${entry.title} failed:`, error);
+        unrestored.push(unrestoredTerminal(entry, "launch-failed", error instanceof Error ? error.message : String(error)));
+        unrestored.push(...plan.restore.slice(index + 1).map((item) => unrestoredTerminal(item, "launch-deferred")));
+        stopAfterAttempt = true;
       } finally {
         settleLaunchAdmission(admission, launched);
       }
       if (stopAfterAttempt) break;
     }
     if (attemptedRestore) scheduleRestoreAttemptClear();
-    return restored;
+    return { sessions: restored, unrestored, inProgress: false };
   } finally {
     restoreInFlight = false;
   }
@@ -600,6 +632,30 @@ function preserveDeferredRestoreEntries(entries: RestorableTerminal[]): void {
     if (!byId.has(entry.id)) byId.set(entry.id, entry);
   }
   writeRestoreEntries(Array.from(byId.values()).slice(0, 40));
+}
+
+/**
+ * The user chose to drop these saved panes (they did not come back and will not be waited for). Only saved panes
+ * that are not running go; returns how many did.
+ */
+export function forgetEmbeddedTerminalRestores(ids: readonly string[]): number {
+  const forget = new Set(ids.filter((id) => typeof id === "string" && !terminals.has(id)));
+  if (forget.size === 0) return 0;
+  const entries = readRestoreEntries();
+  const kept = entries.filter((entry) => !forget.has(entry.id));
+  if (kept.length === entries.length) return 0;
+  writeRestoreEntries(kept);
+  return entries.length - kept.length;
+}
+
+// Whether a workspace folder is there to launch in. A drive that is not plugged in, or a folder moved or deleted,
+// is not; restore keeps such a workspace's saved panes for when it is back.
+function workspaceAvailable(workspace: string): boolean {
+  try {
+    return fs.statSync(path.resolve(workspace)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 // The session a saved pane resumes (restoreResumeSessionId): what each
@@ -1387,7 +1443,7 @@ function installPtyHostListeners(): void {
     terminals.delete(id);
     terminalFlow.forget(id);
     clearTerminalActivity(id);
-    if (!appQuitting) removeRestoreEntry(id);
+    forgetRestoreEntryAfterExit(id, entry.session.workspace);
     scheduleTerminalOutputStateCleanup(id);
     noteOrchestratorPaneExit(id);
   });
@@ -1437,11 +1493,19 @@ function installPtyHostListeners(): void {
       terminals.delete(id);
       terminalFlow.forget(id);
       clearTerminalActivity(id);
-      if (!appQuitting) removeRestoreEntry(id);
+      forgetRestoreEntryAfterExit(id, entry.session.workspace);
       scheduleTerminalOutputStateCleanup(id);
       noteOrchestratorPaneExit(id);
     }
   });
+}
+
+// A pane that ended on its own is done, so it is not restored next time; unless Athena is quitting, or its folder
+// is gone (its drive was unplugged under it), in which case it comes back with the folder.
+function forgetRestoreEntryAfterExit(id: string, workspace: string): void {
+  if (shouldForgetRestoreEntryOnExit({ appQuitting, workspaceAvailable: !appQuitting && workspaceAvailable(workspace) })) {
+    removeRestoreEntry(id);
+  }
 }
 
 function clearTerminalOutputState(id: string): void {

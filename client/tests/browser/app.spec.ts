@@ -347,3 +347,102 @@ test("the sidebar folds to a narrow rail and back, and stays as it was left", as
   await page.reload();
   await expect(sidebar(page).getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
 });
+
+// Saved agents of a project on a drive that is not plugged in (app-harness's `restore`).
+const portal = "/srv/work/client-portal";
+const savedAgents = [
+  { id: "saved-codex", kind: "codex", title: "Codex Builder", workspace: portal },
+  { id: "saved-claude", kind: "claude", title: "Claude Resume", workspace: portal },
+];
+const restoreState = (page: Page) => page.evaluate(() => {
+  const { restore, paneIds } = (window as any).appTest;
+  return { saved: restore.saved.map((pane: any) => pane.id), calls: restore.calls.length, forgotten: restore.forgotten, panes: paneIds().length };
+});
+async function unplugPortal(page: Page) {
+  await page.evaluate(([folder, saved]) => {
+    const { restore } = (window as any).appTest;
+    restore.missingFolders = [folder];
+    restore.saved = saved;
+  }, [portal, savedAgents] as const);
+}
+
+test("a project whose drive is unplugged: the dialog keeps its agents and they come back once the folder is there", async ({ page }) => {
+  await unplugPortal(page);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "client-portal isn't available" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Athena can't reach /srv/work/client-portal.");
+  await expect(dialog.getByRole("list", { name: "Saved agents" }).getByRole("listitem")).toHaveText([
+    /Codex Builder\s*Waiting for the folder/,
+    /Claude Resume\s*Waiting for the folder/,
+  ]);
+  await expect(dialog.getByRole("status")).toHaveText("Looking for the folder every few seconds…");
+  await expect(dialog.getByRole("button", { name: "Retry" })).toBeFocused();
+
+  // Cancel keeps them saved, and nothing was launched.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await restoreState(page)).toMatchObject({ saved: ["saved-codex", "saved-claude"], forgotten: [], panes: 0 });
+
+  // Opening the project again asks again. Plugging the drive in brings the agents back without a click.
+  await row(page, "client-portal").click();
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => { (window as any).appTest.restore.missingFolders = []; });
+  await expect(dialog).toHaveCount(0, { timeout: 10_000 });
+  await expect(sidebar(page).getByRole("list", { name: "Panes in client-portal" }).getByRole("button")).toHaveCount(2);
+  expect(await restoreState(page)).toMatchObject({ saved: [], panes: 2 });
+});
+
+test("Retry checks again at once; Escape keeps the agents; Forget drops them", async ({ page }) => {
+  await unplugPortal(page);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "client-portal isn't available" });
+  await expect(dialog).toBeVisible();
+
+  const before = (await restoreState(page)).calls;
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect.poll(async () => (await restoreState(page)).calls).toBeGreaterThan(before);
+  await expect(dialog).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect((await restoreState(page)).saved).toEqual(["saved-codex", "saved-claude"]);
+  // Dismissed: the folder is no longer looked for.
+  const afterCancel = (await restoreState(page)).calls;
+  await page.waitForTimeout(3_500);
+  expect((await restoreState(page)).calls).toBe(afterCancel);
+
+  await row(page, "client-portal").click();
+  await dialog.getByRole("button", { name: "Forget" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await restoreState(page)).toMatchObject({ saved: [], forgotten: ["saved-codex", "saved-claude"], panes: 0 });
+});
+
+// Screenshots to look at, not compared (reports/ is not committed): the restore dialog of a project whose drive is
+// unplugged, and of agents that could not start.
+for (const theme of ["classic", "daylight"]) {
+  test(`screenshots: the restore dialog in ${theme}`, async ({ page }) => {
+    const shots = "../reports/restore-browser";
+    await page.evaluate((value) => localStorage.setItem("context-workspace:uiTheme", value), theme);
+    await page.reload();
+    await unplugPortal(page);
+    await page.getByRole("button", { name: "Open client-portal" }).click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({ path: `${shots}/unplugged-${theme}.png`, animations: "disabled" });
+    await page.keyboard.press("Escape");
+
+    // The same dialog when the folder is there but the agents did not start.
+    await page.evaluate(() => {
+      const { restore } = (window as any).appTest;
+      restore.missingFolders = [];
+      restore.failNext = [
+        { id: "saved-codex", kind: "codex", title: "Codex Builder", workspace: "/srv/work/client-portal", problem: "session-missing", detail: null },
+        { id: "saved-claude", kind: "claude", title: "Claude Resume", workspace: "/srv/work/client-portal", problem: "launch-failed", detail: "Workspace does not exist: /srv/work/client-portal" },
+      ];
+    });
+    await row(page, "client-portal").click();
+    await expect(page.getByRole("alertdialog", { name: "2 agents in client-portal didn't come back" })).toBeVisible();
+    await page.screenshot({ path: `${shots}/not-started-${theme}.png`, animations: "disabled" });
+  });
+}

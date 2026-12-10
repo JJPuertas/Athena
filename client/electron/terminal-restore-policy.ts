@@ -73,16 +73,47 @@ function isOrchestratorRestoreState(value: unknown): value is OrchestratorRestor
   return isOrchestratorId(state.id) && typeof state.enabled === "boolean";
 }
 
+/**
+ * Why a saved pane of the workspace being restored did not come back. It stays saved in every case, until it comes
+ * back or the user forgets it.
+ * - workspace-unavailable: its folder is not there (a drive that is not plugged in, a folder moved or deleted).
+ * - session-missing: its provider no longer has the conversation it would resume.
+ * - launch-deferred: not started, because launches were refused or an earlier pane failed.
+ * - launch-failed: started, but did not come up.
+ */
+export type RestoreProblem = "workspace-unavailable" | "session-missing" | "launch-deferred" | "launch-failed";
+
+export type UnrestoredTerminal = {
+  id: string;
+  kind: EmbeddedTerminalKind;
+  title: string;
+  workspace: string;
+  problem: RestoreProblem;
+  detail: string | null;
+};
+
+export function unrestoredTerminal(entry: RestorableTerminal, problem: RestoreProblem, detail: string | null = null): UnrestoredTerminal {
+  return { id: entry.id, kind: entry.kind, title: entry.title, workspace: entry.workspace, problem, detail };
+}
+
+/**
+ * Splits the saved panes for a restore. `restore` are the ones to launch now; `unavailable` are the ones of a
+ * workspace being restored whose folder is not there, which stay saved for when it is. `workspaceAvailable` is
+ * asked once per folder, and only for the workspaces being restored.
+ */
 export function selectEmbeddedTerminalRestoreEntries(
   entries: RestorableTerminal[],
   allowedWorkspaces?: string[],
   activeTerminalIds: Iterable<string> = [],
-): { restore: RestorableTerminal[]; retained: RestorableTerminal[]; live: RestorableTerminal[] } {
+  workspaceAvailable: (workspace: string) => boolean = () => true,
+): { restore: RestorableTerminal[]; retained: RestorableTerminal[]; live: RestorableTerminal[]; unavailable: RestorableTerminal[] } {
   const allowed = restoreWorkspaceSet(allowedWorkspaces);
   const active = new Set(activeTerminalIds);
+  const availability = new Map<string, boolean>();
   const restore: RestorableTerminal[] = [];
   const retained: RestorableTerminal[] = [];
   const live: RestorableTerminal[] = [];
+  const unavailable: RestorableTerminal[] = [];
 
   for (const entry of entries) {
     if (allowed && !allowed.has(normalizeRestoreWorkspace(entry.workspace))) {
@@ -93,10 +124,25 @@ export function selectEmbeddedTerminalRestoreEntries(
       live.push(entry);
       continue;
     }
-    restore.push(entry);
+    const key = normalizeRestoreWorkspace(entry.workspace);
+    let available = availability.get(key);
+    if (available === undefined) {
+      available = workspaceAvailable(entry.workspace);
+      availability.set(key, available);
+    }
+    (available ? restore : unavailable).push(entry);
   }
 
-  return { restore, retained, live };
+  return { restore, retained, live, unavailable };
+}
+
+/**
+ * Whether a pane that ended leaves the saved panes. Quitting Athena ends every pane, and those are what the next start
+ * restores. A pane that ends on its own while its folder is gone (its drive was unplugged under it) stays saved too,
+ * so it comes back with the folder; any other end is the pane being done.
+ */
+export function shouldForgetRestoreEntryOnExit(state: { appQuitting: boolean; workspaceAvailable: boolean }): boolean {
+  return !state.appQuitting && state.workspaceAvailable;
 }
 
 export function savedResumeSessionId(entry: RestorableTerminal): string | null {

@@ -1278,6 +1278,36 @@ input[type="range"] { accent-color: var(--accent); }
 }
 .dialogActions.end { justify-content: flex-end; }
 .dialogActions > div { display: flex; flex-wrap: wrap; gap: 8px; }
+/* The saved agents a restore could not bring back, each with why (RestoreDialog). */
+.restoreDialogAgents {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.restoreDialogAgents li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+}
+.restoreDialogAgent {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+.restoreDialogReason {
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.dialogPanel .restoreDialogWaiting { color: var(--text-muted); font-size: var(--fs-xs); }
 
 /* ── TOASTS ───────────────────────────────────────────────────────────────── */
 .toastStack {

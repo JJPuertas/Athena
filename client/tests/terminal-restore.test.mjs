@@ -28,6 +28,7 @@ import {
   selectDiscoveredSessionId,
   selectEmbeddedTerminalRestoreEntries,
   shouldConfirmEmbeddedTerminalRestoreShutdown,
+  shouldForgetRestoreEntryOnExit,
 } from "../dist-electron/terminal-restore-policy.js";
 
 const execFileAsync = promisify(execFile);
@@ -134,6 +135,46 @@ test("workspace restore keeps already live terminals instead of restoring duplic
   assert.deepEqual(plan.restore.map((item) => item.id), ["stopped-shell"]);
   assert.deepEqual(plan.live.map((item) => item.id), ["active-codex", "active-claude"]);
   assert.deepEqual(plan.retained.map((item) => item.id), ["other-codex"]);
+});
+
+test("a saved pane whose folder is not there stays saved instead of being restored", () => {
+  // The project lives on a drive that is unplugged right now.
+  const saved = [
+    entry("away-claude", "claude", "D:\\Work\\Unplugged", { providerSessionId: "claude-session" }),
+    entry("away-shell", "shell", "D:\\Work\\Unplugged"),
+    entry("other-codex", "codex", "C:\\Work\\Other", { resumeSessionId: "codex-session" }),
+  ];
+  const unplugged = selectEmbeddedTerminalRestoreEntries(saved, ["D:\\Work\\Unplugged"], [], (workspace) => workspace !== "D:\\Work\\Unplugged");
+  assert.deepEqual(unplugged.restore, []);
+  assert.deepEqual(unplugged.unavailable.map((item) => item.id), ["away-claude", "away-shell"]);
+  assert.deepEqual(unplugged.retained.map((item) => item.id), ["other-codex"]);
+
+  // Plugged in again, the same entries are restored.
+  const back = selectEmbeddedTerminalRestoreEntries(saved, ["D:\\Work\\Unplugged"], [], () => true);
+  assert.deepEqual(back.restore.map((item) => item.id), ["away-claude", "away-shell"]);
+  assert.deepEqual(back.unavailable, []);
+});
+
+test("restore looks for a folder once, and only for the workspaces it restores", () => {
+  const asked = [];
+  const plan = selectEmbeddedTerminalRestoreEntries([
+    entry("a", "codex", "/home/dev/active", { resumeSessionId: "codex-a" }),
+    entry("b", "claude", "/home/dev/active", { providerSessionId: "claude-b" }),
+    entry("live", "shell", "/home/dev/active"),
+    entry("c", "codex", "/home/dev/other", { resumeSessionId: "codex-c" }),
+  ], ["/home/dev/active"], ["live"], (workspace) => {
+    asked.push(workspace);
+    return true;
+  });
+  assert.deepEqual(plan.restore.map((item) => item.id), ["a", "b"]);
+  assert.deepEqual(asked, ["/home/dev/active"]);
+});
+
+test("a pane that ends on its own while its folder is gone stays saved; any other end forgets it", () => {
+  assert.equal(shouldForgetRestoreEntryOnExit({ appQuitting: false, workspaceAvailable: true }), true);
+  assert.equal(shouldForgetRestoreEntryOnExit({ appQuitting: false, workspaceAvailable: false }), false);
+  // Quitting Athena ends every pane; they are what the next start restores.
+  assert.equal(shouldForgetRestoreEntryOnExit({ appQuitting: true, workspaceAvailable: true }), false);
 });
 
 test("restore uses provider session id when resume session id is missing", () => {
