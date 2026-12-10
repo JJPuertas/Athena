@@ -4,7 +4,7 @@ import type { AgentSession } from "./agent-sessions.js";
 import type { AttentionActivatePayload, AttentionNotificationRequest } from "./attention-notifications.js";
 import type { BackendState } from "./backend.js";
 import type { ControlState } from "./control-server.js";
-import type { EmbeddedTerminalSession, EmbeddedTerminalSpawnOptions } from "./embedded-terminal.js";
+import type { EmbeddedTerminalRestoreResult, EmbeddedTerminalSession, EmbeddedTerminalSpawnOptions } from "./embedded-terminal.js";
 import type { AthenaLaunchState } from "./launch-state.js";
 import type { WorkspacePath } from "./platform.js";
 import type { TerminalAttentionEvent } from "./terminal-attention.js";
@@ -136,7 +136,8 @@ export type WorkspaceApi = {
   setGraphicsPreference: (value: GraphicsPreference) => Promise<GraphicsRuntimeStatus>;
   toWorkspacePath: (workspace: string) => Promise<WorkspacePath>;
   listEmbeddedTerminals: () => Promise<EmbeddedTerminalSession[]>;
-  restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalSession[]>;
+  restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalRestoreResult>;
+  forgetEmbeddedTerminalRestores: (ids: string[]) => Promise<number>;
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
@@ -304,6 +305,7 @@ const api: WorkspaceApi = {
   toWorkspacePath: (workspace: string) => ipcRenderer.invoke("workspace:toPath", workspace),
   listEmbeddedTerminals: () => ipcRenderer.invoke("embeddedTerminal:list"),
   restoreEmbeddedTerminals: (allowedWorkspaces) => ipcRenderer.invoke("embeddedTerminal:restore", allowedWorkspaces),
+  forgetEmbeddedTerminalRestores: (ids) => ipcRenderer.invoke("embeddedTerminal:forgetRestores", ids),
   spawnEmbeddedTerminal: (workspace, options) => ipcRenderer.invoke("embeddedTerminal:spawn", workspace, options),
   spawnEmbeddedTerminals: (workspace, options) => ipcRenderer.invoke("embeddedTerminal:spawnBatch", workspace, options),
   writeEmbeddedTerminal: (id, data) => ipcRenderer.invoke("embeddedTerminal:write", id, data),

@@ -28,6 +28,23 @@ export type EmbeddedTerminalSession = {
   orchestrator: boolean;
 };
 
+// Why a saved pane of the workspace being restored did not come back (terminal-restore-policy.ts). It stays saved.
+export type RestoreProblem = "workspace-unavailable" | "session-missing" | "launch-deferred" | "launch-failed";
+export type UnrestoredEmbeddedTerminal = {
+  id: string;
+  kind: EmbeddedTerminalKind;
+  title: string;
+  workspace: string;
+  problem: RestoreProblem;
+  detail: string | null;
+};
+// What restoring a workspace did. `inProgress`: another restore was still running, so this one has no news.
+export type EmbeddedTerminalRestoreResult = {
+  sessions: EmbeddedTerminalSession[];
+  unrestored: UnrestoredEmbeddedTerminal[];
+  inProgress: boolean;
+};
+
 export type EmbeddedTerminalStreamSnapshot = {
   id: string;
   epoch: string;
@@ -238,7 +255,9 @@ type WorkspaceApi = {
   setGraphicsPreference: (value: GraphicsPreference) => Promise<GraphicsRuntimeStatus>;
   toWorkspacePath: (workspace: string) => Promise<WorkspacePath>;
   listEmbeddedTerminals: () => Promise<EmbeddedTerminalSession[]>;
-  restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalSession[]>;
+  restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalRestoreResult>;
+  // Drops saved panes that did not come back; resolves with how many went.
+  forgetEmbeddedTerminalRestores: (ids: string[]) => Promise<number>;
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
@@ -334,7 +353,8 @@ const browserFallback: WorkspaceApi = {
   async setGraphicsPreference() { return this.getGraphicsStatus(); },
   async toWorkspacePath(workspace: string) { return toFallbackWorkspacePath(workspace); },
   async listEmbeddedTerminals() { return []; },
-  async restoreEmbeddedTerminals() { return []; },
+  async restoreEmbeddedTerminals(): Promise<EmbeddedTerminalRestoreResult> { return { sessions: [], unrestored: [], inProgress: false }; },
+  async forgetEmbeddedTerminalRestores() { return 0; },
   async spawnEmbeddedTerminal(workspace: string, options = {}) {
     return {
       id: `preview-${Date.now()}-${++previewTerminalCounter}`,

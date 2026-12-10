@@ -140,6 +140,47 @@ desktop.writeEmbeddedTerminal = async (id, data) => {
 };
 desktop.resizeEmbeddedTerminal = async (id) => panes.get(id)!;
 
+// The saved panes of that main process (embedded-terminals.json) and the folders that are not there right now (a
+// drive that is not plugged in). Opening a project restores its saved panes, or reports them as waiting for the folder
+// and keeps them saved; Forget drops them.
+type SavedPane = { id: string; kind: Session["kind"]; title: string; workspace: string };
+type Unrestored = Awaited<ReturnType<typeof desktop.restoreEmbeddedTerminals>>["unrestored"];
+const restore = {
+  saved: [] as SavedPane[],
+  missingFolders: [] as string[],
+  // What the next restore reports instead of restoring anything (agents that did not start).
+  failNext: null as Unrestored | null,
+  calls: [] as string[],
+  forgotten: [] as string[],
+};
+desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = []) => {
+  const workspace = allowedWorkspaces[0];
+  restore.calls.push(workspace);
+  if (restore.failNext) {
+    const unrestored = restore.failNext;
+    restore.failNext = null;
+    return { sessions: [], unrestored, inProgress: false };
+  }
+  const mine = restore.saved.filter((pane) => pane.workspace === workspace);
+  if (restore.missingFolders.includes(workspace)) {
+    return {
+      sessions: [],
+      unrestored: mine.map((pane) => ({ ...pane, problem: "workspace-unavailable" as const, detail: null })),
+      inProgress: false,
+    };
+  }
+  restore.saved = restore.saved.filter((pane) => pane.workspace !== workspace);
+  const sessions: Session[] = [];
+  for (const pane of mine) sessions.push(await desktop.spawnEmbeddedTerminal(workspace, { kind: pane.kind, title: pane.title }));
+  return { sessions, unrestored: [], inProgress: false };
+};
+desktop.forgetEmbeddedTerminalRestores = async (ids) => {
+  const before = restore.saved.length;
+  restore.saved = restore.saved.filter((pane) => !ids.includes(pane.id));
+  restore.forgotten.push(...ids);
+  return before - restore.saved.length;
+};
+
 (window as any).appTest = {
   terminalIo,
   paneIds: () => [...panes.keys()],
@@ -155,6 +196,7 @@ desktop.resizeEmbeddedTerminal = async (id) => panes.get(id)!;
     for (const listener of closeListeners) listener({ workspace: { nativePath, wslPath: null, displayPath: nativePath } });
   },
   orchestrator,
+  restore,
   // The main process changed a pane on its own (embedded-terminal:session).
   emitSession(id: string, changes: Partial<Session>) {
     const session = panes.get(id);

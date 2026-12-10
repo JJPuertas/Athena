@@ -62,6 +62,7 @@ import {
   acknowledgeEmbeddedTerminalOutput,
   attachEmbeddedTerminalStream,
   clearSavedEmbeddedTerminalRestores,
+  forgetEmbeddedTerminalRestores,
   getEmbeddedTerminalBuffer,
   getPerformanceDiagnostics,
   initEmbeddedTerminals,
@@ -76,6 +77,7 @@ import {
   unsubscribeEmbeddedTerminalOutput,
   writeEmbeddedTerminal,
   type EmbeddedTerminalKind,
+  type EmbeddedTerminalRestoreResult,
   type EmbeddedTerminalSession,
   type EmbeddedTerminalSpawnOptions,
 } from "./embedded-terminal.js";
@@ -329,8 +331,12 @@ export function registerIpcHandlers(appRoot: string): void {
     return getGraphicsRuntimeStatus(preference);
   });
   handle("embeddedTerminal:list", (): EmbeddedTerminalSession[] => listEmbeddedTerminals());
-  handle("embeddedTerminal:restore", (_event, allowedWorkspaces?: string[]): Promise<EmbeddedTerminalSession[]> =>
+  handle("embeddedTerminal:restore", (_event, allowedWorkspaces?: string[]): Promise<EmbeddedTerminalRestoreResult> =>
     restoreEmbeddedTerminals(allowedWorkspaces),
+  );
+  // Saved panes the user chose to drop after they did not come back (the restore dialog's Forget).
+  handle("embeddedTerminal:forgetRestores", (_event, ids: unknown): number =>
+    forgetEmbeddedTerminalRestores(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string").slice(0, 100) : []),
   );
   handle("embeddedTerminal:attachStream", (event, id: string) => attachEmbeddedTerminalStream(id, event.sender));
   handle("embeddedTerminal:buffer", (_event, id: string): string => getEmbeddedTerminalBuffer(id));

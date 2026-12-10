@@ -35,6 +35,7 @@ import {
   type GraphicsPreference,
   type GraphicsRuntimeStatus,
   type PerformanceDiagnostics,
+  type UnrestoredEmbeddedTerminal,
   type WorkspacePath,
 } from "./electron";
 import { AthenaMark } from "./components/AthenaMark";
@@ -46,6 +47,7 @@ import { ProjectsScreen } from "./components/ProjectsScreen";
 import { UsageMeters } from "./components/UsageMeters";
 import { AgentGlyph } from "./components/AgentGlyph";
 import { ConfirmDialog, PromptDialog, type ConfirmRequest, type TextPromptRequest } from "./components/PromptDialog";
+import { RestoreDialog } from "./components/RestoreDialog";
 import { backendStatusView, electronControlStatusView } from "./components/status";
 import { ToastStack, useToasts } from "./components/Toasts";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
@@ -144,6 +146,7 @@ import {
 } from "./ui-preferences";
 import { normalizeWorkspaceKey, sameWorkspacePath, workspaceDisplayName, workspaceKey } from "./workspace-utils";
 import { orchestratorFailureMessage, orchestratorModeOn } from "./orchestrator-mode";
+import { restoreNotice, restoreRetryIntervalMs, sameUnrestored } from "./restore-notice";
 
 // Cheap in-process health checks only. Anything that makes the backend spawn
 // subprocesses (Hermes/adapter detection) is fetched on demand instead.
@@ -276,6 +279,13 @@ export function App() {
   const [launchState, setLaunchState] = useState<AthenaLaunchState | null>(null);
   const [graphicsStatus, setGraphicsStatus] = useState<GraphicsRuntimeStatus | null>(null);
   const [restoreRequest, setRestoreRequest] = useState<{ workspace: WorkspacePath; nonce: number } | null>(null);
+  // Saved agents of the project just opened that did not come back, while the restore dialog shows them. They stay
+  // saved in the main process whatever the user picks there.
+  const [restoreProblem, setRestoreProblem] = useState<{ workspace: WorkspacePath; unrestored: UnrestoredEmbeddedTerminal[] } | null>(null);
+  const [restoreRetrying, setRestoreRetrying] = useState(false);
+  const restoreRunningRef = useRef(false);
+  // Bumped when the dialog is dismissed, so a restore that was already running then does not open it again.
+  const restoreDismissalsRef = useRef(0);
   // Agent CLIs as the terminals find them, the install prompt for a missing one, and install/update panes still running
   // (by terminal id) with what to launch once they finish.
   const [agentClis, setAgentClis] = useState<AgentCliReport | null>(null);
@@ -635,22 +645,72 @@ export function App() {
 
   useEffect(() => {
     if (!restoreRequest) return;
+    const requested = restoreRequest.workspace;
+    const dismissals = restoreDismissalsRef.current;
+    restoreRunningRef.current = true;
     desktop
-      .restoreEmbeddedTerminals([restoreRequest.workspace.nativePath])
-      .then((sessions) => {
-        const nextSessions = applyEmbeddedSessionRenames(sessions, sessionRenamesRef.current);
+      .restoreEmbeddedTerminals([requested.nativePath])
+      .then((report) => {
+        const nextSessions = applyEmbeddedSessionRenames(report.sessions, sessionRenamesRef.current);
         setEmbeddedSessions((current) => {
           const byId = new Map(current.map((session) => [session.id, session]));
           for (const session of nextSessions) byId.set(session.id, session);
           const merged = Array.from(byId.values());
           return sameEmbeddedSessions(current, merged) ? current : merged;
         });
+        // Another restore was still running, so this one has no news about the saved agents.
+        if (report.inProgress) return;
+        const key = workspaceKey(requested);
+        setRestoreProblem((current) => {
+          const sameProject = current !== null && workspaceKey(current.workspace) === key;
+          if (report.unrestored.length === 0) return sameProject ? null : current;
+          if (sameProject && sameUnrestored(current.unrestored, report.unrestored)) return current;
+          if (dismissals !== restoreDismissalsRef.current) return current;
+          return { workspace: requested, unrestored: report.unrestored };
+        });
       })
       .catch((err) => {
         setError(String(err));
         void refreshSessions();
+      })
+      .finally(() => {
+        restoreRunningRef.current = false;
+        setRestoreRetrying(false);
       });
   }, [refreshSessions, restoreRequest]);
+
+  // While the dialog waits for a project's folder (a drive that is not plugged in), look for it every few seconds:
+  // the restore brings the agents back as soon as it is there, and the dialog closes.
+  const restoreWaitsFor = restoreProblem?.unrestored.some((item) => item.problem === "workspace-unavailable") ? restoreProblem.workspace : null;
+  useEffect(() => {
+    if (!restoreWaitsFor) return undefined;
+    const timer = window.setInterval(() => {
+      if (restoreRunningRef.current) return;
+      setRestoreRequest({ workspace: restoreWaitsFor, nonce: Date.now() });
+    }, restoreRetryIntervalMs);
+    return () => window.clearInterval(timer);
+  }, [restoreWaitsFor]);
+
+  function retryRestore() {
+    if (!restoreProblem) return;
+    setRestoreRetrying(true);
+    // A check already running answers for this click too.
+    if (!restoreRunningRef.current) setRestoreRequest({ workspace: restoreProblem.workspace, nonce: Date.now() });
+  }
+
+  // Cancel keeps the saved agents for the next time the project is opened: nothing to tell the main process.
+  function dismissRestoreProblem() {
+    restoreDismissalsRef.current += 1;
+    setRestoreProblem(null);
+    setRestoreRetrying(false);
+  }
+
+  function forgetUnrestoredAgents() {
+    if (!restoreProblem) return;
+    const ids = restoreProblem.unrestored.map((item) => item.id);
+    dismissRestoreProblem();
+    desktop.forgetEmbeddedTerminalRestores(ids).catch((err) => setError(String(err)));
+  }
 
   useEffect(() => {
     embeddedSessionsRef.current = embeddedSessions;
@@ -843,6 +903,8 @@ export function App() {
   function closeWorkspaceTab(tab: WorkspacePath) {
     const key = workspaceKey(tab);
     clearWorkspaceAttention(tab);
+    // Also reached from a listener registered once, so it reads the dialog through the updater.
+    setRestoreProblem((current) => (current && workspaceKey(current.workspace) === key ? null : current));
     const workspaceSessionIds = embeddedSessionsRef.current
       .filter((session) => sameWorkspacePath(session.workspace, tab.nativePath))
       .map((session) => session.id);
@@ -1540,6 +1602,15 @@ export function App() {
       )}
       {confirmRequest && (
         <ConfirmDialog request={confirmRequest} onConfirm={() => closeConfirm(true)} onCancel={() => closeConfirm(false)} />
+      )}
+      {restoreProblem && (
+        <RestoreDialog
+          notice={restoreNotice(workspaceDisplayName(restoreProblem.workspace), restoreProblem.workspace.nativePath, restoreProblem.unrestored)}
+          busy={restoreRetrying}
+          onRetry={retryRestore}
+          onCancel={dismissRestoreProblem}
+          onForget={forgetUnrestoredAgents}
+        />
       )}
       {promptRequest && (
         <PromptDialog request={promptRequest} onSubmit={(value) => closePrompt(value)} onCancel={() => closePrompt(null)} />
