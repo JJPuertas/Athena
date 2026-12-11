@@ -1,0 +1,154 @@
+"""One dictation session: final windows plus a faster provisional layer.
+
+add_audio() only buffers. step() transcribes every final window that is ready
+(beam search, no prompt) and then, at most once per call and only after
+PROVISIONAL_EVERY_S of new audio, refreshes the provisional layer: the audio not
+yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
+transcribed fast with the text already written as prompt. Each closed chunk is
+transcribed once; the open chunk is transcribed again on every refresh. Cutting
+a final window empties the provisional layer, so it never repeats final words.
+finish() cuts what is left and ends with "finished", without provisional text.
+
+Events: {"type": "provisional", "text"} carries the whole provisional tail,
+{"type": "final", "text"} only the new final text, then {"type": "finished"}.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Protocol
+
+import numpy as np
+
+from backend.voice.text import apply_corrections, end_at_forced_cut, start_after_forced_cut
+from backend.voice.windows import PAUSE_S, SAMPLE_RATE, Window, next_window
+
+PROVISIONAL_EVERY_S = 1.5
+SHORT_CHUNK_MAX_S = 12.0
+PROMPT_CHARS = 200
+
+
+class Engine(Protocol):
+    provisional_enabled: bool
+
+    def transcribe(self, audio: np.ndarray, prompt: str | None, *, fast: bool = False) -> str: ...
+
+    def speech(self, audio: np.ndarray) -> list[tuple[int, int]]: ...
+
+
+def _join(*parts: str) -> str:
+    return " ".join(part for part in parts if part)
+
+
+class DictationSession:
+    def __init__(self, engine: Engine, corrections: Sequence[tuple[str, str]] = ()) -> None:
+        self.engine = engine
+        self.corrections = [(heard, written) for heard, written in corrections]
+        # A correction's replacement keeps its first letter after a forced cut.
+        self._preserved = frozenset(
+            match.group(0)
+            for _, written in self.corrections
+            if (match := re.match(r"[^\W_]+", written.strip()))
+        )
+        self.final_windows: list[tuple[int, int]] = []
+        self._incoming: list[np.ndarray] = []
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._offset = 0  # absolute sample of _pending[0]
+        self._previous_forced = False
+        self._written = ""  # tail of the final text, for prompts
+        self._since_provisional = 0  # samples added since the last provisional refresh
+        self._chunk_from = 0  # where the next provisional chunk starts in _pending
+        self._closed: list[str] = []  # texts of the closed provisional chunks
+        self._shown = ""  # provisional text the client is showing
+
+    def add_audio(self, pcm16: bytes) -> None:
+        samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+        if len(samples):
+            self._incoming.append(samples)
+            self._since_provisional += len(samples)
+
+    def step(self) -> list[dict]:
+        self._absorb()
+        events, speech = self._cut_windows(self._speech(), final=False)
+        due = self._since_provisional >= int(PROVISIONAL_EVERY_S * SAMPLE_RATE)
+        if self.engine.provisional_enabled and due:
+            self._since_provisional = 0
+            text = self._provisional_text(speech)
+            if text != self._shown:
+                self._shown = text
+                events.append({"type": "provisional", "text": text})
+        return events
+
+    def finish(self) -> list[dict]:
+        self._absorb()
+        events, speech = self._cut_windows(self._speech(), final=False)
+        more, _ = self._cut_windows(speech, final=True)
+        return events + more + [{"type": "finished"}]
+
+    def _absorb(self) -> None:
+        if self._incoming:
+            self._pending = np.concatenate([self._pending, *self._incoming])
+            self._incoming = []
+
+    def _speech(self) -> list[tuple[int, int]]:
+        return self.engine.speech(self._pending) if len(self._pending) else []
+
+    def _cut_windows(
+        self, speech: list[tuple[int, int]], *, final: bool
+    ) -> tuple[list[dict], list[tuple[int, int]]]:
+        events: list[dict] = []
+        while (window := next_window(self._pending, speech, final=final)) is not None:
+            text = self._final_text(window)
+            if text:
+                events.append({"type": "final", "text": text})
+                self.final_windows.append((self._offset + int(window.start), self._offset + int(window.end)))
+                self._written = _join(self._written, text)[-PROMPT_CHARS:]
+                self._shown = ""  # the client empties its provisional text on a final
+            self._pending = self._pending[window.end:]
+            self._offset += int(window.end)
+            speech = self._speech()
+            self._chunk_from = 0
+            self._closed = []
+        return events, speech
+
+    def _final_text(self, window: Window) -> str:
+        text = self.engine.transcribe(self._pending[window.start:window.end], None, fast=False).strip()
+        text = apply_corrections(text, self.corrections).strip()
+        if self._previous_forced:
+            text = start_after_forced_cut(text, self._preserved)
+        if window.forced:
+            text = end_at_forced_cut(text)
+        self._previous_forced = window.forced
+        return text
+
+    def _provisional_text(self, speech: list[tuple[int, int]]) -> str:
+        open_from = self._close_chunks(speech)
+        texts = list(self._closed)
+        if open_from is not None:
+            texts.append(self._transcribe_fast(self._pending[open_from:]))
+        return _join(*texts)
+
+    def _close_chunks(self, speech: list[tuple[int, int]]) -> int | None:
+        """Close every short chunk that is complete; return where the open one starts, if any."""
+        limit = int(SHORT_CHUNK_MAX_S * SAMPLE_RATE)
+        pause = int(PAUSE_S * SAMPLE_RATE)
+        for seg_start, seg_end in speech:
+            if seg_end <= self._chunk_from:
+                continue
+            start = max(seg_start, self._chunk_from)
+            while seg_end - start > limit:
+                self._close_chunk(start, start + limit)
+                start += limit
+            if len(self._pending) - seg_end < pause:
+                return start
+            self._close_chunk(start, seg_end)
+        return None
+
+    def _close_chunk(self, start: int, end: int) -> None:
+        self._closed.append(self._transcribe_fast(self._pending[start:end]))
+        self._chunk_from = end
+
+    def _transcribe_fast(self, audio: np.ndarray) -> str:
+        prompt = _join(self._written, *self._closed)[-PROMPT_CHARS:]
+        return self.engine.transcribe(audio, prompt, fast=True).strip()
