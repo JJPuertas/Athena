@@ -345,6 +345,26 @@ def test_ten_minutes_of_silence_keep_the_buffer_and_the_vad_small(provisional):
 
 
 @pytest.mark.parametrize("provisional", [True, False])
+def test_a_forced_cut_followed_by_a_long_silence_keeps_the_buffer_bounded(provisional):
+    engine = CountingVad(); engine.provisional_enabled = provisional
+    session = DictationSession(engine)
+    audio = np.concatenate([speech_audio(0, 29), silence(60)])
+    data, after_second = to_pcm(audio), None
+    for i in range(0, len(data), 3200):
+        session.add_audio(data[i:i + 3200])
+        session.step()
+        if after_second is None and len(session.final_windows) == 2:
+            after_second = engine.speech_calls  # the window that continues the cut is out
+            assert not session._at_cut
+    assert session.finish() == [{"type": "finished"}]
+    assert session.final_windows == historical(decoded(audio)) == [(0, int(20.05 * SR)), (int(20.05 * SR), 29 * SR)]
+    assert max(engine.speech_lengths) <= int(28.8 * SR) + 1600  # the window at the cut keeps its silence once
+    kept = int(0.6 * SR) + int(0.2 * SR)
+    bound = kept + int(PROVISIONAL_EVERY_S * SR) if provisional else 28 * SR + int(0.6 * SR) + 1600
+    assert after_second is not None and max(engine.speech_lengths[after_second:]) <= bound  # then the plain-silence bound
+
+
+@pytest.mark.parametrize("provisional", [True, False])
 def test_speech_after_a_long_silence_gets_its_absolute_window(provisional):
     engine = FakeEngine(); engine.provisional_enabled = provisional
     session = DictationSession(engine)
