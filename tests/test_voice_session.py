@@ -141,15 +141,26 @@ def test_an_ordinary_word_after_a_forced_cut_is_lowercased_even_if_a_correction_
     assert finals(events) == ["La casa", "la casa", "la casa."]
 
 
-def test_a_short_chunk_closes_after_12_s_of_speech_and_is_transcribed_once():
+def test_a_short_chunk_closes_at_a_refresh_once_it_reaches_8_s_and_no_word_is_hidden():
     engine = FakeEngine()
-    run(DictationSession(engine), np.concatenate([silence(0.5), speech_audio(0, 20)]))  # speech from 0.5 s
+    session = DictationSession(engine)
+    audio = np.concatenate([silence(0.5), speech_audio(0, 27)])  # speech from 0.5 s; no window before finish()
+    data, per_step, shown = to_pcm(audio), [], []
+    for i in range(0, len(data), 3200):
+        session.add_audio(data[i:i + 3200])
+        before = len(fast_calls(engine))
+        events = session.step()
+        per_step.append(len(fast_calls(engine)) - before)
+        heard = set(FakeEngine().transcribe(decoded(audio)[:(i + 3200) // 2], None).split())
+        shown += [(set(e["text"].split()), heard) for e in events if e["type"] == "provisional"]
     calls = fast_calls(engine)
-    # Refreshes every 2.5 s. Before 15 s the open chunk starts at 0.5 s and only its last 8 s are
-    # transcribed; at 15 s the 0.5-12.5 s chunk closes, once, and the open chunk starts at 12.5 s.
-    assert [length for length, prompt in calls if prompt == ""] == [2 * SR, int(4.5 * SR), 7 * SR, 8 * SR, 8 * SR, 12 * SR]
-    first_twelve = " ".join(f"s{k}" for k in range(12))
-    assert [length for length, prompt in calls if prompt == first_twelve] == [int(2.5 * SR), 5 * SR, int(7.5 * SR)]
+    # Refreshes every 2.5 s. The chunk from 0.5 s closes at the 10 s refresh (9.5 s long), the next one at
+    # the 20 s refresh (10 s long): each is transcribed once, and its text prompts the new open chunk.
+    assert [length for length, _ in calls if length >= 8 * SR] == [int(9.5 * SR), 10 * SR]
+    assert max(length for length, _ in calls) <= int(10.5 * SR)
+    assert calls[4] == (int(2.5 * SR), " ".join(f"s{k}" for k in range(10)))
+    assert max(per_step) == 1  # one fast call per refresh in steady speech
+    assert len(shown) == 11 and all(words == heard for words, heard in shown)  # no word hidden
 
 
 def test_a_step_that_cuts_a_final_leaves_the_provisional_refresh_to_the_next_step():

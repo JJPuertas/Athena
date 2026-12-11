@@ -3,14 +3,14 @@
 add_audio() only buffers. step() transcribes every final window that is ready
 (beam search, no prompt) and then, at most once per call and only after
 PROVISIONAL_EVERY_S of new audio, refreshes the provisional layer: the audio not
-yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
-transcribed fast with the text already written as prompt. Each closed chunk is
-transcribed once; the open chunk is transcribed again on every refresh. Cutting
+yet final, cut into short chunks and transcribed fast with the text already
+written as prompt. A chunk closes at a pause, or at a refresh once it is
+SHORT_CHUNK_MAX_S long, over all the audio absorbed so far. Each closed chunk
+is transcribed once and the open chunk again on every refresh, so steady
+speech costs one fast call per refresh and no word ever drops out. Cutting
 a final window empties the provisional layer, so it never repeats final words,
 and a step that cuts one leaves the refresh to the next step, so finals and
 finish() never wait behind provisional work.
-The open chunk is transcribed over its last OPEN_CHUNK_MAX_S only, to bound
-the cost of each refresh.
 step() runs the VAD only when a window or a provisional refresh can follow,
 and after each VAD drops the silence before the first speech (keeping
 PAUSE_S + SPEECH_PAD_S), so the buffer stays small while nobody speaks.
@@ -39,8 +39,7 @@ from backend.voice.windows import (
 )
 
 PROVISIONAL_EVERY_S = 2.5
-SHORT_CHUNK_MAX_S = 12.0
-OPEN_CHUNK_MAX_S = 8.0  # the open chunk is transcribed over its last 8 s only
+SHORT_CHUNK_MAX_S = 8.0
 PROMPT_CHARS = 200
 
 
@@ -160,7 +159,6 @@ class DictationSession:
         open_from = self._close_chunks(speech)
         texts = list(self._closed)
         if open_from is not None:
-            open_from = max(open_from, len(self._pending) - int(OPEN_CHUNK_MAX_S * SAMPLE_RATE))
             texts.append(self._transcribe_fast(self._pending[open_from:]))
         return _join(*texts)
 
@@ -172,12 +170,13 @@ class DictationSession:
             if seg_end <= self._chunk_from:
                 continue
             start = max(seg_start, self._chunk_from)
-            while seg_end - start > limit:
-                self._close_chunk(start, start + limit)
-                start += limit
-            if len(self._pending) - seg_end < pause:
+            if len(self._pending) - seg_end >= pause:
+                self._close_chunk(start, seg_end)  # a pause closes it
+            elif len(self._pending) - start >= limit:
+                self._close_chunk(start, len(self._pending))  # long enough: close it over all the audio
+                return None
+            else:
                 return start
-            self._close_chunk(start, seg_end)
         return None
 
     def _close_chunk(self, start: int, end: int) -> None:
