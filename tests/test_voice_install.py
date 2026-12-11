@@ -77,7 +77,7 @@ class Server:
                 owner.requests.append((path, rng, 206 if rng and owner.mode == "range" else 200))
                 self.send_header("Content-Length", str(len(chunk)))
                 self.end_headers()
-                self.wfile.write(chunk)
+                self.wfile.write(chunk[:60] if owner.mode == "short" else chunk)
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -99,7 +99,9 @@ def make_manifest(server, files, prefix="f"):
     def remote(name):
         return RemoteFile(server.url(name, prefix), name, len(files[name]), hashlib.sha256(files[name]).hexdigest())
 
-    return Manifest(tuple(remote(n) for n in MODEL_FILES), remote("wheel.whl"), MEMBERS)
+    with zipfile.ZipFile(io.BytesIO(files["wheel.whl"])) as archive:
+        digests = tuple((len(b), hashlib.sha256(b).hexdigest()) for b in map(archive.read, MEMBERS))
+    return Manifest(tuple(remote(n) for n in MODEL_FILES), remote("wheel.whl"), MEMBERS, digests)
 
 
 def collect():
@@ -439,3 +441,49 @@ def test_progress_is_throttled(tmp_path, monkeypatch):
     assert chunks > 1000
     assert len(progress) <= clock.now / install.PROGRESS_EVERY_S + 1 + 6
     assert len(progress) >= 6  # one per file end at least
+
+
+@pytest.mark.parametrize("name", ["cuda/cublas64_12.dll", "model/model.bin"])
+def test_repair_rechecks_untrusted_content(tmp_path, name):
+    files = payloads()
+    with Server(files) as server:
+        manifest = make_manifest(server, files)
+        install.install(tmp_path, lambda _: None, manifest)
+        target = tmp_path / name
+        original = target.read_bytes()
+        target.write_bytes(b"X" * len(original))
+        (tmp_path / "installed.json").unlink()
+        install.install(tmp_path, lambda _: None, manifest)
+        assert target.read_bytes() == original
+        marker = tmp_path / "installed.json"
+        data = json.loads(marker.read_text())
+        data["files"].pop()
+        marker.write_text(json.dumps(data))
+        assert not install.status(tmp_path)["installed"]
+
+
+def test_short_response_resumes_with_the_existing_prefix(tmp_path):
+    files = payloads()
+    with Server(files, mode="short") as server:
+        manifest = make_manifest(server, files)
+        with pytest.raises(OSError, match="Download interrupted"):
+            install.install(tmp_path, lambda _: None, manifest)
+        assert (tmp_path / "downloads" / "config.json.part").stat().st_size == 60
+        server.mode = "range"
+        install.install(tmp_path, lambda _: None, manifest)
+        assert server.requests[1][1] == "bytes=60-"
+
+
+def test_remove_command_obeys_the_install_lock(tmp_path, capsys):
+    args = ["--remove", "--voice-dir", str(tmp_path)]
+    marker = tmp_path / "installed.json"
+    marker.write_text("{}")
+    with install._exclusive(tmp_path):
+        assert install.main(args) == 1
+        assert json.loads(capsys.readouterr().out) == {
+            "event": "error", "message": "Voice components are being installed by another ATHENA window."
+        }
+        assert marker.exists()
+    assert install.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"event": "done"}
+    assert not marker.exists()

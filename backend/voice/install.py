@@ -29,6 +29,12 @@ from backend.voice.model_info import MODEL_FILES, MODEL_REVISION
 
 CUBLAS_VERSION = "12.9.2.10"
 CUBLAS_MEMBERS = ("nvidia/cublas/bin/cublas64_12.dll", "nvidia/cublas/bin/cublasLt64_12.dll")
+# Member hashes from the pinned win_amd64 wheel. A name alone does not identify a usable DLL.
+CUBLAS_DIGESTS = (
+    (102_518_272, "52ce5ba0ec5327d39be6021f0f9362d2ed4d64d7206f9b5afc06398d827b8e82"),
+    (668_673_536, "71705a7cf0923f4ab034d0d2620bbfc989ff669ac3d79f868b7a7c597ca559c5"),
+)
+REQUIRED_PATHS = {f"model/{n}" for n in MODEL_FILES} | {f"cuda/{Path(m).name}" for m in CUBLAS_MEMBERS}
 HEADROOM_BYTES = 1_000_000_000  # free space to keep beyond the download
 PROGRESS_EVERY_S = 0.25
 CHUNK = 1 << 20
@@ -49,6 +55,7 @@ class Manifest:
     model: tuple[RemoteFile, ...]
     cublas_wheel: RemoteFile
     cublas_members: tuple[str, ...]
+    cublas_digests: tuple[tuple[int, str], ...] = CUBLAS_DIGESTS
 
 
 # Sizes and checksums come from the local copy of the model (model.bin also matches the Hugging Face
@@ -94,8 +101,12 @@ def _is_installed(voice_dir: Path) -> bool:
         meta = json.loads((voice_dir / "installed.json").read_text("utf-8"))
         if meta["model_revision"] != MODEL_REVISION or meta["cublas"] != CUBLAS_VERSION or not meta["files"]:
             return False
-        for entry in meta["files"]:
-            if (voice_dir / entry["path"]).stat().st_size != entry["size"]:
+        entries = meta["files"]
+        if len(entries) != len(REQUIRED_PATHS) or {e["path"] for e in entries} != REQUIRED_PATHS:
+            return False
+        for entry in entries:
+            target = voice_dir / entry["path"]
+            if not target.is_file() or entry["size"] <= 0 or target.stat().st_size != entry["size"]:
                 return False
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -198,6 +209,8 @@ def _download(item: RemoteFile, part: Path, progress: _Progress, restart_on_416:
             if written > item.size:
                 part.unlink(missing_ok=True)
                 raise ValueError(f"checksum mismatch: {item.name}")
+    if part.stat().st_size < item.size:
+        raise OSError("Download interrupted; it will resume.")
     if part.stat().st_size != item.size or _sha256(part) != item.sha256:
         part.unlink(missing_ok=True)
         raise ValueError(f"checksum mismatch: {item.name}")
@@ -243,6 +256,10 @@ def _discard_stale_install(voice_dir: Path) -> None:
         _clear(voice_dir, ("model", "cuda"))
 
 
+def _verified(path: Path, size: int, sha256: str) -> bool:
+    return path.is_file() and path.stat().st_size == size and _sha256(path) == sha256
+
+
 def _install(voice_dir: Path, report, manifest: Manifest) -> None:
     _discard_stale_install(voice_dir)
     model_dir, cuda_dir, downloads = voice_dir / "model", voice_dir / "cuda", voice_dir / "downloads"
@@ -250,11 +267,16 @@ def _install(voice_dir: Path, report, manifest: Manifest) -> None:
         folder.mkdir(parents=True, exist_ok=True)
     wheel = manifest.cublas_wheel
     dll_names = [m.rsplit("/", 1)[1] for m in manifest.cublas_members]
-    dlls_ready = all((cuda_dir / n).is_file() for n in dll_names)
+    # Invalidate the marker while repairing. Status checks remain cheap, but every file reused
+    # here must match this revision, even if a previous install died before writing the marker.
+    (voice_dir / "installed.json").unlink(missing_ok=True)
+    ready = {item.name for item in manifest.model if _verified(model_dir / item.name, item.size, item.sha256)}
+    dlls = list(zip(dll_names, manifest.cublas_digests, strict=True))
+    dlls_ready = all(_verified(cuda_dir / name, *digest) for name, digest in dlls)
     _prune_partials(downloads, manifest)
 
     def on_disk(item: RemoteFile) -> int:
-        if (model_dir / item.name).is_file() and (model_dir / item.name).stat().st_size == item.size:
+        if item.name in ready:
             return item.size
         part = downloads / (item.name + ".part")
         return part.stat().st_size if part.exists() else 0
@@ -270,7 +292,7 @@ def _install(voice_dir: Path, report, manifest: Manifest) -> None:
     progress.emit("", force=True)
     for item in manifest.model:
         final = model_dir / item.name
-        if final.is_file() and final.stat().st_size == item.size:
+        if item.name in ready:
             continue  # moved here only after verification
         part = downloads / (item.name + ".part")
         _download(item, part, progress)
@@ -279,9 +301,14 @@ def _install(voice_dir: Path, report, manifest: Manifest) -> None:
         part = downloads / (wheel.name + ".part")
         _download(wheel, part, progress)
         _extract(part, manifest.cublas_members, cuda_dir)
+        for name, digest in dlls:
+            if not _verified(cuda_dir / name, *digest):
+                raise ValueError(f"checksum mismatch: {name}")
         part.unlink()
 
     paths = [f"model/{item.name}" for item in manifest.model] + [f"cuda/{n}" for n in dll_names]
+    if set(paths) != REQUIRED_PATHS or len(paths) != len(REQUIRED_PATHS):
+        raise ValueError("Incomplete voice manifest")
     entries = [{"path": p, "size": (voice_dir / p).stat().st_size} for p in paths]
     meta = {
         "model_revision": MODEL_REVISION,
@@ -303,13 +330,20 @@ def main(argv: list[str], manifest: Manifest = DEFAULT_MANIFEST) -> int:
     try:
         parser = argparse.ArgumentParser(prog="voice-install")
         parser.add_argument("--voice-dir", required=True)
+        parser.add_argument("--remove", action="store_true")
         args = parser.parse_args(argv)
-        install(Path(args.voice_dir), _emit, manifest)
+        if args.remove:
+            remove(Path(args.voice_dir))
+        else:
+            install(Path(args.voice_dir), _emit, manifest)
     except SystemExit:
         _emit({"event": "error", "message": "Invalid arguments"})
         return 1
     except Exception as exc:
-        _emit({"event": "error", "message": str(exc) or type(exc).__name__})
+        message = str(exc) or type(exc).__name__
+        if message == "voice install already running":
+            message = "Voice components are being installed by another ATHENA window."
+        _emit({"event": "error", "message": message})
         return 1
     _emit({"event": "done"})
     return 0
