@@ -105,9 +105,11 @@ export async function startCapture(options: CaptureOptions, deps: Partial<Captur
   const { signal } = options;
   if (signal.aborted) throw abortError();
 
+  // A permission prompt can stay open indefinitely. Never hold a handoff behind it.
+  const release = (stream: MediaStream) => { for (const track of stream.getTracks()) track.stop(); };
   let stream: MediaStream;
   try {
-    stream = await getUserMedia({
+    const request = getUserMedia({
       audio: {
         ...(options.deviceId ? { deviceId: { exact: options.deviceId } } : {}),
         channelCount: 1,
@@ -116,28 +118,76 @@ export async function startCapture(options: CaptureOptions, deps: Partial<Captur
         autoGainControl: true,
       },
     });
+    let cancel!: () => void;
+    const cancelled = new Promise<never>((_, reject) => { cancel = () => reject(abortError()); });
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    try {
+      stream = await Promise.race([request, cancelled]);
+    } catch (error) {
+      if (signal.aborted) void request.then(release, () => undefined);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
   } catch (error) {
     if (signal.aborted) throw abortError();
     throw captureErrorFrom(error);
   }
-  const stopTracks = () => { for (const track of stream.getTracks()) track.stop(); };
+  const stopTracks = () => release(stream);
   // The user gave up while the permission prompt or the device was opening: the track that arrives late is stopped at once.
   if (signal.aborted) {
     stopTracks();
     throw abortError();
   }
 
+  // Watch the device while resume/addModule are pending. A stop must release the tracks even if
+  // the graph never opens, and a graph that arrives later still belongs to this cancelled start.
+  let stopping = false;
+  let opening = true;
+  let interrupted = false;
+  let rejectOpening!: (error: DOMException) => void;
+  const interruption = new Promise<never>((_, reject) => { rejectOpening = reject; });
+  const unwatch = () => {
+    signal.removeEventListener("abort", interrupt);
+    for (const track of stream.getAudioTracks()) track.removeEventListener("ended", ended);
+  };
+  const interrupt = () => {
+    if (!opening || interrupted) return;
+    interrupted = true;
+    unwatch();
+    stopTracks();
+    rejectOpening(abortError());
+  };
+  const ended = () => {
+    if (stopping || interrupted) return;
+    interrupt();
+    options.onEnded();
+  };
+  signal.addEventListener("abort", interrupt, { once: true });
+  for (const track of stream.getAudioTracks()) track.addEventListener("ended", ended);
+
+  let pending: Promise<CaptureGraph> | undefined;
   let graph: CaptureGraph;
   try {
-    graph = await openGraph(stream, signal);
+    if (stream.getAudioTracks().some((track) => track.readyState === "ended")) ended();
+    if (interrupted) return await interruption;
+    pending = openGraph(stream, signal);
+    graph = await Promise.race([pending, interruption]);
+    if (interrupted) throw abortError();
   } catch (error) {
+    unwatch();
+    if (interrupted) {
+      void pending?.then((opened) => opened.close()).catch(() => undefined);
+      throw abortError();
+    }
     stopTracks();
-    if (signal.aborted) throw abortError();
-    // Past getUserMedia the device is open, so no failure here means "in use by another app".
     throw error instanceof CaptureError ? error : new CaptureError("failed");
+  } finally {
+    opening = false;
+    signal.removeEventListener("abort", interrupt);
   }
 
-  let stopping = false;
   let onFlushed: (() => void) | null = null;
   graph.port.onmessage = (event) => {
     const data = event.data;
@@ -149,8 +199,6 @@ export async function startCapture(options: CaptureOptions, deps: Partial<Captur
     if (message.pcm) options.onPcm(message.pcm);
     if (typeof message.level === "number") options.onLevel(message.level);
   };
-  const ended = () => { if (!stopping) options.onEnded(); };
-  for (const track of stream.getAudioTracks()) track.addEventListener("ended", ended);
 
   let stopped: Promise<void> | null = null;
   const stop = () => {
@@ -160,10 +208,10 @@ export async function startCapture(options: CaptureOptions, deps: Partial<Captur
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, flushTimeoutMs);
         onFlushed = () => { clearTimeout(timer); resolve(); };
-        graph.port.postMessage("flush");
+        try { graph.port.postMessage("flush"); } catch { onFlushed(); }
       });
       graph.port.onmessage = null;
-      for (const track of stream.getAudioTracks()) track.removeEventListener("ended", ended);
+      unwatch();
       stopTracks();
       await graph.close();
     })();

@@ -68,9 +68,13 @@ test("a track that arrives after an abort is stopped and the start rejects with 
     { deviceId: null, signal: controller.signal, onPcm: noop, onLevel: noop, onEnded: noop },
     { getUserMedia: () => gum },
   );
+  const rejected = assert.rejects(started, (error) => error.name === "AbortError");
   controller.abort();
+  const prompt = await Promise.race([rejected.then(() => "stopped"), new Promise((resolve) => setImmediate(() => resolve("waiting")))]);
   release();
-  await assert.rejects(started, (error) => error.name === "AbortError");
+  await rejected;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(prompt, "stopped");
   assert.equal(stopped.length, 1);
 });
 
@@ -202,4 +206,48 @@ test("the worklet posts exact 1600-sample blocks and the flush remainder before 
   assert.equal(posted[2], "flushed");
   processor.port.onmessage({ data: "flush" });
   assert.deepEqual(posted.slice(3), ["flushed"]);
+});
+
+
+for (const interruption of ["ended", "abort", "already ended"]) {
+  test(`opening capture releases the stream on ${interruption} without waiting for the graph`, async () => {
+    const controller = new AbortController();
+    const track = new EventTarget();
+    track.readyState = interruption === "already ended" ? "ended" : "live";
+    let stops = 0, ended = 0;
+    track.stop = () => stops++;
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+    const { graph, log } = fakeGraph();
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const start = startCapture({
+      deviceId: null, signal: controller.signal, onPcm: noop, onLevel: noop, onEnded: () => ended++,
+    }, { getUserMedia: async () => stream, openGraph: () => pending });
+    let outcome = "pending";
+    start.then(() => { outcome = "open"; }, (error) => { outcome = error.name; });
+    await new Promise((resolve) => setImmediate(resolve));
+    if (interruption === "abort") controller.abort();
+    else track.dispatchEvent(new Event("ended"));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(stops, 1);
+    assert.equal(ended, interruption === "abort" ? 0 : 1);
+    assert.equal(outcome, "AbortError");
+    release(graph);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(log, interruption === "already ended" ? [] : ["close"]);
+    assert.equal(stops, 1);
+  });
+}
+
+test("a broken worklet port cannot keep the microphone open", async () => {
+  const { stream, stopped } = fakeStream();
+  const { port, graph, log } = fakeGraph();
+  port.postMessage = () => { throw new Error("closed"); };
+  const handle = await startCapture(
+    { deviceId: null, signal: new AbortController().signal, onPcm: noop, onLevel: noop, onEnded: noop },
+    { getUserMedia: async () => stream, openGraph: async () => graph },
+  );
+  await handle.stop();
+  assert.equal(stopped.length, 1);
+  assert.deepEqual(log, ["close"]);
 });
