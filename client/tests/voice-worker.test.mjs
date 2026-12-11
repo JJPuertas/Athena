@@ -253,7 +253,12 @@ test("stopAndReport without an active session only reports stopped", async () =>
 test("stop cannot hang on a process that never exits", async () => {
   const { host, children } = makeHost({ host: { stopTimeoutMs: 30 } });
   host.start("a", []);
-  await host.stop(); // the fake never emits close
+  const stop = host.stop();
+  assert.equal(host.stop(), stop);
+  await assert.rejects(stop, /did not exit/);
+  await assert.rejects(host.stop(), /did not exit/);
+  children[0].die(null);
+  await host.stop();
   assert.equal(children[0].lastSignal, "SIGKILL");
 });
 
@@ -412,7 +417,7 @@ test("voice channels with dictated text stay out of the IPC breadcrumbs", () => 
   assert.match(source, /sender\.once\("destroyed"/);
   assert.match(source, /sender\.on\("render-process-gone"/);
   const flat = source.replace(/\r?\n\s*/g, " ");
-  assert.ok(flat.includes("disposeVoiceWorker(): void { voiceInstallation?.cancel();"));
+  assert.ok(flat.includes("disposeVoiceWorker(): void { void voiceInstallation.cancel();"));
   assert.ok(flat.includes('IPC_HOT_CHANNELS = new Set([ "voice:status"'));
   const preload = fs.readFileSync(new URL("../electron/preload.ts", import.meta.url), "utf8");
   assert.match(preload, /onVoiceEvent = createIpcSubscription/);
@@ -424,3 +429,36 @@ test("voice channels with dictated text stay out of the IPC breadcrumbs", () => 
 });
 
 test("the idle limit is ten minutes", () => assert.equal(VOICE_IDLE_MS, 600_000));
+
+test("cancelling the next pane behind backpressure keeps the previous audio and finish", async () => {
+  const { host, children } = makeHost({ child: { stall: true } });
+  host.start("a", []);
+  host.audio("a", Buffer.alloc(100, 1));
+  host.finish("a");
+  host.start("b", []);
+  host.audio("b", Buffer.alloc(200, 2));
+  host.cancel("b");
+  const child = children[0];
+  for (let i = 0; i < 6; i++) {
+    child.release();
+    await tick();
+  }
+  assert.deepEqual(child.commands().map(({ cmd, session }) => [cmd, session]), [["start", "a"], ["finish", "a"], ["cancel", "b"]]);
+  assert.deepEqual(child.frames().filter((f) => f.kind === 2).map((f) => f.data[0]), [1]);
+  assert.equal(host.running.queuedBytes, 0);
+  child.die(0);
+});
+
+test("stop waits for close after escalation and refuses another worker meanwhile", async () => {
+  const { host, children } = makeHost({ host: { stopTimeoutMs: 60 } });
+  host.start("a", []);
+  let done = false;
+  const stopping = host.stop().then(() => { done = true; });
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(children[0].lastSignal, "SIGKILL");
+  assert.equal(done, false);
+  host.start("b", []);
+  assert.equal(children.length, 1);
+  children[0].die(null);
+  await stopping;
+});

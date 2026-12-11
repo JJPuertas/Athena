@@ -104,7 +104,7 @@ type VoiceWorkerOptions = {
   spawnImpl?: typeof nodeSpawn;
 };
 
-type Running = { child: ChildProcess; decoder: VoiceLineDecoder; queue: Buffer[]; queuedBytes: number; blocked: boolean };
+type Running = { child: ChildProcess; decoder: VoiceLineDecoder; queue: { session: string; frame: Buffer }[]; queuedBytes: number; blocked: boolean };
 
 /**
  * Owns the voice process: starts it with the first session, writes frames with backpressure, reports an
@@ -115,6 +115,7 @@ export class VoiceWorkerHost {
   private readonly options: VoiceWorkerOptions;
   private running: Running | null = null;
   private active: string | null = null;
+  private stopping: Promise<void> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private refusal: string | null = null;
 
@@ -128,8 +129,8 @@ export class VoiceWorkerHost {
   }
 
   start(session: string, corrections: [string, string][]): void {
-    if (this.refusal !== null) {
-      this.options.onEvent({ event: "error", session, message: this.refusal });
+    if (this.refusal !== null || this.stopping) {
+      this.options.onEvent({ event: "error", session, message: this.refusal ?? "The voice process is stopping. Try again in a moment." });
       return;
     }
     this.clearIdleTimer();
@@ -142,7 +143,7 @@ export class VoiceWorkerHost {
   audio(session: string, pcm: Uint8Array): void {
     const running = this.running;
     if (!running || session !== this.active || pcm.length === 0) return;
-    this.write(running, encodeVoiceFrame(FRAME_AUDIO, pcm));
+    this.write(running, session, encodeVoiceFrame(FRAME_AUDIO, pcm));
     if (this.running === running && this.waitingBytes(running) > VOICE_MAX_QUEUED_BYTES) {
       this.options.onEvent({ event: "error", session, message: FELL_BEHIND_MESSAGE });
       this.cancel(session);
@@ -158,9 +159,9 @@ export class VoiceWorkerHost {
   cancel(session: string): void {
     const running = this.running;
     if (!running || session !== this.active) return;
-    // The audio still waiting is of no use now; the cancel goes out as soon as the pipe drains.
-    running.queue = [];
-    running.queuedBytes = 0;
+    // A previous pane may still have its last PCM and finish waiting for this same drain.
+    running.queue = running.queue.filter((entry) => entry.session !== session);
+    running.queuedBytes = running.queue.reduce((sum, entry) => sum + entry.frame.length, 0);
     this.writeCommand(running, { cmd: "cancel", session });
     this.active = null;
     this.armIdleTimer();
@@ -173,7 +174,7 @@ export class VoiceWorkerHost {
 
   /** Quit: ask the process to shut down and kill it. */
   dispose(): void {
-    void this.stop();
+    void this.stop().catch(() => undefined);
   }
 
   /** Stops the process for good reason and tells the renderer: an error for the active session, then stopped. */
@@ -186,41 +187,34 @@ export class VoiceWorkerHost {
     this.options.onEvent({ event: "status", state: "stopped" });
   }
 
-  /** Asks the process to shut down, kills it and resolves once it has gone (or after a timeout). Nothing is reported. */
+  /** A timed-out kill is not proof of exit. Keep refusing removal and new starts until close. */
   stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.clearIdleTimer();
     const running = this.running;
     this.running = null;
     this.active = null;
     if (!running) return Promise.resolve();
-    return new Promise((resolve) => {
-      const { child } = running;
-      if (child.exitCode !== null || child.signalCode !== null) {
+    const { child } = running;
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    const limit = this.options.stopTimeoutMs ?? 5_000;
+    const stopping = new Promise<void>((resolve, reject) => {
+      let timer = setTimeout(() => {
+        timer = setTimeout(() => reject(new Error("The voice process did not exit. Try again later.")), limit);
+        try { child.kill("SIGKILL"); } catch { /* Wait for close even if kill fails. */ }
+      }, limit);
+      child.once("close", () => {
+        clearTimeout(timer);
+        this.stopping = null;
         resolve();
-        return;
-      }
-      let timer: NodeJS.Timeout | null = null;
-      const done = () => {
-        if (timer) clearTimeout(timer);
-        resolve();
-      };
-      child.once("close", done);
-      child.once("error", done);
-      timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Already gone.
-        }
-        done();
-      }, this.options.stopTimeoutMs ?? 5_000);
-      try {
-        child.stdin?.write(encodeVoiceFrame(FRAME_COMMAND, Buffer.from('{"cmd":"shutdown"}')));
-      } catch {
-        // The pipe is already gone; the kill below finishes the job.
-      }
-      child.kill();
+      });
     });
+    this.stopping = stopping;
+    try {
+      child.stdin?.write(encodeVoiceFrame(FRAME_COMMAND, Buffer.from('{"cmd":"shutdown"}')));
+    } catch { /* Broken pipe. Still wait for close. */ }
+    try { child.kill(); } catch { /* Escalate on timeout. */ }
+    return stopping;
   }
 
   private spawnWorker(): Running | null {
@@ -249,7 +243,7 @@ export class VoiceWorkerHost {
         // Already gone.
       }
     });
-    child.once("error", () => this.handleDeath(running, "Dictation could not start: the voice process failed to launch."));
+    child.on("error", () => this.handleDeath(running, "Dictation could not start: the voice process failed to launch."));
     // "close", not "exit": by then everything the process wrote has been read.
     child.once("close", (code: number | null, signal: string | null) =>
       this.handleDeath(running, `Dictation stopped: the voice process exited (code ${code ?? signal ?? "unknown"}).`));
@@ -284,13 +278,13 @@ export class VoiceWorkerHost {
     this.options.onEvent({ event: "status", state: "stopped" });
   }
 
-  private writeCommand(running: Running, command: Record<string, unknown>): void {
-    this.write(running, encodeVoiceFrame(FRAME_COMMAND, Buffer.from(JSON.stringify(command), "utf8")));
+  private writeCommand(running: Running, command: { session: string } & Record<string, unknown>): void {
+    this.write(running, command.session, encodeVoiceFrame(FRAME_COMMAND, Buffer.from(JSON.stringify(command), "utf8")));
   }
 
-  private write(running: Running, frame: Buffer): void {
+  private write(running: Running, session: string, frame: Buffer): void {
     if (running.blocked) {
-      running.queue.push(frame);
+      running.queue.push({ session, frame });
       running.queuedBytes += frame.length;
       return;
     }
@@ -320,7 +314,7 @@ export class VoiceWorkerHost {
   private flush(running: Running): void {
     running.blocked = false;
     while (this.running === running && !running.blocked && running.queue.length > 0) {
-      const frame = running.queue.shift() as Buffer;
+      const { frame } = running.queue.shift()!;
       running.queuedBytes -= frame.length;
       this.writeNow(running, frame);
     }
@@ -336,7 +330,7 @@ export class VoiceWorkerHost {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.active !== null) return;
-      void this.stop();
+      void this.stop().catch(() => undefined);
       this.options.onEvent({ event: "status", state: "stopped" });
     }, this.options.idleMs ?? VOICE_IDLE_MS);
     this.idleTimer.unref?.();
