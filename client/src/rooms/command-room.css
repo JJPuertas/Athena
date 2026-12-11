@@ -549,6 +549,22 @@
 }
 .dictationError > svg { flex: 0 0 auto; margin-top: 2px; color: var(--danger); }
 .dictationError > span { min-width: 0; overflow-wrap: anywhere; }
+/* After the download: one line that says what to do next, in the accent the mic's ring wears. */
+.dictationReady {
+  margin: 0;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+.dictationReady > svg { flex: 0 0 auto; color: var(--accent); }
 /* Three lines to start with, growing with the text up to six, then it scrolls. */
 .dictationDraft {
   width: 100%;

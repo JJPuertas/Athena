@@ -1,19 +1,31 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { Download, LoaderCircle, MicOff, TriangleAlert } from "lucide-react";
+import { CircleCheck, Download, LoaderCircle, MicOff, TriangleAlert } from "lucide-react";
 import type { EmbeddedTerminalSession } from "../electron";
-import type { PaneDictation } from "../voice/dictation-state";
-import { useDictation } from "../voice/DictationProvider";
+import { isListening, type PaneDictation } from "../voice/dictation-state";
+import { useDictationActions, useDictationPane, useDictationSelector } from "../voice/DictationProvider";
 import { peekLiveTerminal } from "./live-terminal";
 
 type Props = {
   session: EmbeddedTerminalSession;
-  pane: PaneDictation;
+  // The pane shows its terminal view: not collapsed, not covered, not in chat view.
+  paneShowsTerminal: boolean;
   // A click on the mic asks for the keyboard; the tray takes it as it is drawn and says so.
   focusRequest: number | null;
   onFocusHandled: () => void;
 };
 
 const METER_BARS = [0.5, 0.78, 1, 0.78, 0.5];
+
+/** The tray belongs to the terminal view, and is open (a download under way keeps it in sight). */
+export function dictationTrayShown(pane: PaneDictation | undefined, paneShowsTerminal: boolean): boolean {
+  return paneShowsTerminal && Boolean(pane && (pane.trayOpen || pane.status === "downloading"));
+}
+
+/** Nothing has the keyboard: the element that had it went away. Then dictation may place it. */
+export function keyboardIsFree(): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body;
+}
 
 // Decimal units, like the sizes the download reports (3.6 GB).
 function formatSize(bytes: number): string {
@@ -37,7 +49,7 @@ function Elapsed({ since }: { since: number }) {
 // The microphone level, drawn straight onto the bars every frame: React never re-renders for it, and the bars only
 // scale, so the tray never changes height [C12].
 function LevelMeter({ paneId }: { paneId: string }) {
-  const { subscribeLevel } = useDictation();
+  const { subscribeLevel } = useDictationActions();
   const meterRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
     const bars = Array.from(meterRef.current?.children ?? []) as HTMLElement[];
@@ -70,22 +82,42 @@ function LevelMeter({ paneId }: { paneId: string }) {
 }
 
 // The tray at the foot of an agent pane in terminal view: what was dictated, to read, correct and send. Nothing in
-// it reaches the agent until Enter or Send.
-export function DictationTray({ session, pane, focusRequest, onFocusHandled }: Props) {
-  const { directory, downloadBytes, send, mute, setDraft, hideTray, clear, confirmDownload, cancelDownload } = useDictation();
+// it reaches the agent until Enter or Send. It follows its own pane only, so other panes' dictation never
+// re-renders it.
+export function DictationTray({ session, paneShowsTerminal, focusRequest, onFocusHandled }: Props) {
+  const pane = useDictationPane(session.id);
+  const shown = dictationTrayShown(pane, paneShowsTerminal);
+  // A request for a tray that is not drawn is dropped; a drawn one takes it in TrayPanel.
+  useEffect(() => {
+    if (focusRequest !== null && !shown) onFocusHandled();
+  }, [focusRequest, shown]);
+  if (!shown || !pane) return null;
+  return <TrayPanel session={session} pane={pane} focusRequest={focusRequest} onFocusHandled={onFocusHandled} />;
+}
+
+function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
+  session: EmbeddedTerminalSession;
+  pane: PaneDictation;
+  focusRequest: number | null;
+  onFocusHandled: () => void;
+}) {
+  const { send, mute, setDraft, hideTray, clear, confirmDownload, cancelDownload } = useDictationActions();
+  const directory = useDictationSelector((snapshot) => snapshot.components.directory);
+  const downloadBytes = useDictationSelector((snapshot) => snapshot.components.downloadBytes);
   const sectionRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const progressCancelRef = useRef<HTMLButtonElement | null>(null);
   const caretRef = useRef<{ start: number; end: number; value: string } | null>(null);
+  // Set by Send, Clear and declining the download: when the tray then goes, the keyboard goes back to the agent.
+  const leaving = useRef(false);
+  const focusProgressCancel = useRef(false);
+  const previousStatus = useRef(pane.status);
   const progressLabelId = useId();
+  const paneId = session.id;
   const { status } = pane;
-  const listening = status === "loading" || status === "listening";
+  const listening = isListening(pane);
   const working = listening || status === "finishing";
   const sendingOut = pane.sending || pane.pendingSend;
-
-  // When the tray goes (sent, cleared) with the keyboard in it, the keyboard goes back to the agent's terminal.
-  useLayoutEffect(() => () => {
-    if (sectionRef.current?.contains(document.activeElement)) peekLiveTerminal(session.id)?.focus();
-  }, [session.id]);
 
   useLayoutEffect(() => {
     if (focusRequest === null) return;
@@ -96,6 +128,39 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
     }
     onFocusHandled();
   }, [focusRequest]);
+
+  // The download flow keeps the keyboard with it: Download hands it to the progress's Cancel, and a finished download
+  // to the text box, unless the user took it elsewhere meanwhile.
+  useLayoutEffect(() => {
+    const before = previousStatus.current;
+    previousStatus.current = status;
+    if (status === "downloading" && focusProgressCancel.current) {
+      focusProgressCancel.current = false;
+      progressCancelRef.current?.focus();
+    }
+    const inTray = sectionRef.current?.contains(document.activeElement) ?? false;
+    if (before === "downloading" && status === "muted" && pane.voiceReady && (inTray || keyboardIsFree())) {
+      textareaRef.current?.focus();
+    }
+  }, [status]);
+
+  // A failed send keeps the tray, so there is nothing to leave; a new dictation starts over.
+  useLayoutEffect(() => {
+    if (pane.error || listening) leaving.current = false;
+  }, [pane.error, listening]);
+
+  // When the tray goes after Send, Clear or declining the download, and the pane's terminal is still on screen, the
+  // keyboard goes back to it. Measured a frame later, once the room has settled; a user who already moved the
+  // keyboard keeps it where it is.
+  useLayoutEffect(() => () => {
+    if (!leaving.current) return;
+    window.requestAnimationFrame(() => {
+      if (!keyboardIsFree()) return;
+      const live = peekLiveTerminal(paneId);
+      const element = live?.terminal.element;
+      if (live && element?.isConnected && element.getClientRects().length > 0) live.focus();
+    });
+  }, [paneId]);
 
   // Dictated text is always added at the end. If the user was typing elsewhere in the box, the caret stays where it
   // was instead of jumping to the end; if it was at the end, it follows the text, and the box scrolls with it.
@@ -118,22 +183,42 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
     if (textarea) caretRef.current = { start: textarea.selectionStart, end: textarea.selectionEnd, value: textarea.value };
   };
 
-  function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing) return;
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      send(session);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      // A download or a send under way stays in sight until it ends; only the keyboard goes back to the agent.
-      if (status !== "downloading" && !sendingOut) {
-        if (listening) mute(session.id, "user");
-        if (status === "confirm-download") cancelDownload(session.id);
-        hideTray(session.id);
-      }
-      peekLiveTerminal(session.id)?.focus();
+  function sendNow() {
+    leaving.current = true;
+    send(session);
+  }
+
+  function clearNow() {
+    leaving.current = true;
+    clear(paneId);
+  }
+
+  // Declining (or stopping) the download: an empty tray goes with it, and the keyboard goes back to the agent;
+  // a tray that holds text stays, with the keyboard in its box.
+  function cancelDownloadNow() {
+    if (pane.draft === "") leaving.current = true;
+    cancelDownload(paneId);
+    if (pane.draft !== "") textareaRef.current?.focus();
+  }
+
+  function onDraftKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    sendNow();
+  }
+
+  // Esc anywhere in the tray. A download, a send under way or a send waiting for the last words stays in sight
+  // until it ends, so its outcome is seen; only the keyboard goes back to the agent.
+  function onTrayKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (status !== "downloading" && !sendingOut && !pane.sendAfterFinish) {
+      if (listening) mute(paneId, "user");
+      if (status === "confirm-download") cancelDownload(paneId);
+      hideTray(paneId);
     }
+    peekLiveTerminal(paneId)?.focus();
   }
 
   // While the download is asked about or under way there is nothing to write yet, unless the pane already held text.
@@ -147,7 +232,7 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
   const percent = total > 0 ? Math.min(100, Math.floor((download.done / total) * 100)) : 0;
 
   return (
-    <section ref={sectionRef} className="dictationTray" data-status={pane.sending ? "sending" : status}>
+    <section ref={sectionRef} className="dictationTray" data-status={pane.sending ? "sending" : status} onKeyDown={onTrayKeyDown}>
       <div className="dictationHeader">
         <div className="dictationStatus">
           {pane.sending ? (
@@ -157,7 +242,7 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
               <span className="dictationLiveDot" aria-hidden="true" />
               Listening
               {pane.startedAt !== null && <Elapsed since={pane.startedAt} />}
-              <LevelMeter paneId={session.id} />
+              <LevelMeter paneId={paneId} />
             </>
           ) : status === "loading" ? (
             <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Loading voice model…</>
@@ -179,10 +264,17 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
             {" "}It is saved in <code>{directory}</code> and never leaves this computer.
           </p>
           <div className="dictationNoticeActions">
-            <button type="button" className="primaryButton small" onClick={() => confirmDownload(session.id)}>
+            <button
+              type="button"
+              className="primaryButton small"
+              onClick={() => {
+                focusProgressCancel.current = true;
+                confirmDownload(paneId);
+              }}
+            >
               <Download size={13} aria-hidden="true" />Download
             </button>
-            <button type="button" className="ghostButton small" onClick={() => cancelDownload(session.id)}>Cancel</button>
+            <button type="button" className="ghostButton small" onClick={cancelDownloadNow}>Cancel</button>
           </div>
         </div>
       )}
@@ -202,7 +294,7 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
             >
               <span style={{ width: `${percent}%` }} />
             </div>
-            <button type="button" className="ghostButton small" onClick={() => cancelDownload(session.id)}>Cancel</button>
+            <button ref={progressCancelRef} type="button" className="ghostButton small" onClick={cancelDownloadNow}>Cancel</button>
           </div>
         </div>
       )}
@@ -211,6 +303,11 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
           <TriangleAlert size={13} aria-hidden="true" />
           <span>{pane.error}</span>
         </div>
+      )}
+      {pane.voiceReady && status === "muted" && (
+        <p className="dictationReady">
+          <CircleCheck size={13} aria-hidden="true" />Voice is ready. Click the mic to start.
+        </p>
       )}
 
       {showsDraft && (
@@ -222,9 +319,9 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
             value={pane.draft}
             readOnly={sendingOut}
             aria-label={`Dictation (${session.title})`}
-            onChange={(event) => setDraft(session.id, event.target.value)}
+            onChange={(event) => setDraft(paneId, event.target.value)}
             onSelect={rememberCaret}
-            onKeyDown={onKeyDown}
+            onKeyDown={onDraftKeyDown}
           />
           {working && (
             <p className="dictationProvisional"><span>{pane.provisional}</span></p>
@@ -236,10 +333,10 @@ export function DictationTray({ session, pane, focusRequest, onFocusHandled }: P
                 : <><kbd>Enter</kbd> sends to {session.title} · <kbd>Shift+Enter</kbd> new line · <kbd>Esc</kbd> hides</>}
             </p>
             <div className="dictationActions">
-              <button type="button" className="ghostButton small quiet" disabled={!canClear} onClick={() => clear(session.id)}>
+              <button type="button" className="ghostButton small quiet" disabled={!canClear} onClick={clearNow}>
                 Clear
               </button>
-              <button type="button" className="primaryButton small" disabled={!canSend} onClick={() => send(session)}>
+              <button type="button" className="primaryButton small" disabled={!canSend} onClick={sendNow}>
                 Send <span aria-hidden="true">↵</span>
               </button>
             </div>

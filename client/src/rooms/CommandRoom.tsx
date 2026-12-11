@@ -37,8 +37,8 @@ import { EmbeddedChatTerminal } from "../components/LazyEmbeddedChatTerminal";
 import { EmbeddedTerminal } from "../components/EmbeddedTerminal";
 import { OrchestratorMark } from "../components/OrchestratorMark";
 import { orchestratorModeOn, supportsOrchestratorMode } from "../orchestrator-mode";
-import type { MuteReason } from "../voice/dictation-state";
-import { useDictation } from "../voice/DictationProvider";
+import { isListening, type MuteReason } from "../voice/dictation-state";
+import { useDictationActions, useDictationSelector } from "../voice/DictationProvider";
 import { isMacPlatform, shortcutKeysFor, type ShortcutId } from "../shortcuts";
 import {
   agentSessionKey,
@@ -185,7 +185,13 @@ export function CommandRoom({
   // double-click cannot send a second request before the switch re-renders disabled.
   const [orchestratorPendingIds, setOrchestratorPendingIds] = useState<ReadonlySet<string>>(new Set());
   const orchestratorPendingRef = useRef(new Set<string>());
-  const dictation = useDictation();
+  // Only what the room itself needs: which pane listens and whether there is dictation at all. Each pane's mic and
+  // tray follow their own pane, so a provisional or progress update does not re-render the room.
+  const dictationActions = useDictationActions();
+  const dictationSupported = useDictationSelector((snapshot) => snapshot.components.supported);
+  const listeningPaneId = useDictationSelector(({ state }) => (
+    state.listeningPaneId && isListening(state.panes[state.listeningPaneId]) ? state.listeningPaneId : null
+  ));
   // A click on a pane's mic hands the keyboard to that pane's tray, which takes it as it is drawn [C13].
   const [trayFocusRequest, setTrayFocusRequest] = useState<{ id: string; nonce: number } | null>(null);
   const armedCloseTimerRef = useRef(0);
@@ -250,8 +256,7 @@ export function CommandRoom({
   // Dictation never goes on out of sight: the pane that is listening is muted as soon as another pane is maximized
   // over it, it is minimized, the room shows Sessions, or its process ends. Its text stays in its tray. A pane that
   // left the list was closed, and the provider cancels it instead.
-  const { mute: muteDictation, muteAll: muteAllDictation } = dictation;
-  const listeningPaneId = dictation.state.listeningPaneId;
+  const { mute: muteDictation, muteAll: muteAllDictation } = dictationActions;
   const listeningSession = listeningPaneId ? sessionById.get(listeningPaneId) : undefined;
   let listeningMuteReason: MuteReason | null = null;
   if (listeningSession) {
@@ -265,11 +270,6 @@ export function CommandRoom({
     if (listeningPaneId && listeningMuteReason) muteDictation(listeningPaneId, listeningMuteReason);
   }, [listeningPaneId, listeningMuteReason, muteDictation]);
   useEffect(() => () => muteAllDictation("room"), [muteAllDictation]);
-  // Panes whose tray is drawn this render; a focus request for any other pane is dropped after the render.
-  const trayShownIds = new Set<string>();
-  useEffect(() => {
-    if (trayFocusRequest && !trayShownIds.has(trayFocusRequest.id)) setTrayFocusRequest(null);
-  });
 
   const visibleAgentSessions = useMemo(
     () => agentSessions.filter((session) => !deletedSessionKeys.has(agentSessionKey(session))),
@@ -680,14 +680,11 @@ export function CommandRoom({
             const armed = armedCloseId === session.id;
             const orchestrator = orchestratorModeOn(session);
             const orchestratorPending = orchestratorPendingIds.has(session.id);
-            // The tray belongs to the terminal view: not in chat view (the "← Back to chat" terminal has it), not
-            // while the pane is collapsed or covered. A download under way keeps it in sight.
-            const dictationPane = dictation.state.panes[session.id];
+            // The dictation tray belongs to the terminal view: not in chat view (the "← Back to chat" terminal has
+            // it), not while the pane is collapsed or covered.
+            const dictates = dictationSupported && supportsOrchestratorMode(session.kind);
             const terminalView = !(interfaceMode === "chat" && hasChatView(session.kind) && !terminalViewIds.has(session.id));
             const showsTerminal = displayed && !collapsed && terminalView;
-            const trayShown = showsTerminal
-              && Boolean(dictationPane && (dictationPane.trayOpen || dictationPane.status === "downloading"));
-            if (trayShown) trayShownIds.add(session.id);
             return (
               <div
                 key={session.id}
@@ -725,10 +722,10 @@ export function CommandRoom({
                   <div className="paneActions">
                     {/* <button>s, like their neighbours: the title bar's drag and double-click skip buttons. The mic
                         goes wherever the Orchestrator switch can, just left of it. */}
-                    {dictation.supported && supportsOrchestratorMode(session.kind) && (
+                    {dictates && (
                       <DictationButton
                         session={session}
-                        trayShown={trayShown}
+                        paneShowsTerminal={showsTerminal}
                         onBeforeToggle={collapsed ? () => togglePaneCollapsed(session.id) : undefined}
                         onToggled={displayed && terminalView
                           ? () => setTrayFocusRequest((current) => ({ id: session.id, nonce: (current?.nonce ?? 0) + 1 }))
@@ -805,10 +802,10 @@ export function CommandRoom({
                       : <EmbeddedChatTerminal session={session} onOpenTerminal={() => setTerminalViewIds((current) => new Set(current).add(session.id))} />
                     : <EmbeddedTerminal session={session} active={activeTerminalPaneId === session.id} />
                 )}
-                {trayShown && dictationPane && (
+                {dictates && (
                   <DictationTray
                     session={session}
-                    pane={dictationPane}
+                    paneShowsTerminal={showsTerminal}
                     focusRequest={trayFocusRequest?.id === session.id ? trayFocusRequest.nonce : null}
                     onFocusHandled={() => setTrayFocusRequest(null)}
                   />

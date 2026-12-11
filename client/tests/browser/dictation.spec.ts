@@ -480,16 +480,18 @@ test("first use asks before downloading 3.6 GB and shows progress", async ({ pag
   await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
   await expect(mic).toHaveAttribute("aria-pressed", "false");
   expect(await voice(page)).toMatchObject({ installCalls: 0, started: [], audioBytes: 0 });
-  // Cancel downloads nothing, and an empty tray goes with the question (Ruling 47).
+  // Cancel downloads nothing, and an empty tray goes with the question, handing the keyboard back (Ruling 47).
   await tray.getByRole("button", { name: "Cancel" }).click();
   await expect(tray).toHaveCount(0);
+  await expect(paneNamed(page, "Claude Builder").locator(".xterm-helper-textarea")).toBeFocused();
   expect((await voice(page)).installCalls).toBe(0);
 
-  // Download shows its progress; Cancel stops it.
+  // Download shows its progress, with the keyboard on its Cancel; Cancel stops it.
   await mic.click();
   await tray.getByRole("button", { name: "Download" }).click();
   await expect.poll(async () => (await voice(page)).installCalls).toBe(1);
   await expect(tray.locator(".dictationNotice p")).toHaveText("Downloading voice components… 0% (0 MB of 3.6 GB)");
+  await expect(tray.getByRole("button", { name: "Cancel" })).toBeFocused();
   await page.evaluate(() => (window as any).appTest.voice.emitProgress({ done: 911_000_000, total: 3_643_998_598, file: "model.bin" }));
   await expect(tray.locator(".dictationNotice p")).toHaveText("Downloading voice components… 25% (911 MB of 3.6 GB)");
   await expect(tray.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
@@ -508,10 +510,115 @@ test("first use asks before downloading 3.6 GB and shows progress", async ({ pag
   await expect(tray.locator(".dictationNotice")).toHaveCount(0);
   await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
   await expect(mic).toHaveAttribute("aria-pressed", "false");
+  // The tray says what to do next, the mic is ringed, and the keyboard waits in the box (Ruling 47).
+  await expect(tray.locator(".dictationReady")).toHaveText("Voice is ready. Click the mic to start.");
+  await expect(mic).toHaveAttribute("data-invite", "true");
+  await expect(draftOf(page, "Claude Builder")).toBeFocused();
   await page.waitForTimeout(300);
   expect(await voice(page)).toMatchObject({ started: [], audioBytes: 0 });
   await startDictation(page, "Claude Builder");
   await expect(mic).toHaveAttribute("aria-pressed", "true");
+  await expect(tray.locator(".dictationReady")).toHaveCount(0);
+  await expect(mic).not.toHaveAttribute("data-invite", "true");
+});
+
+test("the invite ring and the ready line belong to a finished download only", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  // A stop with nothing heard leaves an open, empty, muted tray: no ring and no ready line there.
+  const session = await startDictation(page, "Claude Builder");
+  await mic.click();
+  await emit(page, finished(session));
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("");
+  await expect(mic).not.toHaveAttribute("data-invite", "true");
+  await expect(trayOf(page, "Claude Builder").locator(".dictationReady")).toHaveCount(0);
+});
+
+test("Esc during a download or a send keeps the tray in sight", async ({ page }) => {
+  await reloadWithVoice(page, { installed: false });
+  await openAgents(page, ["Claude Code"]);
+  const tray = trayOf(page, "Claude Builder");
+  const terminal = paneNamed(page, "Claude Builder").locator(".xterm-helper-textarea");
+  await micOf(page, "Claude Builder").click();
+  await tray.getByRole("button", { name: "Download" }).click();
+  await expect(tray.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(tray.getByRole("progressbar")).toBeVisible();
+  await expect(terminal).toBeFocused();
+  await page.evaluate(() => (window as any).appTest.voice.finishInstall());
+  await expect(tray.locator(".dictationReady")).toBeVisible();
+
+  await dictate(page, "Claude Builder", "Hola.");
+  await setVoice(page, { submitDelayMs: 1500 });
+  await draftOf(page, "Claude Builder").press("Enter");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Sending…");
+  await page.keyboard.press("Escape");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Sending…");
+  await expect(terminal).toBeFocused();
+  await expect(tray).toHaveCount(0, { timeout: 5_000 });
+  await expect(terminal).toBeFocused();
+});
+
+test("Esc after Enter while finishing keeps a failed send visible", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const tray = trayOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await page.keyboard.press("Enter"); // finishes, and sends once the last words are in
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Finishing…");
+  await page.keyboard.press("Escape");
+  // The send is still coming: the tray stays where its outcome will show.
+  await expect(tray).toHaveCount(1);
+  const asking = "Claude Builder is asking you something in its pane. Answer it first; your text stays here.";
+  await setVoice(page, { failSubmit: asking });
+  await emit(page, finished(session));
+  await expect(tray.getByRole("alert")).toHaveText(asking);
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola.");
+  await expect(micOf(page, "Claude Builder")).toBeEnabled();
+});
+
+test("Enter during an IME composition does not send", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  await dictate(page, "Claude Builder", "Hola.");
+  const enter = (composing: boolean) => draftOf(page, "Claude Builder").evaluate((element, isComposing) => {
+    element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing, bubbles: true, cancelable: true }));
+  }, composing);
+  await enter(true);
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toEqual([]);
+  await enter(false);
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola." }]);
+});
+
+test("a voice process that cannot start says why on the pane that waits", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Loading voice model…");
+  // The host reports a launch failure without a session, then that the process stopped.
+  await emit(page, { event: "error", session: null, message: "Dictation could not start: the voice process did not launch." });
+  await emit(page, { event: "status", state: "stopped" });
+  await expect(tray.getByRole("alert")).toHaveText("Dictation could not start: the voice process did not launch.");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(mic).toBeEnabled();
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session]);
+});
+
+test("the mic waits while the last words are finished", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await mic.click();
+  await expect(mic).toBeDisabled();
+  await expect(mic).toHaveAttribute("title", "Finishing…");
+  await emit(page, finished(session));
+  await expect(mic).toBeEnabled();
+  await expect(mic).toHaveAttribute("title", "Start dictation");
 });
 
 test("an agent asking a question keeps the text", async ({ page }) => {

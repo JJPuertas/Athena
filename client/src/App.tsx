@@ -52,7 +52,7 @@ import { backendStatusView, electronControlStatusView } from "./components/statu
 import { ToastStack, useToasts } from "./components/Toasts";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { CommandRoom } from "./rooms/CommandRoom";
-import { DictationProvider, useDictation } from "./voice/DictationProvider";
+import { DictationProvider, useDictationActions } from "./voice/DictationProvider";
 import { roomRoutes, type ActiveRoom } from "./routes";
 import { settingsSections, type SettingsSection } from "./settings-sections";
 import { nextTheme, resolveTheme, themeLabel, themes, type ThemeId, type ThemePreference } from "./themes";
@@ -184,7 +184,7 @@ function DictationLeaveGuard({ activeRoom, projectsVisible, workspace }: {
   projectsVisible: boolean;
   workspace: string;
 }) {
-  const { muteAll } = useDictation();
+  const { muteAll } = useDictationActions();
   useEffect(() => { muteAll("room"); }, [activeRoom, projectsVisible, muteAll]);
   useEffect(() => { muteAll("workspace"); }, [workspace, muteAll]);
   return null;
