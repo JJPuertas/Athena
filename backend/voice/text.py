@@ -41,7 +41,7 @@ def apply_corrections(text: str, corrections: Sequence[tuple[str, str]]) -> str:
 
 def end_at_forced_cut(text: str) -> str:
     """Drop one trailing period that is not part of an ellipsis."""
-    if text.endswith(".") and not text.endswith("..") and not text.endswith("…"):
+    if text.endswith(".") and not text.endswith(".."):
         return text[:-1]
     return text
 

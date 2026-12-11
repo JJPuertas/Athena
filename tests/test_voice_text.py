@@ -19,3 +19,9 @@ def test_text_after_a_forced_cut_continues_in_lowercase():
     assert start_after_forced_cut("MCP primero") == "MCP primero"
     assert start_after_forced_cut("Proyecto nuevo", preserved=["Proyecto"]) == "Proyecto nuevo"
     assert start_after_forced_cut("") == ""
+
+
+def test_corrections_are_ordered_and_both_sides_are_literal():
+    assert apply_corrections("¿A+B? aaab", [("a+b", "alias"), ("ALIAS", r"\1.$")]) == r"¿\1.$? aaab"
+    assert start_after_forced_cut("¿Ahora?") == "¿Ahora?"
+    assert end_at_forced_cut("todavía…") == "todavía…"

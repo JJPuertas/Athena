@@ -484,3 +484,16 @@ def test_load_limits_only_the_session_that_falls_behind(seconds):
     assert b == (["error"] if seconds > 60 else ["final", "final", "final", "finished"])
     assert run.events[-2]["text"] == "s2"
     assert run.events[-1] == {"session": "c", "event": "finished"}
+
+
+def test_a_pipe_read_error_exits_with_a_redacted_protocol_error():
+    from backend.voice.worker import read_into
+
+    class BrokenInput:
+        def read(self, size):
+            raise OSError("private input")
+
+    inbox, events = Inbox(), []
+    read_into(inbox, BrokenInput())
+    assert Worker(inbox, events.append, FakeEngine).run() == 2
+    assert events == [{"event": "error", "session": None, "message": "The input failed: OSError."}]

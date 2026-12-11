@@ -154,3 +154,11 @@ def test_after_a_forced_cut_nothing_is_dropped_while_a_later_segment_could_join_
     assert leading_silence(at(10), [(at(5), at(7))], continues_cut=True) == 0
     assert leading_silence(at(28.8), [], continues_cut=True) == 0
     assert leading_silence(at(28.8) + 1, [], continues_cut=True) == at(28.8) + 1 - at(0.8)
+
+
+def test_cut_is_relative_to_the_first_onset_and_handles_a_closed_overshoot():
+    audio = np.ones(at(34), dtype=np.float32)
+    audio[at(26):at(26.1)] = 0
+    assert next_window(audio, [(at(4), at(33))], final=False) == Window(at(4), at(26.05), True)
+    assert next_window(audio, [(at(4), at(34))], final=True) == Window(at(4), at(26.05), True)
+    assert next_window(audio[:at(4)], [(at(3), at(4))], final=False) is None
