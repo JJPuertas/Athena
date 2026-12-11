@@ -36,6 +36,7 @@ import {
   type GraphicsRuntimeStatus,
   type PerformanceDiagnostics,
   type UnrestoredEmbeddedTerminal,
+  type VoiceComponentsStatus,
   type WorkspacePath,
 } from "./electron";
 import { AthenaMark } from "./components/AthenaMark";
@@ -52,6 +53,7 @@ import { backendStatusView, electronControlStatusView } from "./components/statu
 import { ToastStack, useToasts } from "./components/Toasts";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { CommandRoom } from "./rooms/CommandRoom";
+import { DictationProvider, useDictationActions } from "./voice/DictationProvider";
 import { roomRoutes, type ActiveRoom } from "./routes";
 import { settingsSections, type SettingsSection } from "./settings-sections";
 import { nextTheme, resolveTheme, themeLabel, themes, type ThemeId, type ThemePreference } from "./themes";
@@ -122,6 +124,8 @@ import {
   parseUiTheme,
   projectCatalogStorageKey,
   readDensity,
+  readDictationCorrections,
+  readDictationDevice,
   readInterfaceMode,
   readNotificationPreferences,
   readProjectCatalog,
@@ -134,6 +138,8 @@ import {
   upsertWorkspace,
   workspaceListStorageKey,
   writeDensity,
+  writeDictationCorrections,
+  writeDictationDevice,
   writeInterfaceMode,
   writeNotificationPreferences,
   writeProjectCatalog,
@@ -172,6 +178,19 @@ const launchableAgents: Array<{ kind: EmbeddedTerminalKind; label: string; grid:
 ];
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "context-workspace:sidebarCollapsed";
+
+// Leaving the Command Room, opening the projects screen or switching workspace mutes the pane that is listening:
+// dictation never goes on out of sight. Its text stays in its tray.
+function DictationLeaveGuard({ activeRoom, projectsVisible, workspace }: {
+  activeRoom: ActiveRoom;
+  projectsVisible: boolean;
+  workspace: string;
+}) {
+  const { muteAll } = useDictationActions();
+  useEffect(() => { muteAll("room"); }, [activeRoom, projectsVisible, muteAll]);
+  useEffect(() => { muteAll("workspace"); }, [workspace, muteAll]);
+  return null;
+}
 
 function readTerminalAppearancePreference(read: (key: string) => string | null): TerminalAppearance {
   return {
@@ -273,6 +292,11 @@ export function App() {
   const [revealPaneRequest, setRevealPaneRequest] = useState<{ id: string; nonce: number } | null>(null);
   const toasts = useToasts();
   const [notificationPreferences, setNotificationPreferencesState] = useState<NotificationPreferences>(() => readNotificationPreferences());
+  // Settings › Dictation. The microphone and the corrections reach the dictation engine through its provider; the
+  // components are read from the main process while the section shows.
+  const [dictationDevice, setDictationDeviceState] = useState<string | null>(() => readDictationDevice());
+  const [dictationCorrections, setDictationCorrectionsState] = useState<[string, string][]>(() => readDictationCorrections());
+  const [voiceComponents, setVoiceComponents] = useState<VoiceComponentsStatus | null>(null);
   const [layoutResetNonce, setLayoutResetNonce] = useState(0);
   const [installingHermes, setInstallingHermes] = useState(false);
   const [performanceDiagnostics, setPerformanceDiagnostics] = useState<PerformanceDiagnostics | null>(null);
@@ -393,6 +417,26 @@ export function App() {
     writeNotificationPreferences(preferences);
     // Picking a sound plays it.
     if (preferences.sound !== previous.sound) playAttentionSound("action", preferences.sound, preferences.volume, { force: true });
+  }
+
+  function setDictationDevice(id: string | null) {
+    setDictationDeviceState(id);
+    writeDictationDevice(id);
+  }
+
+  function setDictationCorrections(list: [string, string][]) {
+    setDictationCorrectionsState(list);
+    writeDictationCorrections(list);
+  }
+
+  // A removal stops the voice process first (Ruling 39). Whatever happens, the section then shows what is on disk.
+  async function removeVoiceComponents() {
+    try {
+      setVoiceComponents(await desktop.voiceRemove());
+    } catch (error) {
+      void desktop.voiceStatus().then(setVoiceComponents).catch(() => undefined);
+      throw error;
+    }
   }
 
   function clearWorkspaceAttention(nextWorkspace: WorkspacePath | string) {
@@ -759,6 +803,14 @@ export function App() {
   useEffect(() => {
     if (activeRoom === "settings") void refreshAgentClis();
   }, [activeRoom, refreshAgentClis]);
+
+  // Settings › Dictation reads the voice components each time it opens: a pane may have downloaded them meanwhile.
+  useEffect(() => {
+    if (activeRoom !== "settings" || settingsSection !== "dictation") return undefined;
+    let live = true;
+    desktop.voiceStatus().then((status) => { if (live) setVoiceComponents(status); }, () => undefined);
+    return () => { live = false; };
+  }, [activeRoom, settingsSection]);
 
   useEffect(() => {
     const removeSession = desktop.onEmbeddedTerminalSession((session) => {
@@ -1459,174 +1511,188 @@ export function App() {
   }
 
   return (
-    <div className="appFrame">
-      <AppTitleBar
-        activeRoom={activeRoom}
-        status={titleStatusView(backend, electronControl, backendStalled)}
-        usage={<UsageMeters client={client} />}
-        paletteKeys={shortcutKeysFor("palette")}
-        onNavigate={setActiveRoom}
-        onOpenPalette={() => openPalette()}
-      />
-      <div className={sidebarCollapsed ? "appBody sidebarCollapsed" : "appBody"}>
-        <WorkspaceSidebar
-          workspaces={workspaceTabs}
-          activeWorkspace={workspacePath}
-          projectsActive={projectsVisible}
-          collapsed={sidebarCollapsed}
-          onToggleCollapsed={toggleSidebar}
-          terminalSessions={embeddedSessions}
-          attentionByWorkspace={workspaceAttention}
-          sessionAttention={sessionAttention}
-          onShowProjects={showProjects}
-          onSelect={activateWorkspace}
-          onSelectSession={revealSession}
-          onClose={(tab) => void requestCloseWorkspaceTab(tab)}
-          onAdd={selectWorkspace}
-          onCreate={createWorkspace}
-          onRename={(tab) => void renameWorkspaceTab(tab)}
-          onOpenInFiles={(tab) => void openWorkspaceInFiles(tab)}
+    <DictationProvider
+      deviceId={dictationDevice}
+      corrections={dictationCorrections}
+      sessions={embeddedSessions}
+      components={voiceComponents}
+    >
+      <DictationLeaveGuard activeRoom={activeRoom} projectsVisible={projectsVisible} workspace={workspace} />
+      <div className="appFrame">
+        <AppTitleBar
+          activeRoom={activeRoom}
+          status={titleStatusView(backend, electronControl, backendStalled)}
+          usage={<UsageMeters client={client} />}
+          paletteKeys={shortcutKeysFor("palette")}
+          onNavigate={setActiveRoom}
+          onOpenPalette={() => openPalette()}
         />
-        {/* The Command Room fills the window edge to edge; Settings keeps the padded surface. */}
-        <main className={activeRoom === "command" ? "workspaceSurface commandSurface" : "workspaceSurface"}>
-          <section className="dashboardShell">
-            <section className="dashboardGrid">
-              <div className="commandColumn">
-                {notice && (
-                  <div className="noticeBar" role="status">
-                    <AlertTriangle size={15} />
-                    <span>{notice}</span>
-                    {error && (
-                      <button type="button" className="noticeDismiss" onClick={() => setError(null)} aria-label="Dismiss message">
-                        <X size={14} />
-                      </button>
-                    )}
-                  </div>
-                )}
+        <div className={sidebarCollapsed ? "appBody sidebarCollapsed" : "appBody"}>
+          <WorkspaceSidebar
+            workspaces={workspaceTabs}
+            activeWorkspace={workspacePath}
+            projectsActive={projectsVisible}
+            collapsed={sidebarCollapsed}
+            onToggleCollapsed={toggleSidebar}
+            terminalSessions={embeddedSessions}
+            attentionByWorkspace={workspaceAttention}
+            sessionAttention={sessionAttention}
+            onShowProjects={showProjects}
+            onSelect={activateWorkspace}
+            onSelectSession={revealSession}
+            onClose={(tab) => void requestCloseWorkspaceTab(tab)}
+            onAdd={selectWorkspace}
+            onCreate={createWorkspace}
+            onRename={(tab) => void renameWorkspaceTab(tab)}
+            onOpenInFiles={(tab) => void openWorkspaceInFiles(tab)}
+          />
+          {/* The Command Room fills the window edge to edge; Settings keeps the padded surface. */}
+          <main className={activeRoom === "command" ? "workspaceSurface commandSurface" : "workspaceSurface"}>
+            <section className="dashboardShell">
+              <section className="dashboardGrid">
+                <div className="commandColumn">
+                  {notice && (
+                    <div className="noticeBar" role="status">
+                      <AlertTriangle size={15} />
+                      <span>{notice}</span>
+                      {error && (
+                        <button type="button" className="noticeDismiss" onClick={() => setError(null)} aria-label="Dismiss message">
+                          <X size={14} />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
-                {projectsVisible && (
-                  <ProjectsScreen
-                    projects={projects}
-                    terminalSessions={embeddedSessions}
-                    attentionByWorkspace={workspaceAttention}
-                    emptyMark={<AthenaMark />}
-                    onOpen={openProject}
-                    onAdd={selectWorkspace}
-                    onCreate={createWorkspace}
-                    onRename={(project) => void renameWorkspaceTab(project)}
-                    onOpenInFiles={(project) => void openWorkspaceInFiles(project)}
-                    onRemove={(project) => void removeFromProjects(project)}
-                  />
-                )}
-                {activeRoom === "command" && !projectsVisible && (
-                  <CommandRoom
-                    workspace={workspace}
-                    sessions={activeEmbeddedSessions}
-                    agentSessions={agentSessions}
-                    busy={busy}
-                    layoutResetNonce={layoutResetNonce}
-                    interfaceMode={interfaceMode}
-                    view={commandView}
-                    onViewChange={setCommandView}
-                    revealPaneRequest={revealPaneRequest}
-                    onRevealPaneHandled={() => setRevealPaneRequest(null)}
-                    onInterfaceModeChange={setInterfaceMode}
-                    onToast={(message) => toasts.show(message)}
-                    onAddWorkspace={() => void selectWorkspace()}
-                    onLaunch={launchEmbedded}
-                    onClose={closeEmbeddedTerminal}
-                    onResumeSession={resumeAgentSession}
-                    onRenameEmbeddedSession={(session) => void renameEmbeddedSession(session)}
-                    onSetOrchestrator={setEmbeddedOrchestrator}
-                    onRenameAgentSession={(session) => void renameAgentSession(session)}
-                    onRefreshAgentSessions={refreshAgentSessions}
-                    missingAgents={missingAgents}
-                    emptyMark={<AthenaMark />}
-                  />
-                )}
-                {activeRoom === "settings" && (
-                  <Suspense fallback={<section className="roomPanel" aria-busy="true" />}>
-                    <SettingsRoom
-                      workspace={workspaceDisplay}
-                      backend={backend}
-                      electronControl={electronControl}
-                      hermes={hermes}
-                      adapters={adapters}
-                      busy={busy}
-                      installingHermes={installingHermes}
-                      onInstallHermes={installHermes}
-                      agentClis={agentClis}
-                      canRunSetup={Boolean(workspace)}
-                      onAgentSetup={(kind, action) => void runAgentSetup(kind, action)}
-                      interfaceMode={interfaceMode}
-                      uiTheme={uiTheme}
-                      resolvedTheme={resolvedTheme}
-                      density={density}
-                      terminalAppearance={terminalAppearance}
-                      section={settingsSection}
-                      performance={performanceDiagnostics}
-                      launchState={launchState}
-                      graphics={graphicsStatus}
-                      onSelectWorkspace={selectWorkspace}
-                      onRestartBackend={restartBackend}
-                      onRestartControl={restartElectronControl}
-                      onClearTerminalRestorePause={clearTerminalRestorePause}
-                      onRefreshDiagnostics={refreshPerformanceDiagnostics}
-                      onInterfaceModeChange={setInterfaceMode}
-                      onThemeChange={setUiTheme}
-                      onDensityChange={setDensity}
-                      onTerminalAppearanceChange={setTerminalAppearance}
-                      onSectionChange={setSettingsSection}
-                      onGraphicsPreferenceChange={updateGraphicsPreference}
-                      notificationPreferences={notificationPreferences}
-                      onNotificationPreferencesChange={setNotificationPreferences}
-                      onPreviewAttentionSound={previewAttentionSound}
+                  {projectsVisible && (
+                    <ProjectsScreen
+                      projects={projects}
+                      terminalSessions={embeddedSessions}
+                      attentionByWorkspace={workspaceAttention}
+                      emptyMark={<AthenaMark />}
+                      onOpen={openProject}
+                      onAdd={selectWorkspace}
+                      onCreate={createWorkspace}
+                      onRename={(project) => void renameWorkspaceTab(project)}
+                      onOpenInFiles={(project) => void openWorkspaceInFiles(project)}
+                      onRemove={(project) => void removeFromProjects(project)}
                     />
-                  </Suspense>
-                )}
-              </div>
+                  )}
+                  {activeRoom === "command" && !projectsVisible && (
+                    <CommandRoom
+                      workspace={workspace}
+                      sessions={activeEmbeddedSessions}
+                      agentSessions={agentSessions}
+                      busy={busy}
+                      layoutResetNonce={layoutResetNonce}
+                      interfaceMode={interfaceMode}
+                      view={commandView}
+                      onViewChange={setCommandView}
+                      revealPaneRequest={revealPaneRequest}
+                      onRevealPaneHandled={() => setRevealPaneRequest(null)}
+                      onInterfaceModeChange={setInterfaceMode}
+                      onToast={(message) => toasts.show(message)}
+                      onAddWorkspace={() => void selectWorkspace()}
+                      onLaunch={launchEmbedded}
+                      onClose={closeEmbeddedTerminal}
+                      onResumeSession={resumeAgentSession}
+                      onRenameEmbeddedSession={(session) => void renameEmbeddedSession(session)}
+                      onSetOrchestrator={setEmbeddedOrchestrator}
+                      onRenameAgentSession={(session) => void renameAgentSession(session)}
+                      onRefreshAgentSessions={refreshAgentSessions}
+                      missingAgents={missingAgents}
+                      emptyMark={<AthenaMark />}
+                    />
+                  )}
+                  {activeRoom === "settings" && (
+                    <Suspense fallback={<section className="roomPanel" aria-busy="true" />}>
+                      <SettingsRoom
+                        workspace={workspaceDisplay}
+                        backend={backend}
+                        electronControl={electronControl}
+                        hermes={hermes}
+                        adapters={adapters}
+                        busy={busy}
+                        installingHermes={installingHermes}
+                        onInstallHermes={installHermes}
+                        agentClis={agentClis}
+                        canRunSetup={Boolean(workspace)}
+                        onAgentSetup={(kind, action) => void runAgentSetup(kind, action)}
+                        interfaceMode={interfaceMode}
+                        uiTheme={uiTheme}
+                        resolvedTheme={resolvedTheme}
+                        density={density}
+                        terminalAppearance={terminalAppearance}
+                        section={settingsSection}
+                        performance={performanceDiagnostics}
+                        launchState={launchState}
+                        graphics={graphicsStatus}
+                        onSelectWorkspace={selectWorkspace}
+                        onRestartBackend={restartBackend}
+                        onRestartControl={restartElectronControl}
+                        onClearTerminalRestorePause={clearTerminalRestorePause}
+                        onRefreshDiagnostics={refreshPerformanceDiagnostics}
+                        onInterfaceModeChange={setInterfaceMode}
+                        onThemeChange={setUiTheme}
+                        onDensityChange={setDensity}
+                        onTerminalAppearanceChange={setTerminalAppearance}
+                        dictationDevice={dictationDevice}
+                        onDictationDeviceChange={setDictationDevice}
+                        dictationCorrections={dictationCorrections}
+                        onDictationCorrectionsChange={setDictationCorrections}
+                        voiceComponents={voiceComponents}
+                        onRemoveVoiceComponents={removeVoiceComponents}
+                        onSectionChange={setSettingsSection}
+                        onGraphicsPreferenceChange={updateGraphicsPreference}
+                        notificationPreferences={notificationPreferences}
+                        onNotificationPreferencesChange={setNotificationPreferences}
+                        onPreviewAttentionSound={previewAttentionSound}
+                      />
+                    </Suspense>
+                  )}
+                </div>
+              </section>
             </section>
-          </section>
-        </main>
+          </main>
+        </div>
+        {installPrompt && (
+          <AgentInstallDialog
+            status={installPrompt.status}
+            action={installPrompt.then.type === "resume" ? "resume" : "launch"}
+            onInstall={() => void installAndContinue()}
+            onRecheck={() => void recheckInstallPrompt()}
+            onCancel={() => setInstallPrompt(null)}
+            onCopy={(text) => void copyText(text)}
+            onOpenDocs={(url) => void desktop.openExternalUrl(url)}
+          />
+        )}
+        {confirmRequest && (
+          <ConfirmDialog request={confirmRequest} onConfirm={() => closeConfirm(true)} onCancel={() => closeConfirm(false)} />
+        )}
+        {restoreProblem && (
+          <RestoreDialog
+            notice={restoreNotice(workspaceDisplayName(restoreProblem.workspace), restoreProblem.workspace.nativePath, restoreProblem.unrestored)}
+            busy={restoreRetrying}
+            onRetry={retryRestore}
+            onCancel={dismissRestoreProblem}
+            onForget={forgetUnrestoredAgents}
+          />
+        )}
+        {promptRequest && (
+          <PromptDialog request={promptRequest} onSubmit={(value) => closePrompt(value)} onCancel={() => closePrompt(null)} />
+        )}
+        {palette.open && (
+          <CommandPalette
+            open
+            commands={buildPaletteCommands()}
+            initialQuery={palette.query}
+            placeholder="Launch an agent, switch workspace, change theme…"
+            onClose={closePalette}
+            onPreviewReset={() => setPreviewTheme(null)}
+          />
+        )}
+        <ToastStack toasts={toasts.toasts} onDismiss={toasts.dismiss} />
       </div>
-      {installPrompt && (
-        <AgentInstallDialog
-          status={installPrompt.status}
-          action={installPrompt.then.type === "resume" ? "resume" : "launch"}
-          onInstall={() => void installAndContinue()}
-          onRecheck={() => void recheckInstallPrompt()}
-          onCancel={() => setInstallPrompt(null)}
-          onCopy={(text) => void copyText(text)}
-          onOpenDocs={(url) => void desktop.openExternalUrl(url)}
-        />
-      )}
-      {confirmRequest && (
-        <ConfirmDialog request={confirmRequest} onConfirm={() => closeConfirm(true)} onCancel={() => closeConfirm(false)} />
-      )}
-      {restoreProblem && (
-        <RestoreDialog
-          notice={restoreNotice(workspaceDisplayName(restoreProblem.workspace), restoreProblem.workspace.nativePath, restoreProblem.unrestored)}
-          busy={restoreRetrying}
-          onRetry={retryRestore}
-          onCancel={dismissRestoreProblem}
-          onForget={forgetUnrestoredAgents}
-        />
-      )}
-      {promptRequest && (
-        <PromptDialog request={promptRequest} onSubmit={(value) => closePrompt(value)} onCancel={() => closePrompt(null)} />
-      )}
-      {palette.open && (
-        <CommandPalette
-          open
-          commands={buildPaletteCommands()}
-          initialQuery={palette.query}
-          placeholder="Launch an agent, switch workspace, change theme…"
-          onClose={closePalette}
-          onPreviewReset={() => setPreviewTheme(null)}
-        />
-      )}
-      <ToastStack toasts={toasts.toasts} onDismiss={toasts.dismiss} />
-    </div>
+    </DictationProvider>
   );
 }
 

@@ -8,10 +8,6 @@ import ssl
 import sys
 from collections.abc import MutableMapping, Sequence
 
-import uvicorn
-
-from backend.app import app
-
 # Where distributions keep their trusted certificates. The bundled OpenSSL only
 # looks where the machine that built it does (Ubuntu's /usr/lib/ssl), so on
 # other systems it trusts nothing and every HTTPS request fails verification.
@@ -67,6 +63,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # The voice processes have their own options and must not load the HTTP server's dependencies.
+    if argv and argv[0] == "--voice-worker":
+        from backend.voice.worker import main as run_voice_worker
+
+        return run_voice_worker(argv[1:])
+    if argv and argv[0] == "--voice-install":
+        from backend.voice.install import main as run_voice_install
+
+        return run_voice_install(argv[1:])
     args = build_parser().parse_args(argv)
     ensure_ca_bundle()
     if args.mcp_server:
@@ -74,6 +80,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         run_mcp_server()
         return 0
+
+    # Imported here so the voice paths above load none of it, and nothing it prints can reach their stdout.
+    import uvicorn
+
+    from backend.app import app
 
     uvicorn.run(
         app,

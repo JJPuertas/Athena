@@ -59,6 +59,16 @@ import { getPreferences, setPreference } from "./preferences.js";
 import { showTerminalContextMenu, type TerminalContextMenuChoice } from "./terminal-context-menu.js";
 import { THEME_PREFERENCE_KEY, themeWindowBackground } from "./theme-window.js";
 import {
+  installVoiceComponents,
+  VoiceDownloads,
+  removeVoiceComponents,
+  voiceComponentsStatus,
+  voiceDirectory,
+  type VoiceComponentsStatus,
+} from "./voice-install.js";
+import { isRedactedIpcChannel, summarizeIpcArgs } from "./ipc-redaction.js";
+import { resolveVoiceLaunch, VoiceWorkerHost, type VoiceEvent } from "./voice-worker.js";
+import {
   acknowledgeEmbeddedTerminalOutput,
   attachEmbeddedTerminalStream,
   clearSavedEmbeddedTerminalRestores,
@@ -75,6 +85,7 @@ import {
   spawnEmbeddedTerminal,
   subscribeEmbeddedTerminalOutput,
   unsubscribeEmbeddedTerminalOutput,
+  submitDictation,
   writeEmbeddedTerminal,
   type EmbeddedTerminalKind,
   type EmbeddedTerminalRestoreResult,
@@ -130,6 +141,104 @@ async function guardAgentLaunchMemory(
   }
   console.warn(admission.message, publicLaunchAdmission(admission));
   return admission;
+}
+
+// Dictation. The channels that carry dictated text or corrections (start, audio, finish, cancel) are
+// registered with ipcMain.on, never through handle(), so they never reach the IPC breadcrumbs.
+let voiceHost: VoiceWorkerHost | null = null;
+let voiceRenderer: Electron.WebContents | null = null;
+const voiceInstallation = new VoiceDownloads();
+let voiceRemoving = false;
+const voiceRenderersWatched = new WeakSet<Electron.WebContents>();
+
+/** Quit: the voice process must not outlive the app. */
+export function disposeVoiceWorker(): void {
+  void voiceInstallation.cancel();
+  voiceHost?.dispose();
+  voiceHost = null;
+}
+
+function sendToVoiceRenderer(sender: Electron.WebContents | null, channel: string, payload: unknown): void {
+  if (sender && !sender.isDestroyed()) sender.send(channel, payload);
+}
+
+function parseVoiceCorrections(value: unknown): [string, string][] {
+  if (!Array.isArray(value)) return [];
+  const pairs: [string, string][] = [];
+  for (const pair of value) {
+    if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+      pairs.push([pair[0], pair[1]]);
+    }
+  }
+  return pairs;
+}
+
+function registerVoiceIpc(appRoot: string, handle: (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => void): void {
+  const host = (): VoiceWorkerHost => {
+    voiceHost ??= new VoiceWorkerHost({
+      launch: () => resolveVoiceLaunch(appRoot, voiceDirectory(), "worker"),
+      onEvent: (event: VoiceEvent) => sendToVoiceRenderer(voiceRenderer, "voice:event", event),
+    });
+    return voiceHost;
+  };
+  const status = (): VoiceComponentsStatus => voiceComponentsStatus(voiceDirectory());
+
+  // A renderer that reloads or closes cannot stop its dictation, so its session is cancelled for it.
+  const cancelWhenRendererGoes = (sender: Electron.WebContents): void => {
+    if (voiceRenderersWatched.has(sender)) return;
+    voiceRenderersWatched.add(sender);
+    const goneListener = (): void => {
+      if (voiceRenderer !== sender) return;
+      voiceHost?.cancelActive();
+      voiceRenderer = null;
+    };
+    sender.once("destroyed", goneListener);
+    sender.on("render-process-gone", goneListener);
+    sender.on("did-navigate", goneListener);
+  };
+
+  ipcMain.on("voice:start", (event, session: unknown, corrections: unknown) => {
+    if (typeof session !== "string" || !session) return;
+    voiceRenderer = event.sender;
+    cancelWhenRendererGoes(event.sender);
+    host().start(session, parseVoiceCorrections(corrections)); // refuses by itself while components are removed
+  });
+  ipcMain.on("voice:audio", (_event, session: unknown, pcm: unknown) => {
+    if (typeof session !== "string" || !voiceHost) return;
+    if (pcm instanceof ArrayBuffer) voiceHost.audio(session, new Uint8Array(pcm));
+    else if (ArrayBuffer.isView(pcm)) voiceHost.audio(session, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+  });
+  ipcMain.on("voice:finish", (_event, session: unknown) => {
+    if (typeof session === "string") voiceHost?.finish(session);
+  });
+  ipcMain.on("voice:cancel", (_event, session: unknown) => {
+    if (typeof session === "string") voiceHost?.cancel(session);
+  });
+
+  handle("voice:status", (): VoiceComponentsStatus => status());
+  handle("voice:install", async (event, attemptId: string) => {
+    if (!status().supported) throw new Error("Voice dictation is only available on Windows.");
+    if (voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    const sender = event.sender;
+    const id = await voiceInstallation.start(attemptId, () =>
+      installVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"), (progress) =>
+        sendToVoiceRenderer(sender, "voice:installProgress", { ...progress, attemptId })));
+    return { ...status(), attemptId: id };
+  });
+  handle("voice:cancelInstall", (_event, attemptId: string) => voiceInstallation.cancel(attemptId));
+  handle("voice:remove", async (): Promise<VoiceComponentsStatus> => {
+    if (voiceInstallation.busy || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    voiceRemoving = true;
+    host().refuseStarts("Voice components are being removed.");
+    try {
+      await removeVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"),
+        () => host().stopAndReport("Dictation stopped: the voice components were removed."));
+    } finally {
+      voiceRemoving = false;
+      host().refuseStarts(null);
+    }
+    return status();
+  });
 }
 
 function requestUiMemoryOverride(admission: LaunchAdmissionResult): Promise<boolean> {
@@ -275,6 +384,7 @@ export function registerIpcHandlers(appRoot: string): void {
   handle("clipboard:writeText", async (_event, value: unknown): Promise<void> => {
     if (typeof value === "string") await clipboard.writeText(value);
   });
+  registerVoiceIpc(appRoot, handle);
   handle("terminal:contextMenu", (event, value: unknown): Promise<TerminalContextMenuChoice> =>
     showTerminalContextMenu(BrowserWindow.fromWebContents(event.sender), value));
   handle("shell:openPath", async (_event, value: string): Promise<boolean> => {
@@ -397,6 +507,8 @@ export function registerIpcHandlers(appRoot: string): void {
   );
   handle("embeddedTerminal:write", (_event, id: string, data: string): Promise<EmbeddedTerminalSession> =>
     writeEmbeddedTerminal(id, data));
+  handle("embeddedTerminal:submitDictation", (_event, id: string, text: string): Promise<void> =>
+    submitDictation(id, text));
   handle("embeddedTerminal:rename", (_event, id: string, title: string): EmbeddedTerminalSession =>
     renameEmbeddedTerminal(id, title));
   handle("embeddedTerminal:setOrchestrator", (_event, id: string, enabled: boolean): Promise<EmbeddedTerminalSession> =>
@@ -466,10 +578,11 @@ const IPC_BREADCRUMB_CAPACITY = 64;
 const IPC_BREADCRUMB_FLUSH_DELAY_MS = 5_000;
 // Terminal input is user keystrokes (possibly secrets); record only its size.
 // What the user types, pastes or copies never reaches the breadcrumb file.
-const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboard:writeText", "shell:resolvePaths", "shell:revealPath"]);
+// Dictated text goes the same way (embeddedTerminal:submitDictation); the list lives in ipc-redaction.ts.
 // Per-keystroke, per-resize, list and polling channels. Everything else is
 // written through synchronously before its handler runs.
 const IPC_HOT_CHANNELS = new Set([
+  "voice:status",
   "embeddedTerminal:write",
   "embeddedTerminal:resize",
   "embeddedTerminal:list",
@@ -498,7 +611,7 @@ function recordIpcBreadcrumb(channel: string, args: unknown[]): IpcBreadcrumb {
     at: Date.now(),
     channel,
     phase: "start",
-    args: summarizeIpcArgs(args, IPC_REDACTED_STRING_CHANNELS.has(channel)),
+    args: summarizeIpcArgs(args, isRedactedIpcChannel(channel)),
     error: null,
   };
   if (ipcBreadcrumbs.length < IPC_BREADCRUMB_CAPACITY) {
@@ -582,19 +695,5 @@ function serializeIpcBreadcrumbs(reason: string): string {
     reason,
     // Oldest first; the last entry is the most recent IPC call.
     calls: ordered.map((entry) => ({ ...entry, at: new Date(entry.at).toISOString() })),
-  });
-}
-
-function summarizeIpcArgs(args: unknown[], redactStrings = false): unknown[] {
-  return args.map((arg) => {
-    if (typeof arg === "string") {
-      return redactStrings
-        ? { type: "string", length: arg.length }
-        : { type: "string", length: arg.length, preview: arg.slice(0, 80) };
-    }
-    if (typeof arg === "number" || typeof arg === "boolean" || arg == null) return arg;
-    if (Array.isArray(arg)) return { type: "array", length: arg.length };
-    if (typeof arg === "object") return { type: "object", keys: Object.keys(arg).slice(0, 20) };
-    return { type: typeof arg };
   });
 }

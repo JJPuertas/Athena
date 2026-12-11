@@ -261,6 +261,7 @@ type WorkspaceApi = {
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
+  submitDictation: (id: string, text: string) => Promise<void>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
   // Resolves with the updated session, which embedded-terminal:session also carries; rejects for a kind without the mode.
   setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
@@ -309,7 +310,32 @@ type WorkspaceApi = {
   minimizeWindow: () => Promise<void>;
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
+  voiceStatus: () => Promise<VoiceComponentsStatus>;
+  voiceInstall: (attemptId: string) => Promise<VoiceComponentsStatus & { attemptId: string }>;
+  voiceCancelInstall: (attemptId: string) => Promise<void>;
+  voiceRemove: () => Promise<VoiceComponentsStatus>;
+  onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress) => void) => () => void;
+  voiceStart: (session: string, corrections: [string, string][]) => void;
+  voiceAudio: (session: string, pcm: ArrayBuffer) => void;
+  voiceFinish: (session: string) => void;
+  voiceCancel: (session: string) => void;
+  onVoiceEvent: (callback: (event: VoiceEvent) => void) => () => void;
 };
+
+// Mirrors electron/voice-install.ts and electron/voice-worker.ts, which the renderer cannot import.
+export type VoiceComponentsStatus = {
+  supported: boolean;
+  installed: boolean;
+  bytes: number;
+  downloadBytes: number;
+  directory: string;
+};
+export type VoiceInstallProgress = { attemptId: string; done: number; total: number; file: string };
+export type VoiceEvent =
+  | { event: "status"; state: "loading" | "ready" | "stopped"; device?: "cuda" | "cpu" | "fake" }
+  | { event: "provisional" | "final"; session: string; text: string }
+  | { event: "finished"; session: string }
+  | { event: "error"; session: string | null; message: string };
 
 declare global {
   interface Window {
@@ -379,6 +405,9 @@ const browserFallback: WorkspaceApi = {
     return sessions;
   },
   async writeEmbeddedTerminal() { return this.spawnEmbeddedTerminal("/preview"); },
+  async submitDictation() {
+    throw new Error("Dictation needs the desktop app.");
+  },
   async renameEmbeddedTerminal(id: string, title: string) {
     return { ...(await this.spawnEmbeddedTerminal("/preview")), id, title };
   },
@@ -492,7 +521,22 @@ const browserFallback: WorkspaceApi = {
   async minimizeWindow() { return undefined; },
   async toggleMaximizeWindow() { return false; },
   async closeWindow() { return undefined; },
+  async voiceStatus() { return fallbackVoiceStatus(); },
+  async voiceInstall(attemptId) { return { ...fallbackVoiceStatus(), attemptId }; },
+  async voiceCancelInstall() { return undefined; },
+  async voiceRemove() { return fallbackVoiceStatus(); },
+  onVoiceInstallProgress() { return () => undefined; },
+  voiceStart() { return undefined; },
+  voiceAudio() { return undefined; },
+  voiceFinish() { return undefined; },
+  voiceCancel() { return undefined; },
+  onVoiceEvent() { return () => undefined; },
 };
+
+function fallbackVoiceStatus(): VoiceComponentsStatus {
+  // The downloadBytes literal mirrors voice-install.ts, which the renderer cannot import.
+  return { supported: false, installed: false, bytes: 0, downloadBytes: 3_643_998_598, directory: "" };
+}
 
 function fallbackBackendState(): BackendStatus {
   return {

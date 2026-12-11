@@ -8,6 +8,15 @@ import {
 import { parseThemePreference, type ThemePreference } from "./themes";
 import { parseProjectCatalog, serializeProjectCatalog, type ProjectEntry } from "./projects";
 import { workspaceKey } from "./workspace-utils";
+import {
+  dictationCorrectionsStorageKey,
+  dictationDeviceStorageKey,
+  parseDictationCorrections,
+  parseDictationDevice,
+  serializeDictationCorrections,
+} from "./voice/dictation-preferences";
+
+export { dictationCorrectionsStorageKey, dictationDeviceStorageKey, parseDictationCorrections };
 
 export type InterfaceMode = "terminal" | "chat";
 export type UiTheme = ThemePreference;
@@ -123,4 +132,32 @@ export function readNotificationPreferences(): NotificationPreferences {
 
 export function writeNotificationPreferences(preferences: NotificationPreferences): void {
   writeStorageValue(notificationsStorageKey, serializeNotificationPreferences(preferences));
+}
+
+// Settings › Dictation lives in this window's localStorage only, never in the Electron preferences: preferences:set
+// goes through the IPC breadcrumb file, which previews its arguments, and the corrections may hold words the user
+// says [C1]. The microphone id goes the same way.
+function writeLocalValue(key: string, value: string | null): void {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage failures: dictation then uses the system microphone and no corrections.
+  }
+}
+
+export function readDictationDevice(): string | null {
+  return parseDictationDevice(storedValue(dictationDeviceStorageKey));
+}
+
+export function writeDictationDevice(id: string | null): void {
+  writeLocalValue(dictationDeviceStorageKey, id || null);
+}
+
+export function readDictationCorrections(): [string, string][] {
+  return parseDictationCorrections(storedValue(dictationCorrectionsStorageKey));
+}
+
+export function writeDictationCorrections(list: [string, string][]): void {
+  writeLocalValue(dictationCorrectionsStorageKey, serializeDictationCorrections(list));
 }

@@ -47,6 +47,7 @@ import {
 } from "./control-events.js";
 import { getBackendState } from "./backend.js";
 import { getControlState } from "./control-server.js";
+import { dictationSubmitError, planDictationSubmit, runDictationWrites } from "./dictation-submit.js";
 import { terminalInputWritesForKind } from "./input-sequencing.js";
 import { isTerminalRestorePaused, readAthenaLaunchState } from "./launch-state.js";
 import {
@@ -1034,11 +1035,43 @@ function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 
 export async function writeEmbeddedTerminal(id: string, data: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminal(id);
+  notePaneInput(entry, id, data);
+  await ptyHost.write(id, data);
+  return { ...entry.session };
+}
+
+// What every input written to a pane records, typed or dictated.
+function notePaneInput(entry: ManagedTerminal, id: string, data: string): void {
   recordTerminalInputActivity(id);
   terminalAttention.noteInput(id, data);
   noteGeminiSubmit(entry, data);
-  await ptyHost.write(id, data);
-  return { ...entry.session };
+}
+
+// Sends dictated text to an agent pane as its own prompt. It goes straight to the pty: no agent message, no control
+// event and no log line carries it, and every error below leaves it out. Each write first checks that the agent is
+// not asking the user something, because the Enter that ends a prompt would answer it.
+export async function submitDictation(id: string, text: string): Promise<void> {
+  const entry = requireTerminal(id);
+  const title = entry.session.title;
+  const plan = planDictationSubmit({
+    kind: entry.session.kind,
+    status: entry.session.status,
+    awaitsUser: terminalAttention.holdsDictation(id),
+    text,
+    platform: process.platform,
+  });
+  if (!plan.ok) throw new Error(dictationSubmitError(plan.reason, title));
+  const outcome = await runDictationWrites(plan.writes, {
+    asking: () => terminalAttention.holdsDictation(id),
+    write: async (data) => {
+      // A pane that exited or was replaced during the delay gets nothing, and leaves no state behind.
+      if (terminals.get(id) !== entry || entry.session.status !== "running") throw new Error("gone");
+      notePaneInput(entry, id, data);
+      await ptyHost.write(id, data);
+    },
+    delay,
+  });
+  if (outcome !== "sent") throw new Error(dictationSubmitError(outcome, title));
 }
 
 const GEMINI_SUBMITS_KEPT = 16;

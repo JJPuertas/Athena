@@ -266,7 +266,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function resolveBackendParent(appRoot: string): string {
+export function resolveBackendParent(appRoot: string): string {
   const packagedBackendParent = path.dirname(appRoot);
   const packagedBackend = path.join(packagedBackendParent, "backend");
   if (appRoot.includes(".asar") && path.isAbsolute(packagedBackend)) {
@@ -300,7 +300,7 @@ function pythonBackendLaunch(python: string, port: number): BackendLaunch {
 }
 
 // PATH with npm's machine-wide global bin appended when it is missing, as the terminals get it (terminal-env.ts).
-function backendPathEnv(): Record<string, string> {
+export function backendPathEnv(): Record<string, string> {
   const key = pathKeyOf(process.env);
   const prefix = currentNpmGlobalPrefix();
   const current = process.env[key] ?? "";
@@ -309,7 +309,7 @@ function backendPathEnv(): Record<string, string> {
   return { [key]: fs.existsSync(bin) ? mergePathEntries(current, bin) : current };
 }
 
-function mergePythonPath(backendParent: string, existing: string | undefined): string {
+export function mergePythonPath(backendParent: string, existing: string | undefined): string {
   return existing ? `${backendParent}${path.delimiter}${existing}` : backendParent;
 }
 

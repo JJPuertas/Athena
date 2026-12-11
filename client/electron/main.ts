@@ -3,14 +3,15 @@ import isDev from "electron-is-dev";
 import { configureHostRuntime, hostStatePath } from "./host-runtime.js";
 import { APP_ID, applyAppProfile } from "./app-profile.js";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { fakeAudioSwitches, isAllowedMediaCheck, isAllowedMediaRequest } from "./media-permissions.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import { flushAgentMessages } from "./agent-messages.js";
 import { createClosedSessionsRecorder } from "./closed-sessions.js";
 import { installAttentionWindowHandlers } from "./attention-notifications.js";
-import { flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
+import { disposeVoiceWorker, flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
 import {
   confirmEmbeddedTerminalRestoreShutdown,
   hasPendingEmbeddedTerminalRestoreAttempts,
@@ -81,6 +82,7 @@ function resolveAppIcon(): NativeImage | null {
   return null;
 }
 
+const DEV_SERVER_URL = "http://127.0.0.1:5173/";
 const appIcon = resolveAppIcon();
 const singleInstanceLock = app.isPackaged ? app.requestSingleInstanceLock() : true;
 
@@ -238,8 +240,17 @@ async function createWindow(): Promise<void> {
   // Windows skips before-quit on logoff/shutdown/restart.
   mainWindow.on("session-end", () => persistStateForSessionEnd("session-end"));
 
+  // Only the microphone is restricted; every other permission is granted as it was before (null from the helpers).
+  const appUrl = inDev ? DEV_SERVER_URL : pathToFileURL(path.join(appRoot, "dist", "index.html")).href;
+  const windowSession = mainWindow.webContents.session;
+  windowSession.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(isAllowedMediaRequest(permission, details as { mediaTypes?: string[]; requestingUrl?: string; isMainFrame?: boolean }, appUrl) ?? true);
+  });
+  windowSession.setPermissionCheckHandler((_contents, permission, requestingOrigin, details) =>
+    isAllowedMediaCheck(permission, requestingOrigin, details as { mediaType?: string; requestingUrl?: string; isMainFrame?: boolean }, appUrl) ?? true);
+
   if (inDev) {
-    await mainWindow.loadURL("http://127.0.0.1:5173");
+    await mainWindow.loadURL(DEV_SERVER_URL);
   } else {
     await mainWindow.loadFile(path.join(appRoot, "dist", "index.html"));
   }
@@ -279,6 +290,11 @@ function installExternalLinkHandler(window: BrowserWindow): void {
 // quarantine expires, preventing the native crash loops that motivated the old
 // global flip.
 app.commandLine.appendSwitch("no-sandbox");
+// A recorded WAV as the microphone, for live tests (never skips the permission handler; see media-permissions.ts).
+for (const [name, value] of fakeAudioSwitches(process.env)) {
+  if (value === undefined) app.commandLine.appendSwitch(name);
+  else app.commandLine.appendSwitch(name, value);
+}
 const forceGpu = process.env.CONTEXT_WORKSPACE_ENABLE_GPU === "1";
 const graphicsPreference = parseGraphicsPreference(getPreferences()[GRAPHICS_PREFERENCE_KEY]);
 const graphicsDecision = chooseGraphicsMode({
@@ -433,6 +449,7 @@ app.on("before-quit", (event) => {
   if (shutdownStarted) return;
   shutdownStarted = true;
   recordClosedSessions();
+  disposeVoiceWorker();
   if (viteProc) {
     viteProc.kill();
     viteProc = null;

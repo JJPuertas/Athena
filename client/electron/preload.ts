@@ -8,6 +8,8 @@ import type { EmbeddedTerminalRestoreResult, EmbeddedTerminalSession, EmbeddedTe
 import type { AthenaLaunchState } from "./launch-state.js";
 import type { WorkspacePath } from "./platform.js";
 import type { TerminalAttentionEvent } from "./terminal-attention.js";
+import type { VoiceComponentsStatus, VoiceInstallProgress } from "./voice-install.js";
+import type { VoiceEvent } from "./voice-worker.js";
 
 export type PerformanceDiagnostics = {
   activeTerminals: number;
@@ -141,6 +143,7 @@ export type WorkspaceApi = {
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
+  submitDictation: (id: string, text: string) => Promise<void>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
   setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
   resizeEmbeddedTerminal: (id: string, cols: number, rows: number) => Promise<EmbeddedTerminalSession>;
@@ -183,6 +186,16 @@ export type WorkspaceApi = {
   minimizeWindow: () => Promise<void>;
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
+  voiceStatus: () => Promise<VoiceComponentsStatus>;
+  voiceInstall: (attemptId: string) => Promise<VoiceComponentsStatus & { attemptId: string }>;
+  voiceCancelInstall: (attemptId: string) => Promise<void>;
+  voiceRemove: () => Promise<VoiceComponentsStatus>;
+  onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress) => void) => () => void;
+  voiceStart: (session: string, corrections: [string, string][]) => void;
+  voiceAudio: (session: string, pcm: ArrayBuffer) => void;
+  voiceFinish: (session: string) => void;
+  voiceCancel: (session: string) => void;
+  onVoiceEvent: (callback: (event: VoiceEvent) => void) => () => void;
 };
 
 function createIpcSubscription<T>(channel: string, afterDispatch?: (payload: T) => void) {
@@ -289,6 +302,9 @@ const onAttentionActivate = createIpcSubscription<AttentionActivatePayload>("att
 const onWorkspaceOpen = createIpcSubscription<{ workspace: WorkspacePath; select: boolean }>("workspace:open");
 const onWorkspaceClose = createIpcSubscription<{ workspace: WorkspacePath }>("workspace:close");
 
+const onVoiceEvent = createIpcSubscription<VoiceEvent>("voice:event");
+const onVoiceInstallProgress = createIpcSubscription<VoiceInstallProgress>("voice:installProgress");
+
 const api: WorkspaceApi = {
   getBackendState: () => ipcRenderer.invoke("backend:getState"),
   checkBackendHealth: () => ipcRenderer.invoke("backend:checkHealth"),
@@ -309,6 +325,7 @@ const api: WorkspaceApi = {
   spawnEmbeddedTerminal: (workspace, options) => ipcRenderer.invoke("embeddedTerminal:spawn", workspace, options),
   spawnEmbeddedTerminals: (workspace, options) => ipcRenderer.invoke("embeddedTerminal:spawnBatch", workspace, options),
   writeEmbeddedTerminal: (id, data) => ipcRenderer.invoke("embeddedTerminal:write", id, data),
+  submitDictation: (id, text) => ipcRenderer.invoke("embeddedTerminal:submitDictation", id, text),
   renameEmbeddedTerminal: (id, title) => ipcRenderer.invoke("embeddedTerminal:rename", id, title),
   setEmbeddedTerminalOrchestrator: (id, enabled) => ipcRenderer.invoke("embeddedTerminal:setOrchestrator", id, enabled),
   resizeEmbeddedTerminal: (id, cols, rows) => ipcRenderer.invoke("embeddedTerminal:resize", id, cols, rows),
@@ -345,6 +362,16 @@ const api: WorkspaceApi = {
   minimizeWindow: () => ipcRenderer.invoke("window:minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window:toggleMaximize"),
   closeWindow: () => ipcRenderer.invoke("window:close"),
+  voiceStatus: () => ipcRenderer.invoke("voice:status"),
+  voiceInstall: (attemptId) => ipcRenderer.invoke("voice:install", attemptId),
+  voiceCancelInstall: (attemptId) => ipcRenderer.invoke("voice:cancelInstall", attemptId),
+  voiceRemove: () => ipcRenderer.invoke("voice:remove"),
+  onVoiceInstallProgress,
+  voiceStart: (session, corrections) => ipcRenderer.send("voice:start", session, corrections),
+  voiceAudio: (session, pcm) => ipcRenderer.send("voice:audio", session, pcm),
+  voiceFinish: (session) => ipcRenderer.send("voice:finish", session),
+  voiceCancel: (session) => ipcRenderer.send("voice:cancel", session),
+  onVoiceEvent,
 };
 
 contextBridge.exposeInMainWorld("contextWorkspace", api);

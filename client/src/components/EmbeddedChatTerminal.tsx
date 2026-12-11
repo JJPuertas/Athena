@@ -26,6 +26,11 @@ import { ChatTranscriptParser, SNAPSHOT_PARSE_CHARS, type ChatBlock } from "../c
 import { isNearScrollBottom } from "../embedded-scroll";
 import { nativeChatView, nextUnrecordedCheck, unrecordedPrompt, withTerminalTail } from "../native-chat";
 import { useNativeChat } from "../use-native-chat";
+import { errorText, submitGuarded } from "../voice/dictation-engine";
+import { appendDictated, isListening, type PaneDictation } from "../voice/dictation-state";
+import { useDictationActions, useDictationPane } from "../voice/DictationProvider";
+import { DictationStrip } from "./DictationStrip";
+import { COMPACT_PANE_HEIGHT, keyboardIsFree } from "./DictationTray";
 import { releaseLiveTerminal } from "./live-terminal";
 import "./chat.css";
 
@@ -42,6 +47,25 @@ const CHAT_OUTPUT_IDLE_FLUSH_MS = 32;
 const MAX_PENDING_OUTPUT_CHARS = SNAPSHOT_PARSE_CHARS;
 const EXIT_STREAM_RECOVERY_MS = 2_500;
 const EMPTY_BLOCKS: ChatBlock[] = [];
+// The main process's wording when a guarded submit fails without a reason of its own.
+const DICTATION_SEND_FAILED = "The text was not sent.";
+// How long a guarded send waits for the pane's last words. Far above the 3 s the voice process takes [C4], even on
+// the processor; only a process that stopped answering reaches it.
+const FINISH_WAIT_MS = 60_000;
+// The composer's height range (chat.css), and the lines it shows while the pane dictates into it.
+const COMPOSER_MIN_HEIGHT = 42;
+const COMPOSER_MAX_HEIGHT = 160;
+const DICTATION_COMPOSER_LINES = 3;
+
+// The chat drafts that hold dictated text, even corrected by hand (Ruling 3). Such a draft only goes out through
+// the guarded submit [C2]. In memory only, beside the drafts chat-mode.ts keeps, so a draft keeps its flag when the
+// chat view remounts (the terminal view and back, another room); a draft that empties is typed text again.
+const dictatedChatDrafts = new Set<string>();
+
+// A delivery can outlive the chat view (Terminal, project switch). Its lock and outcome belong to
+// the draft. Only the currently mounted view receives the completion, even if it is a different one.
+type ChatDelivery = { writing: boolean; complete?: (error: string | null) => void };
+const chatDeliveries = new Map<string, ChatDelivery>();
 
 function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -51,17 +75,44 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   const [prompt, setPromptState] = useState(() => chatDraftForSession(session.id));
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentRef = useRef<HTMLInputElement | null>(null);
-  const sendingRef = useRef(false);
   const flushRef = useRef<(() => void) | null>(null);
-  const [sending, setSending] = useState(false);
+  const [sending, setSending] = useState(() => chatDeliveries.has(session.id));
   const [sendError, setSendError] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const { snapshot, snapshotRef, snapshotChangedAt, historyError } = useNativeChat(session);
   function setPrompt(value: string) {
     saveChatDraft(session.id, value);
+    if (!value) dictatedChatDrafts.delete(session.id);
     setPromptState(value);
   }
+  // Dictation in the chat view: the pane's text moves into the composer, and the strip says what it is doing.
+  const paneDictation = useDictationPane(session.id);
+  const { mute, setDraft, hideTray, clear } = useDictationActions();
+  // A Send requested in the terminal view owns the entire draft, including finals still to come.
+  // If that delivery fails, the whole draft can then move into this composer for review.
+  const terminalDelivery = Boolean(paneDictation?.sendAfterFinish || paneDictation?.pendingSend || paneDictation?.sending);
+  const dictating = isListening(paneDictation) || paneDictation?.status === "finishing";
+  const paneDictationRef = useRef(paneDictation);
+  // The pane state whose text already moved into the composer, so a state is never moved twice.
+  const movedDictationRef = useRef<PaneDictation | undefined>(undefined);
+  // A guarded send waiting for the pane's last words; it gets the composer's text, or null if the pane failed.
+  const finishWaiterRef = useRef<((text: string | null) => void) | null>(null);
+  const completeSend = useCallback((error: string | null) => {
+    setPromptState(chatDraftForSession(session.id));
+    setSendError(error);
+    setSending(false);
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  }, [session.id]);
+  useLayoutEffect(() => {
+    const delivery = chatDeliveries.get(session.id);
+    if (delivery) delivery.complete = completeSend;
+    return () => {
+      const current = chatDeliveries.get(session.id);
+      if (current?.complete === completeSend) delete current.complete;
+    };
+  }, [session.id, completeSend]);
+  const caretRef = useRef<{ start: number; end: number; value: string } | null>(null);
   const [sentPrompts, setSentPrompts] = useState<SentPromptBlock[]>(() => promptHistoryForSession(session));
   const sentPromptsRef = useRef(sentPrompts);
   const titleRef = useRef(session.title);
@@ -93,12 +144,119 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
     return () => window.clearTimeout(timer);
   }, [nextTailCheck]);
 
+  // The composer fits its text, up to its cap and the room its chat view has. When the pane starts dictating it
+  // takes room for three lines at once (as the tray's box) if the pane has it, and then keeps its height and scrolls,
+  // so the form never moves under the words landing in it (Ruling 48); once it stops, it fits them again.
+  const dictationHeightTaken = useRef(false);
   useLayoutEffect(() => {
     const input = composerRef.current;
     if (!input) return;
+    if (dictating) {
+      if (dictationHeightTaken.current) return;
+      dictationHeightTaken.current = true;
+      const style = getComputedStyle(input);
+      const chrome = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+        + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+      const room = Math.min(COMPOSER_MAX_HEIGHT, DICTATION_COMPOSER_LINES * parseFloat(style.lineHeight) + chrome);
+      // A short pane has no room to give: the composer stays as it is, and the form still fits under the strip.
+      const paneElement = input.closest<HTMLElement>("[data-pane-id]");
+      const roomy = !paneElement || paneElement.getBoundingClientRect().height >= COMPACT_PANE_HEIGHT;
+      if (roomy && input.getBoundingClientRect().height < room) input.style.height = `${room}px`;
+      input.scrollTop = input.scrollHeight;
+      return;
+    }
+    dictationHeightTaken.current = false;
     input.style.height = "auto";
-    input.style.height = `${Math.min(160, Math.max(42, input.scrollHeight))}px`;
+    const wanted = Math.min(COMPOSER_MAX_HEIGHT, Math.max(COMPOSER_MIN_HEIGHT, input.scrollHeight));
+    input.style.height = `${Math.max(COMPOSER_MIN_HEIGHT, Math.min(wanted, composerRoom(input)))}px`;
+  }, [prompt, dictating, paneDictation?.status, paneDictation?.error, paneDictation?.voiceReady]);
+
+  // Dictated text is always added at the end. If the user was editing elsewhere in the composer, the caret stays
+  // where it was instead of jumping to the end; otherwise the composer scrolls to the newest words.
+  useLayoutEffect(() => {
+    const input = composerRef.current;
+    if (!input) return;
+    const before = caretRef.current;
+    if (before && before.value !== prompt && prompt.startsWith(before.value)) {
+      if (document.activeElement === input && before.end < before.value.length) input.setSelectionRange(before.start, before.end);
+      else input.scrollTop = input.scrollHeight;
+    }
+    caretRef.current = { start: input.selectionStart, end: input.selectionEnd, value: input.value };
   }, [prompt]);
+
+  const rememberCaret = () => {
+    const input = composerRef.current;
+    if (input) caretRef.current = { start: input.selectionStart, end: input.selectionEnd, value: input.value };
+  };
+
+  useLayoutEffect(() => {
+    paneDictationRef.current = paneDictation;
+  });
+
+  // Ruling 3: what the pane heard moves into the composer and leaves the pane, so a final never shows twice (in the
+  // composer and in the terminal view's tray). Each move is a functional update on the composer's current value,
+  // so two finals in a row never overwrite each other [C8]; the draft is saved as typed drafts are. Runs after every
+  // render, as a layout effect, so what it moves is always the pane's latest text.
+  useLayoutEffect(() => {
+    const pane = paneDictation;
+    if (!pane || movedDictationRef.current === pane) return;
+    // The tray is sending it (sent from the terminal view), or a guarded submit is out: it waits.
+    if (terminalDelivery || chatDeliveries.get(session.id)?.writing) return;
+    movedDictationRef.current = pane;
+    if (pane.draft !== "") {
+      const heard = pane.draft;
+      setPromptState((current) => {
+        const next = appendDictated(current, heard);
+        saveChatDraft(session.id, next);
+        return next;
+      });
+      dictatedChatDrafts.add(session.id);
+      setDraft(session.id, "");
+      return;
+    }
+    // Its words are all here now: an open, empty tray is not wanted in the terminal view.
+    if (pane.status === "muted" && pane.trayOpen && !pane.error && !pane.voiceReady) hideTray(session.id);
+  });
+
+  // A guarded send waits here: the pane has finished, and everything it heard is in the composer.
+  useLayoutEffect(() => {
+    const waiter = finishWaiterRef.current;
+    if (!waiter) return;
+    const pane = paneDictation;
+    if (pane && (isListening(pane) || pane.status === "finishing" || pane.draft !== "")) return;
+    finishWaiterRef.current = null;
+    waiter(pane?.status === "error" ? null : prompt);
+  });
+  // A chat view that goes while a send waits gives the send up; the text stays in the draft.
+  useEffect(() => () => {
+    finishWaiterRef.current?.(null);
+    finishWaiterRef.current = null;
+  }, []);
+
+  // A click on the mic, and a finished download, hand the keyboard to the composer, so Enter sends instead of
+  // pressing the mic again; unless the user took it elsewhere meanwhile.
+  const dictationStatus = paneDictation?.status ?? "muted";
+  const previousDictationStatus = useRef(dictationStatus);
+  useLayoutEffect(() => {
+    const before = previousDictationStatus.current;
+    previousDictationStatus.current = dictationStatus;
+    const active = (status: string) => status === "loading" || status === "listening";
+    const started = active(dictationStatus) && !active(before);
+    const downloaded = before === "downloading" && dictationStatus === "muted";
+    if (!started && !downloaded) return;
+    const input = composerRef.current;
+    if (!input || input.disabled) return;
+    const focused = document.activeElement;
+    const onOwnMic = focused instanceof HTMLElement && focused.classList.contains("dictationButton")
+      && Boolean(input.closest("[data-pane-id]")?.contains(focused));
+    if (!keyboardIsFree() && !onOwnMic) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }, [dictationStatus]);
+
+  function returnKeyboardToComposer() {
+    composerRef.current?.focus();
+  }
 
   // Rebuild the visible blocks from the parser; re-render only when they changed
   // (the parser returns the same array instance when nothing visible changed).
@@ -308,29 +466,92 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [visibleSignature]);
 
+  // The dictation strip opening above the form shortens the conversation: if it was following the newest output,
+  // it still shows it.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return undefined;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // A draft that holds dictated text, or a pane still dictating into it, takes the guarded path [C2]: the pane
+  // finishes first and its last words land in the composer, then the text goes out through desktop.submitDictation,
+  // never writePromptSequence. Typed text alone keeps the usual path. Either way the send always ends unlocked, with
+  // the text sent and recorded, or kept in the composer with the reason shown.
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmed = prompt.trim();
-    if (!trimmed || session.status !== "running" || sendingRef.current) return;
-    sendingRef.current = true;
+    if (session.status !== "running" || terminalDelivery || chatDeliveries.has(session.id)) return;
+    const waitsForDictation = dictatedChatDrafts.has(session.id) || dictating;
+    if (!waitsForDictation && !prompt.trim()) return;
+    const delivery: ChatDelivery = { writing: false, complete: completeSend };
+    chatDeliveries.set(session.id, delivery);
+    let failure: string | null = null;
     setSending(true);
     setSendError(null);
-    // Pending terminal output belongs to the preceding turn, not this prompt.
-    flushRef.current?.();
-    const marker = parserRef.current?.position ?? 0;
-    const nativeAfter = snapshotRef.current?.messages.at(-1)?.id;
-    stickToBottomRef.current = true;
+    // Until the pane has finished, a failure is a dictation failure.
+    let guarded = waitsForDictation;
     try {
-      await writePromptToSession(session, trimmed);
+      const text = waitsForDictation ? await finishDictation() : prompt;
+      // The pane failed while finishing: its error shows in the strip, and the text stays here.
+      if (text === null) return;
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      // Nothing was heard after all when the pane was only listening: typed text, the usual path.
+      guarded = dictatedChatDrafts.has(session.id);
+      // Pending terminal output belongs to the preceding turn, not this prompt.
+      flushRef.current?.();
+      const marker = parserRef.current?.position ?? 0;
+      const nativeAfter = snapshotRef.current?.messages.at(-1)?.id;
+      stickToBottomRef.current = true;
+      delivery.writing = true;
+      if (guarded) {
+        await submitGuarded(desktop, session.id, trimmed);
+      } else {
+        await writePromptToSession(session, trimmed);
+      }
       setSentPrompts(recordChatPromptForSession(session.id, trimmed, marker, nativeAfter));
-      setPrompt("");
+      saveChatDraft(session.id, "");
+      dictatedChatDrafts.delete(session.id);
+      if (guarded) dismissDictationError();
     } catch (error) {
-      setSendError(`Message could not be sent: ${error instanceof Error ? error.message : String(error)}. Your draft is saved. Open the terminal to check whether any text reached the agent before retrying.`);
+      failure = guarded
+        ? errorText(error) || DICTATION_SEND_FAILED
+        : `Message could not be sent: ${error instanceof Error ? error.message : String(error)}. Your draft is saved. Open the terminal to check whether any text reached the agent before retrying.`;
     } finally {
-      sendingRef.current = false;
-      setSending(false);
-      window.setTimeout(() => composerRef.current?.focus(), 0);
+      chatDeliveries.delete(session.id);
+      delivery.complete?.(failure);
     }
+  }
+
+  // Stops a pane that is still listening and resolves once its last words are in the composer, with the composer's
+  // text; with null if the pane failed instead. A pane that is not dictating resolves at once. A voice process that
+  // never answers does not hold the composer: past FINISH_WAIT_MS the send is given up, the text kept.
+  function finishDictation(): Promise<string | null> {
+    const pane = paneDictationRef.current;
+    if (!pane || !(isListening(pane) || pane.status === "finishing")) return Promise.resolve(prompt);
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (finishWaiterRef.current !== settle) return;
+        finishWaiterRef.current = null;
+        reject(new Error(DICTATION_SEND_FAILED));
+      }, FINISH_WAIT_MS);
+      const settle = (text: string | null) => {
+        window.clearTimeout(timer);
+        resolve(text);
+      };
+      finishWaiterRef.current = settle;
+      if (isListening(pane)) mute(session.id, "user");
+    });
+  }
+
+  // A pane error left from earlier (shown in the strip) is over once what the pane kept has been sent.
+  function dismissDictationError() {
+    const pane = paneDictationRef.current;
+    if (pane?.error && (pane.status === "error" || pane.status === "muted") && pane.draft === "" && !pane.sending) clear(session.id);
   }
 
   useEffect(() => {
@@ -384,6 +605,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
 
   async function attachImages(images: File[]) {
     const paths = await desktop.getDroppedFilePaths(images).catch(() => []);
+    if (chatDeliveries.has(session.id)) return;
     const pasted = paths.filter(Boolean).map(quoteTerminalPath).join(" ");
     if (!pasted) { setSendError("Could not attach the image. Try dragging it from your file manager."); return; }
     const current = chatDraftForSession(session.id);
@@ -418,6 +640,8 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
           </div>
         )}
       </div>
+      {/* Between the conversation and the form, so opening it never moves the form. */}
+      <DictationStrip session={session} onReturnKeyboard={returnKeyboardToComposer} />
       <form className="embeddedChatComposer" onSubmit={submitPrompt}>
         {(sendError || streamError || historyError || session.error) && <div className="chatError" role="alert">
           <span>{sendError || streamError || historyError || session.error}</span>
@@ -433,12 +657,13 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
           aria-label={`Message ${session.title}`}
           value={prompt}
           onChange={(event) => setPrompt(event.target.value)}
+          onSelect={rememberCaret}
           onKeyDown={handleComposerKeyDown}
           placeholder={session.status === "running" ? `Message ${session.title}` : "Session is not running"}
           disabled={session.status !== "running" || sending}
           rows={1}
         />
-        <button type="submit" disabled={session.status !== "running" || sending || prompt.trim().length === 0} title="Send message" aria-label="Send message">
+        <button type="submit" disabled={session.status !== "running" || terminalDelivery || sending || (prompt.trim().length === 0 && !dictating)} title="Send message" aria-label="Send message">
           <Send size={14} />
         </button>
         <small className="chatComposerHint">Enter to send · Shift+Enter for a new line</small>
@@ -500,6 +725,19 @@ async function writePromptToSession(session: EmbeddedTerminalSession, prompt: st
     delay,
     rendererPlatform(),
   );
+}
+
+// The most the composer can take in its chat view: everything but the conversation (the status bar, the dictation
+// strip and the rest of the form) at its own height, so in a short pane the conversation gives way, never the form.
+function composerRoom(input: HTMLTextAreaElement): number {
+  const view = input.closest<HTMLElement>(".embeddedChatTerminal");
+  const form = input.form;
+  if (!view || !form) return Infinity;
+  let others = form.getBoundingClientRect().height - input.getBoundingClientRect().height;
+  for (const child of Array.from(view.children)) {
+    if (child !== form && !child.classList.contains("embeddedChatTranscript")) others += child.getBoundingClientRect().height;
+  }
+  return view.clientHeight - others;
 }
 
 function delay(ms: number): Promise<void> {

@@ -1,3 +1,4 @@
 -r requirements.txt
 -r ../mcp_server/requirements.txt
+-r requirements-voice.txt
 pyinstaller==6.21.0

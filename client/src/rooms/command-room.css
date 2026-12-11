@@ -153,7 +153,9 @@
   padding: 4px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-auto-rows: minmax(0, 1fr);
+  /* A row is never shorter than a pane may be (MIN_TERMINAL_PANE_HEIGHT, .slotPane): a crowded stage scrolls instead
+     of letting each pane's foot, and the dictation tray's Send, slide under the pane below. */
+  grid-auto-rows: minmax(205px, 1fr);
   align-content: stretch;
   gap: 4px;
   overflow: auto;
@@ -367,6 +369,356 @@
 }
 @container commandRoom (max-width: 620px) {
   .paneMeta { display: none; }
+}
+
+/* ── DICTATION ────────────────────────────────────────────────────────────── */
+/* The mic: a 26px button in the row of icon buttons, just left of the Orchestrator switch. Muted, it is crossed out
+   and grey like its neighbours; listening, it fills with --danger and wears a halo, like the running dot. A dot in
+   its corner says the pane holds dictated text in a tray that is not showing. */
+.dictationButton {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color var(--dur-1) ease, color var(--dur-1) ease, border-color var(--dur-1) ease;
+}
+.dictationButton:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.dictationButton:active:not(:disabled) { background: var(--pressed); }
+.dictationButton[data-invite="true"] { border-color: var(--accent-line); color: var(--accent); }
+.dictationButton[aria-pressed="true"] {
+  --ring-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  border-color: transparent;
+  background: var(--danger);
+  color: var(--surface-1);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+  animation: athenaRing 1.8s ease-out infinite;
+}
+.dictationButton[aria-pressed="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 86%, var(--text));
+  color: var(--surface-1);
+}
+.dictationButton[data-draft="true"]::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--surface-2);
+}
+
+/* The tray: fixed at the foot of the pane, under the terminal, which shrinks while it is open and is never
+   covered. Header, notices, the text, the grey words still being heard, then the hint and the two actions.
+   Ruling 48: at most half the pane (the max-height comes from the pane's height). Header and footer always show;
+   the body gives way, the text box first. */
+.dictationTray {
+  flex: 0 0 auto;
+  min-height: 0;
+  padding: 7px 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.dictationTray[data-status="listening"] { border-top-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+/* A short pane: tighter spacing, the status in the footer and one line for the grey words. */
+.dictationTray[data-compact="true"] { padding: 5px 8px 8px; gap: 4px; }
+/* The notices (download, error, ready) give way to the cap after the text box, scrolling inside. */
+.dictationNotices {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  overflow-y: auto;
+}
+.dictationNotices > * { flex: 0 0 auto; }
+/* Keep both actions within the half-pane cap, even with a long install path or an existing draft. */
+.dictationTray .dictationNotices > .dictationNotice {
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.dictationTray .dictationNotice p { overflow-y: auto; }
+.dictationTray[data-compact="true"] .dictationNotice { padding: 4px 7px; gap: 4px; }
+.dictationTray[data-compact="true"]:has(.dictationError, .dictationReady) { padding-block: 3px; gap: 2px; }
+.dictationTray[data-compact="true"] :is(.dictationError, .dictationReady) { padding: 3px 6px; }
+.dictationHeader {
+  flex: 0 0 auto;
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.dictationStatus {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--weight-strong);
+  white-space: nowrap;
+}
+.dictationStatus > svg { flex: 0 0 auto; }
+.dictationTray[data-status="listening"] .dictationStatus { color: var(--text); }
+.dictationLiveDot {
+  --ring-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  margin: 0 1px 0 3px;
+  border-radius: var(--radius-pill);
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+  animation: athenaRing 1.8s ease-out infinite;
+}
+.dictationElapsed {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+}
+/* Bars that only scale (from the level, every frame), so the header never changes height. */
+.dictationMeter {
+  height: 12px;
+  margin-left: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.dictationMeter i {
+  width: 3px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--danger);
+  transform: scaleY(.18);
+}
+.dictationBadge {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 7px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--fs-2xs);
+  font-weight: var(--weight-strong);
+  white-space: nowrap;
+}
+.dictationNotice {
+  padding: 8px 10px;
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+.dictationNotice p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.dictationNotice code {
+  color: var(--text);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.dictationNoticeActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.dictationProgress {
+  flex: 1 1 auto;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--surface-sunken);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.dictationProgress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width var(--dur-3) var(--ease);
+}
+.dictationError {
+  padding: 6px 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface-1));
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+.dictationError > svg { flex: 0 0 auto; margin-top: 2px; color: var(--danger); }
+.dictationError > span { min-width: 0; overflow-wrap: anywhere; }
+/* After the download: one line that says what to do next, in the accent the mic's ring wears. */
+.dictationReady {
+  margin: 0;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+.dictationReady > svg { flex: 0 0 auto; color: var(--accent); }
+/* Sized by the tray (DictationTray.tsx): three to six lines with its text, the height it had while the pane
+   dictates (Ruling 48). Under the half-pane cap it gives way down to one line, and scrolls. */
+.dictationDraft {
+  flex: 0 1000 auto;
+  width: 100%;
+  min-height: calc(1lh + 14px);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  outline: 0;
+  background: var(--surface-sunken);
+  color: var(--text);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  overflow-y: auto;
+  resize: none;
+  transition: border-color var(--dur-1) ease, box-shadow var(--dur-1) ease, color var(--dur-1) ease;
+}
+.dictationDraft:focus { border-color: var(--accent-line); box-shadow: var(--focus-ring); }
+.dictationDraft[readonly] { color: var(--text-muted); }
+/* What is being heard, grey and italic, until the final text replaces it. Two lines are kept for it while the pane
+   dictates (one in a short pane), so nothing moves when it changes (Ruling 48); longer text gives up its start
+   (DictationTray.tsx). The UI font has no italic face, so this one line may slant it. */
+.dictationProvisional {
+  flex: 0 0 auto;
+  height: 2lh;
+  margin: -1px 2px 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  font-style: italic;
+  font-synthesis: style;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.dictationTray[data-compact="true"] .dictationProvisional { height: 1lh; }
+.dictationFooter {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.dictationFooterStatus {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  overflow: hidden;
+}
+.dictationHint {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dictationHint kbd {
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+}
+.dictationActions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.dictationActions .primaryButton span { opacity: .7; }
+
+/* The chat view's strip: the tray's header and blocks between the conversation and the composer, which takes the
+   dictated text instead of a tray (Ruling 3). The same surface, border and spacing as the tray. While the pane
+   dictates nothing in it changes height (the status changes in place, the meter only scales, the grey words keep
+   their lines), so the composer below never moves; the conversation above gives it its room. */
+.dictationStrip {
+  container: dictationStrip / inline-size;
+  min-height: 0;
+  padding: 7px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+/* Its row may give way, never the form's: in a pane too short for both, the notices scroll inside the strip. */
+.embeddedChatTerminal:has(> .dictationStrip) { grid-template-rows: auto minmax(0, 1fr) minmax(0, auto) auto; }
+.dictationStrip[data-status="listening"] { border-top-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.dictationStrip[data-status="listening"] .dictationStatus { color: var(--text); }
+/* A short pane: one row, the grey words beside the status on a single line. The conversation keeps what little room
+   is left; its "get started" hint, cut to a sliver there, is left out. */
+.dictationStrip[data-compact="true"] { padding: 5px 10px 6px; gap: 4px; }
+.embeddedChatTerminal:has(> .dictationStrip[data-compact="true"]) .chatEmptyState { visibility: hidden; }
+.dictationStrip[data-compact="true"] .dictationHeader { justify-content: flex-start; }
+.dictationStrip[data-compact="true"] .dictationHeader .dictationProvisional {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 1lh;
+  margin: 0;
+}
+/* The status keeps its room; the hint on the right gives way first, and goes in a short or narrow pane. */
+.dictationStrip .dictationStatus { flex: 0 0 auto; }
+.dictationStripAside {
+  min-width: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+.dictationStripAside .dictationHint { flex: 0 1 auto; }
+.dictationStrip[data-compact="true"] .dictationHint { display: none; }
+@container dictationStrip (max-width: 380px) {
+  .dictationStripAside .dictationHint { display: none; }
 }
 
 .terminalPaneResizeHandle {
