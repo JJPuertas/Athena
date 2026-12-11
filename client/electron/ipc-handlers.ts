@@ -59,6 +59,14 @@ import { getPreferences, setPreference } from "./preferences.js";
 import { showTerminalContextMenu, type TerminalContextMenuChoice } from "./terminal-context-menu.js";
 import { THEME_PREFERENCE_KEY, themeWindowBackground } from "./theme-window.js";
 import {
+  installVoiceComponents,
+  removeVoiceComponents,
+  voiceComponentsStatus,
+  voiceDirectory,
+  type VoiceComponentsStatus,
+} from "./voice-install.js";
+import { resolveVoiceLaunch, VoiceWorkerHost, type VoiceEvent } from "./voice-worker.js";
+import {
   acknowledgeEmbeddedTerminalOutput,
   attachEmbeddedTerminalStream,
   clearSavedEmbeddedTerminalRestores,
@@ -130,6 +138,91 @@ async function guardAgentLaunchMemory(
   }
   console.warn(admission.message, publicLaunchAdmission(admission));
   return admission;
+}
+
+// Dictation. The channels that carry dictated text or corrections (start, audio, finish, cancel) are
+// registered with ipcMain.on, never through handle(), so they never reach the IPC breadcrumbs.
+let voiceHost: VoiceWorkerHost | null = null;
+let voiceRenderer: Electron.WebContents | null = null;
+let voiceInstallation: { cancel(): void } | null = null;
+let voiceRemoving = false;
+
+/** Quit: the voice process must not outlive the app. */
+export function disposeVoiceWorker(): void {
+  voiceHost?.dispose();
+  voiceHost = null;
+}
+
+function sendToVoiceRenderer(sender: Electron.WebContents | null, channel: string, payload: unknown): void {
+  if (sender && !sender.isDestroyed()) sender.send(channel, payload);
+}
+
+function parseVoiceCorrections(value: unknown): [string, string][] {
+  if (!Array.isArray(value)) return [];
+  const pairs: [string, string][] = [];
+  for (const pair of value) {
+    if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+      pairs.push([pair[0], pair[1]]);
+    }
+  }
+  return pairs;
+}
+
+function registerVoiceIpc(appRoot: string, handle: (channel: string, listener: Parameters<typeof ipcMain.handle>[1]) => void): void {
+  const host = (): VoiceWorkerHost => {
+    voiceHost ??= new VoiceWorkerHost({
+      launch: () => resolveVoiceLaunch(appRoot, voiceDirectory(), "worker"),
+      onEvent: (event: VoiceEvent) => sendToVoiceRenderer(voiceRenderer, "voice:event", event),
+    });
+    return voiceHost;
+  };
+  const status = (): VoiceComponentsStatus => voiceComponentsStatus(voiceDirectory());
+
+  ipcMain.on("voice:start", (event, session: unknown, corrections: unknown) => {
+    if (typeof session !== "string" || !session) return;
+    voiceRenderer = event.sender;
+    host().start(session, parseVoiceCorrections(corrections));
+  });
+  ipcMain.on("voice:audio", (_event, session: unknown, pcm: unknown) => {
+    if (typeof session !== "string" || !voiceHost) return;
+    if (pcm instanceof ArrayBuffer) voiceHost.audio(session, new Uint8Array(pcm));
+    else if (ArrayBuffer.isView(pcm)) voiceHost.audio(session, new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+  });
+  ipcMain.on("voice:finish", (_event, session: unknown) => {
+    if (typeof session === "string") voiceHost?.finish(session);
+  });
+  ipcMain.on("voice:cancel", (_event, session: unknown) => {
+    if (typeof session === "string") voiceHost?.cancel(session);
+  });
+
+  handle("voice:status", (): VoiceComponentsStatus => status());
+  handle("voice:install", async (event): Promise<VoiceComponentsStatus> => {
+    if (!status().supported) throw new Error("Voice dictation is only available on Windows.");
+    if (voiceInstallation || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    const sender = event.sender;
+    const installation = installVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"), (progress) =>
+      sendToVoiceRenderer(sender, "voice:installProgress", progress));
+    voiceInstallation = installation;
+    try {
+      await installation.done;
+    } finally {
+      voiceInstallation = null;
+    }
+    return status();
+  });
+  handle("voice:cancelInstall", (): void => {
+    voiceInstallation?.cancel();
+  });
+  handle("voice:remove", async (): Promise<VoiceComponentsStatus> => {
+    if (voiceInstallation || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    voiceRemoving = true;
+    try {
+      await removeVoiceComponents(voiceDirectory(), () => (voiceHost ? voiceHost.stop() : Promise.resolve()));
+    } finally {
+      voiceRemoving = false;
+    }
+    return status();
+  });
 }
 
 function requestUiMemoryOverride(admission: LaunchAdmissionResult): Promise<boolean> {
@@ -275,6 +368,7 @@ export function registerIpcHandlers(appRoot: string): void {
   handle("clipboard:writeText", async (_event, value: unknown): Promise<void> => {
     if (typeof value === "string") await clipboard.writeText(value);
   });
+  registerVoiceIpc(appRoot, handle);
   handle("terminal:contextMenu", (event, value: unknown): Promise<TerminalContextMenuChoice> =>
     showTerminalContextMenu(BrowserWindow.fromWebContents(event.sender), value));
   handle("shell:openPath", async (_event, value: string): Promise<boolean> => {

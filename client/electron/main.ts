@@ -10,7 +10,7 @@ import os from "node:os";
 import { flushAgentMessages } from "./agent-messages.js";
 import { createClosedSessionsRecorder } from "./closed-sessions.js";
 import { installAttentionWindowHandlers } from "./attention-notifications.js";
-import { flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
+import { disposeVoiceWorker, flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
 import {
   confirmEmbeddedTerminalRestoreShutdown,
   hasPendingEmbeddedTerminalRestoreAttempts,
@@ -433,6 +433,7 @@ app.on("before-quit", (event) => {
   if (shutdownStarted) return;
   shutdownStarted = true;
   recordClosedSessions();
+  disposeVoiceWorker();
   if (viteProc) {
     viteProc.kill();
     viteProc = null;

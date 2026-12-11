@@ -8,6 +8,8 @@ import type { EmbeddedTerminalRestoreResult, EmbeddedTerminalSession, EmbeddedTe
 import type { AthenaLaunchState } from "./launch-state.js";
 import type { WorkspacePath } from "./platform.js";
 import type { TerminalAttentionEvent } from "./terminal-attention.js";
+import type { VoiceComponentsStatus, VoiceInstallProgress } from "./voice-install.js";
+import type { VoiceEvent } from "./voice-worker.js";
 
 export type PerformanceDiagnostics = {
   activeTerminals: number;
@@ -183,6 +185,16 @@ export type WorkspaceApi = {
   minimizeWindow: () => Promise<void>;
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
+  voiceStatus: () => Promise<VoiceComponentsStatus>;
+  voiceInstall: () => Promise<VoiceComponentsStatus>;
+  voiceCancelInstall: () => Promise<void>;
+  voiceRemove: () => Promise<VoiceComponentsStatus>;
+  onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress) => void) => () => void;
+  voiceStart: (session: string, corrections: [string, string][]) => void;
+  voiceAudio: (session: string, pcm: ArrayBuffer) => void;
+  voiceFinish: (session: string) => void;
+  voiceCancel: (session: string) => void;
+  onVoiceEvent: (callback: (event: VoiceEvent) => void) => () => void;
 };
 
 function createIpcSubscription<T>(channel: string, afterDispatch?: (payload: T) => void) {
@@ -289,6 +301,12 @@ const onAttentionActivate = createIpcSubscription<AttentionActivatePayload>("att
 const onWorkspaceOpen = createIpcSubscription<{ workspace: WorkspacePath; select: boolean }>("workspace:open");
 const onWorkspaceClose = createIpcSubscription<{ workspace: WorkspacePath }>("workspace:close");
 
+function subscribeToChannel<T>(channel: string, callback: (payload: T) => void): () => void {
+  const listener = (_event: Electron.IpcRendererEvent, payload: T) => callback(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
 const api: WorkspaceApi = {
   getBackendState: () => ipcRenderer.invoke("backend:getState"),
   checkBackendHealth: () => ipcRenderer.invoke("backend:checkHealth"),
@@ -345,6 +363,16 @@ const api: WorkspaceApi = {
   minimizeWindow: () => ipcRenderer.invoke("window:minimize"),
   toggleMaximizeWindow: () => ipcRenderer.invoke("window:toggleMaximize"),
   closeWindow: () => ipcRenderer.invoke("window:close"),
+  voiceStatus: () => ipcRenderer.invoke("voice:status"),
+  voiceInstall: () => ipcRenderer.invoke("voice:install"),
+  voiceCancelInstall: () => ipcRenderer.invoke("voice:cancelInstall"),
+  voiceRemove: () => ipcRenderer.invoke("voice:remove"),
+  onVoiceInstallProgress: (callback) => subscribeToChannel("voice:installProgress", callback),
+  voiceStart: (session, corrections) => ipcRenderer.send("voice:start", session, corrections),
+  voiceAudio: (session, pcm) => ipcRenderer.send("voice:audio", session, pcm),
+  voiceFinish: (session) => ipcRenderer.send("voice:finish", session),
+  voiceCancel: (session) => ipcRenderer.send("voice:cancel", session),
+  onVoiceEvent: (callback) => subscribeToChannel("voice:event", callback),
 };
 
 contextBridge.exposeInMainWorld("contextWorkspace", api);
