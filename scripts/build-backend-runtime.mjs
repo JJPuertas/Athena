@@ -63,6 +63,9 @@ try {
       "uvicorn",
       "--collect-submodules",
       "backend",
+      ...(process.platform === "win32"
+        ? ["--collect-data", "faster_whisper", "--collect-binaries", "ctranslate2"]
+        : []),
       entryPoint,
     ],
     { cwd: repositoryRoot, stdio: "inherit", windowsHide: true },

@@ -1,6 +1,8 @@
 import childProcess from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -145,6 +147,137 @@ async function smokeMcpServer() {
   }
 }
 
+// Spawns the dictation worker with Node's default pipes, as the desktop app does, and collects its JSON lines.
+function spawnVoiceWorker(extraArguments, voiceDirectory) {
+  const worker = childProcess.spawn(
+    executable,
+    ["--voice-worker", "--voice-dir", voiceDirectory, ...extraArguments],
+    { cwd: repositoryRoot, env: isolatedRuntimeEnvironment(), windowsHide: true },
+  );
+  const state = { events: [], waiters: [], exited: null, stderr: "" };
+  const notify = () => state.waiters.splice(0).forEach((resolve) => resolve());
+  let pending = "";
+  worker.stdout.setEncoding("utf8");
+  worker.stdout.on("data", (chunk) => {
+    pending += chunk;
+    let newline;
+    while ((newline = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, newline).trim();
+      pending = pending.slice(newline + 1);
+      if (!line) continue;
+      try {
+        state.events.push(JSON.parse(line));
+      } catch {
+        state.events.push({ event: "unparsable" });
+      }
+    }
+    notify();
+  });
+  worker.stderr.resume(); // the worker's stderr can carry library noise; it is discarded
+  worker.once("error", (error) => {
+    state.exited = { error };
+    notify();
+  });
+  worker.once("exit", (code, signal) => {
+    state.exited = { code, signal };
+    notify();
+  });
+  // Resolves with the first event the predicate accepts, or rejects on exit or timeout.
+  state.waitFor = (label, predicate, timeoutMs) =>
+    new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error(`Voice worker: timed out waiting for ${label}.`)), timeoutMs);
+      const check = () => {
+        const found = state.events.find(predicate);
+        const failure = state.events.find((event) => event.event === "error");
+        if (found) {
+          clearTimeout(deadline);
+          resolve(found);
+        } else if (failure) {
+          clearTimeout(deadline);
+          reject(new Error(`Voice worker reported an error while waiting for ${label}: ${failure.message}`));
+        } else if (state.exited) {
+          clearTimeout(deadline);
+          reject(new Error(`Voice worker exited while waiting for ${label}: ${JSON.stringify(state.exited)}`));
+        } else {
+          state.waiters.push(check);
+        }
+      };
+      check();
+    });
+  return { worker, state };
+}
+
+function voiceFrame(kind, data) {
+  const header = Buffer.alloc(5);
+  header.writeUInt8(kind, 0);
+  header.writeUInt32LE(data.length, 1);
+  return Buffer.concat([header, data]);
+}
+
+function readPcm16Wav(file) {
+  const bytes = fs.readFileSync(file);
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const id = bytes.toString("ascii", offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    if (id === "data") return bytes.subarray(offset + 8, offset + 8 + size);
+    offset += 8 + size + (size % 2);
+  }
+  throw new Error("The voice fixture has no data chunk.");
+}
+
+async function smokeVoiceWorker() {
+  const voiceDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "athena-voice-smoke-"));
+  try {
+    const { worker, state } = spawnVoiceWorker(["--self-check"], voiceDirectory);
+    try {
+      const check = await state.waitFor("the self-check", (event) => event.event === "selfcheck", 60_000);
+      if (check.ok !== true || check.vad_asset !== true) {
+        throw new Error(`Bundled voice worker self-check failed: ${JSON.stringify(check)}`);
+      }
+      console.log(`Bundled voice worker self-check passed (faster-whisper ${check.faster_whisper}).`);
+    } finally {
+      await stopChild(worker);
+    }
+
+    const modelDirectory = process.env.ATHENA_VOICE_MODEL_DIR?.trim();
+    if (!modelDirectory) {
+      console.log("Voice session check skipped: ATHENA_VOICE_MODEL_DIR is not set.");
+      return;
+    }
+    const pcm = readPcm16Wav(path.join(repositoryRoot, "tests", "fixtures", "voice-es-synthetic.wav"));
+    const session = spawnVoiceWorker([], voiceDirectory);
+    try {
+      const send = (kind, data) => session.worker.stdin.write(voiceFrame(kind, data));
+      send(1, Buffer.from(JSON.stringify({ cmd: "start", session: "smoke", corrections: [] })));
+      const ready = await session.state.waitFor(
+        "status ready",
+        (event) => event.event === "status" && event.state === "ready",
+        180_000,
+      );
+      for (let offset = 0; offset < pcm.length; offset += 3200) {
+        send(2, pcm.subarray(offset, offset + 3200));
+      }
+      const finishedAt = Date.now();
+      send(1, Buffer.from(JSON.stringify({ cmd: "finish", session: "smoke" })));
+      await session.state.waitFor("finished", (event) => event.event === "finished", 60_000);
+      const elapsed = Date.now() - finishedAt;
+      const finals = session.state.events.filter((event) => event.event === "final").map((event) => event.text);
+      const failure = session.state.events.find((event) => event.event === "error");
+      if (failure) throw new Error(`Bundled voice worker reported an error: ${failure.message}`);
+      if (!finals.join(" ").toLowerCase().includes("commit")) {
+        throw new Error("Bundled voice worker produced no final text containing \"commit\".");
+      }
+      console.log(`Bundled voice session passed (device ${ready.device}, finish to finished ${elapsed} ms).`);
+      send(1, Buffer.from(JSON.stringify({ cmd: "shutdown" })));
+    } finally {
+      await stopChild(session.worker);
+    }
+  } finally {
+    fs.rmSync(voiceDirectory, { recursive: true, force: true });
+  }
+}
+
 const port = await findFreePort();
 const stderr = { value: "" };
 const childError = { value: null };
@@ -178,3 +311,4 @@ try {
 }
 
 await smokeMcpServer();
+if (process.platform === "win32") await smokeVoiceWorker();
