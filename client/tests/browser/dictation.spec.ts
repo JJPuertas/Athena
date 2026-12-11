@@ -333,7 +333,8 @@ test("Shift+Enter adds a line and Esc hides the tray with a dot on the mic", asy
   await page.keyboard.press("Escape");
   await expect(mic).toHaveAttribute("aria-pressed", "false");
   await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
-  expect((await voice(page)).finished).toHaveLength(2);
+  // The finish follows once the microphone has been emptied.
+  await expect.poll(async () => (await voice(page)).finished).toHaveLength(2);
   expect((await voice(page)).submitted).toEqual([]);
 });
 
@@ -479,9 +480,9 @@ test("first use asks before downloading 3.6 GB and shows progress", async ({ pag
   await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
   await expect(mic).toHaveAttribute("aria-pressed", "false");
   expect(await voice(page)).toMatchObject({ installCalls: 0, started: [], audioBytes: 0 });
-  // Cancel downloads nothing.
+  // Cancel downloads nothing, and an empty tray goes with the question (Ruling 47).
   await tray.getByRole("button", { name: "Cancel" }).click();
-  await expect(tray.locator(".dictationNotice")).toHaveCount(0);
+  await expect(tray).toHaveCount(0);
   expect((await voice(page)).installCalls).toBe(0);
 
   // Download shows its progress; Cancel stops it.
@@ -494,8 +495,8 @@ test("first use asks before downloading 3.6 GB and shows progress", async ({ pag
   await expect(tray.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
   await tray.getByRole("button", { name: "Cancel" }).click();
   await expect.poll(async () => (await voice(page)).cancelInstallCalls).toBe(1);
-  await expect(tray.locator(".dictationNotice")).toHaveCount(0);
-  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect(tray).toHaveCount(0);
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
 
   // Downloaded: the pane stays muted with its tray open, and the mic starts it.
   await mic.click();

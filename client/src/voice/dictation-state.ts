@@ -19,6 +19,8 @@ export type PaneDictation = {
   cpuMode: boolean;
   containsDictation: boolean;
   download: { done: number; total: number } | null;
+  // The download just finished: the tray says the voice is ready until the next mic click (Ruling 47).
+  voiceReady: boolean;
 };
 
 export type DictationState = {
@@ -61,6 +63,7 @@ export const initialDictationState: DictationState = { panes: {}, listeningPaneI
 const newPane = (): PaneDictation => ({
   status: "muted", generation: 0, session: null, draft: "", provisional: "", trayOpen: false, error: null, startedAt: null,
   sendAfterFinish: false, pendingSend: false, sending: false, cpuMode: false, containsDictation: false, download: null,
+  voiceReady: false,
 });
 
 export function appendDictated(draft: string, text: string): string {
@@ -71,6 +74,11 @@ export function appendDictated(draft: string, text: string): string {
 }
 
 const isActive = (status: DictationStatus) => status === "loading" || status === "listening";
+
+/** The microphone is open for this pane: it is loading the model or listening. */
+export function isListening(pane: Pick<PaneDictation, "status"> | undefined): boolean {
+  return pane !== undefined && isActive(pane.status);
+}
 
 function stale(pane: PaneDictation, action: Guard): boolean {
   if (action.generation !== undefined && action.generation !== pane.generation) return true;
@@ -124,6 +132,7 @@ function start(state: DictationState, paneId: string, now: number, session: stri
     sendAfterFinish: false,
     pendingSend: false,
     download: null,
+    voiceReady: false,
   }, paneId);
 }
 
@@ -154,7 +163,9 @@ export function dictationReducer(state: DictationState, action: DictationAction)
     const status = pane?.status ?? "muted";
     if (pane && (pane.sending || pane.pendingSend)) return state;
     if (status === "muted" || status === "error") {
-      if (!action.installed) return withPane(state, action.paneId, { ...(pane ?? newPane()), status: "confirm-download", trayOpen: true, error: null });
+      if (!action.installed) {
+        return withPane(state, action.paneId, { ...(pane ?? newPane()), status: "confirm-download", trayOpen: true, error: null, voiceReady: false });
+      }
       return start(state, action.paneId, action.now, action.session);
     }
     if (isActive(status)) return finish(state, action.paneId);
@@ -164,8 +175,8 @@ export function dictationReducer(state: DictationState, action: DictationAction)
   if (action.type === "download-finished") {
     const pane = state.panes[action.paneId];
     if (!pane || pane.status !== "downloading" || pane.sending || pane.pendingSend) return state;
-    // The user clicks the mic to start; a download never opens the microphone by itself.
-    return withPane(state, action.paneId, { ...pane, status: "muted", download: null });
+    // The user clicks the mic to start; a download never opens the microphone by itself. The tray says so.
+    return withPane(state, action.paneId, { ...pane, status: "muted", download: null, voiceReady: true });
   }
 
   const pane = state.panes[action.paneId];
@@ -227,7 +238,10 @@ export function dictationReducer(state: DictationState, action: DictationAction)
       });
     case "send-failed":
       if (!pane.sending) return state;
-      return withPane(state, action.paneId, { ...pane, status: "error", error: action.message, sending: false, pendingSend: false });
+      // The reason has to be seen: a tray hidden while the send waited comes back.
+      return withPane(state, action.paneId, {
+        ...pane, status: "error", error: action.message, sending: false, pendingSend: false, trayOpen: true,
+      });
 
     case "download-confirmed":
       if (pane.status !== "confirm-download") return state;
@@ -240,7 +254,8 @@ export function dictationReducer(state: DictationState, action: DictationAction)
       return withPane(state, action.paneId, { ...pane, status: "error", error: action.message, download: null });
     case "download-cancelled":
       if (pane.status !== "confirm-download" && pane.status !== "downloading") return state;
-      return withPane(state, action.paneId, { ...pane, status: "muted", download: null });
+      // Declining leaves nothing to show unless the pane already held text (Ruling 47).
+      return withPane(state, action.paneId, { ...pane, status: "muted", download: null, trayOpen: pane.draft !== "" });
 
     case "draft-edited":
       if (pane.sending) return state;

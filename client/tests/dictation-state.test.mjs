@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { appendDictated, dictationReducer, initialDictationState } from "../src/voice/dictation-state.ts";
+import { appendDictated, dictationReducer, initialDictationState, isListening } from "../src/voice/dictation-state.ts";
 import { CAPTURE_ERROR_TEXT } from "../src/voice/capture.ts";
 
 const basePane = {
@@ -317,4 +317,39 @@ test("send can be retried from error, and toggle does nothing while a download w
     const s = withPane("a", { status });
     assert.equal(step(s, { type: "toggle-requested", paneId: "a", installed: true, now: 1, session: "z" }), s);
   }
+});
+
+test("a failed send reopens a hidden tray, so the reason shows", () => {
+  const sending = withPane("a", { draft: "hola", sending: true, trayOpen: false, containsDictation: true });
+  const failed = step(sending, { type: "send-failed", paneId: "a", message: "Could not send" });
+  assert.equal(failed.panes.a.trayOpen, true);
+  assert.equal(failed.panes.a.draft, "hola");
+});
+
+test("declining the download hides an empty tray and keeps one with text (Ruling 47)", () => {
+  const asking = step(initialDictationState, { type: "toggle-requested", paneId: "a", installed: false, now: 1, session: "s1" });
+  const declined = step(asking, { type: "download-cancelled", paneId: "a" });
+  assert.equal(declined.panes.a.status, "muted");
+  assert.equal(declined.panes.a.trayOpen, false);
+  const withText = withPane("a", { status: "confirm-download", draft: "hola", trayOpen: true });
+  assert.equal(step(withText, { type: "download-cancelled", paneId: "a" }).panes.a.trayOpen, true);
+  const stopped = withPane("a", { status: "downloading", trayOpen: true, download: { done: 5, total: 10 } });
+  assert.equal(step(stopped, { type: "download-cancelled", paneId: "a" }).panes.a.trayOpen, false);
+});
+
+test("a finished download shows the ready line until the next mic click (Ruling 47)", () => {
+  let s = step(initialDictationState, { type: "toggle-requested", paneId: "a", installed: false, now: 1, session: "s1" });
+  assert.equal(s.panes.a.voiceReady, false);
+  s = step(step(s, { type: "download-confirmed", paneId: "a" }), { type: "download-finished", paneId: "a" });
+  assert.equal(s.panes.a.voiceReady, true);
+  assert.equal(s.panes.a.trayOpen, true);
+  const started = step(s, { type: "toggle-requested", paneId: "a", installed: true, now: 2, session: "s2" });
+  assert.equal(started.panes.a.status, "loading");
+  assert.equal(started.panes.a.voiceReady, false);
+});
+
+test("isListening covers loading and listening, nothing else", () => {
+  assert.equal(isListening(undefined), false);
+  for (const status of ["loading", "listening"]) assert.equal(isListening({ status }), true);
+  for (const status of ["muted", "confirm-download", "downloading", "finishing", "error"]) assert.equal(isListening({ status }), false);
 });
