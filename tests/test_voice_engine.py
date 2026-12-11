@@ -54,11 +54,14 @@ def test_provisional_calls_are_one_greedy_pass_and_finals_keep_the_measured_opti
     audio = read_wav(FIXTURE)
     engine.transcribe(audio, "", fast=True)
     engine.transcribe(audio, None)
-    fast, final = seen
+    engine.transcribe(audio, "Hola, quiero que hagas un commit.", fast=True)
+    fast, final, prompted = seen
     assert fast["beam_size"] == 1 and fast["temperature"] == 0.0 and fast["initial_prompt"] is None
     assert final["beam_size"] == 5 and "temperature" not in final and final["initial_prompt"] is None
-    for options in (fast, final):
+    assert prompted["initial_prompt"] == "Hola, quiero que hagas un commit." and prompted["temperature"] == 0.0
+    for options in (fast, final, prompted):
         assert options["language"] == "es" and options["vad_filter"] and not options["condition_on_previous_text"]
+        assert "hotwords" not in options
 
 
 def test_missing_model_file_is_reported(tmp_path):
