@@ -19,11 +19,9 @@ from pathlib import Path
 
 import numpy as np
 
+from backend.voice.model_info import MODEL_FILES, MODEL_REVISION  # noqa: F401  (re-exported)
 from backend.voice.session import Engine
 from backend.voice.windows import SAMPLE_RATE
-
-MODEL_FILES = ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json")
-MODEL_REVISION = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
 
 VAD_MIN_SILENCE_MS = 600
 VAD_SPEECH_PAD_MS = 200
