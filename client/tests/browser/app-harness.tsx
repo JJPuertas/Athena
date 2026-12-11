@@ -206,6 +206,7 @@ const voice = {
   submitted: [] as Array<{ id: string; text: string }>,
   log: [] as string[],
   installCalls: 0,
+  attemptId: "",
   cancelInstallCalls: 0,
   // Settings › Dictation › Remove: how often it was asked, and a reason to refuse the next removals with.
   removeCalls: 0,
@@ -219,7 +220,7 @@ const voice = {
     for (const listener of voiceListeners) listener(event);
   },
   emitProgress(progress: VoiceInstallProgress) {
-    for (const listener of installListeners) listener(progress);
+    for (const listener of installListeners) listener({ ...progress, attemptId: progress.attemptId ?? voice.attemptId });
   },
   finishInstall() {
     voice.installed = true;
@@ -239,10 +240,11 @@ const voiceStatus = () => ({
   directory: voice.directory,
 });
 desktop.voiceStatus = async () => voiceStatus();
-desktop.voiceInstall = () => {
+desktop.voiceInstall = (attemptId) => {
+  voice.attemptId = attemptId;
   voice.installCalls += 1;
   return new Promise((resolve, reject) => {
-    pendingInstall = { resolve: () => resolve(voiceStatus()), reject };
+    pendingInstall = { resolve: () => resolve({ ...voiceStatus(), attemptId }), reject };
   });
 };
 desktop.voiceCancelInstall = async () => {

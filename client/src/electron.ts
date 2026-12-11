@@ -311,8 +311,8 @@ type WorkspaceApi = {
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
   voiceStatus: () => Promise<VoiceComponentsStatus>;
-  voiceInstall: () => Promise<VoiceComponentsStatus>;
-  voiceCancelInstall: () => Promise<void>;
+  voiceInstall: (attemptId: string) => Promise<VoiceComponentsStatus & { attemptId: string }>;
+  voiceCancelInstall: (attemptId: string) => Promise<void>;
   voiceRemove: () => Promise<VoiceComponentsStatus>;
   onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress) => void) => () => void;
   voiceStart: (session: string, corrections: [string, string][]) => void;
@@ -330,7 +330,7 @@ export type VoiceComponentsStatus = {
   downloadBytes: number;
   directory: string;
 };
-export type VoiceInstallProgress = { done: number; total: number; file: string };
+export type VoiceInstallProgress = { attemptId: string; done: number; total: number; file: string };
 export type VoiceEvent =
   | { event: "status"; state: "loading" | "ready" | "stopped"; device?: "cuda" | "cpu" | "fake" }
   | { event: "provisional" | "final"; session: string; text: string }
@@ -522,7 +522,7 @@ const browserFallback: WorkspaceApi = {
   async toggleMaximizeWindow() { return false; },
   async closeWindow() { return undefined; },
   async voiceStatus() { return fallbackVoiceStatus(); },
-  async voiceInstall() { return fallbackVoiceStatus(); },
+  async voiceInstall(attemptId) { return { ...fallbackVoiceStatus(), attemptId }; },
   async voiceCancelInstall() { return undefined; },
   async voiceRemove() { return fallbackVoiceStatus(); },
   onVoiceInstallProgress() { return () => undefined; },

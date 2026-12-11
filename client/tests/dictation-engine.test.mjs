@@ -187,3 +187,58 @@ test("components removed in Settings are known at once: the next click asks for 
   assert.equal(pane("a").status, "confirm-download");
   assert.deepEqual(log, []);
 });
+
+
+test("unmount cancels a closing pane even while its final block is flushing", async () => {
+  const { engine, mic, log, release, disconnect } = harness();
+  await settle();
+  await engine.toggle(session("a"));
+  await settle();
+  mic.holdStop = true;
+  engine.syncSessions([]);
+  await settle();
+  disconnect();
+  release();
+  await settle();
+  assert.deepEqual(log.filter((e) => e.startsWith("cancel:")), ["cancel:s1"]);
+});
+
+test("a delayed status cannot open a microphone after leaving the room", async () => {
+  const { engine, host, log } = harness();
+  await settle();
+  const ready = await host.voiceStatus();
+  engine.adoptComponents({ ...ready, installed: false });
+  let release;
+  host.voiceStatus = () => new Promise((resolve) => { release = resolve; });
+  const click = engine.toggle(session("a"));
+  engine.muteAll("room");
+  release(ready);
+  await click;
+  await settle();
+  assert.deepEqual(log, []);
+});
+
+test("an old installer cannot settle or clear a newer retry", async () => {
+  const { engine, host, pane } = harness();
+  await settle();
+  const ready = await host.voiceStatus();
+  host.voiceStatus = async () => ({ ...ready, installed: false });
+  engine.adoptComponents(await host.voiceStatus());
+  const jobs = [];
+  host.voiceInstall = (id) => new Promise((resolve, reject) => jobs.push({ id, resolve, reject }));
+  await engine.toggle(session("a"));
+  engine.confirmDownload("a");
+  await settle();
+  engine.cancelDownload("a");
+  await engine.toggle(session("a"));
+  engine.confirmDownload("a");
+  await settle();
+  assert.equal(jobs.length, 2);
+  assert.notEqual(jobs[0].id, jobs[1].id);
+  jobs[0].reject(new Error("cancelled"));
+  await settle();
+  assert.equal(pane("a").status, "downloading");
+  jobs[1].resolve({ ...ready, attemptId: jobs[1].id });
+  await settle();
+  assert.equal(pane("a").voiceReady, true);
+});

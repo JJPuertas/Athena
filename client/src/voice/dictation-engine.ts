@@ -14,8 +14,8 @@ import {
 // node tests with a fake main process and a fake microphone.
 export type VoiceHost = {
   voiceStatus(): Promise<VoiceComponentsStatus>;
-  voiceInstall(): Promise<VoiceComponentsStatus>;
-  voiceCancelInstall(): Promise<void>;
+  voiceInstall(attemptId: string): Promise<VoiceComponentsStatus & { attemptId: string }>;
+  voiceCancelInstall(attemptId: string): Promise<void>;
   onVoiceInstallProgress(callback: (progress: VoiceInstallProgress) => void): () => void;
   voiceStart(session: string, corrections: [string, string][]): void;
   voiceAudio(session: string, pcm: ArrayBuffer): void;
@@ -97,7 +97,10 @@ export class DictationEngine {
   private readonly levels = new Map<string, Set<(level: number) => void>>();
   private queue: Promise<void> = Promise.resolve();
   private readonly downloadingPanes = new Set<string>();
-  private install: { cancelled: boolean } | null = null;
+  private install: string | null = null;
+  private pendingStart: string | null = null;
+  private click = 0;
+  private readonly closing = new Set<string>();
   // Set while the provider is unmounted: queued steps do nothing then.
   private disposed = false;
 
@@ -125,13 +128,15 @@ export class DictationEngine {
     void this.refreshComponents();
     return () => {
       this.disposed = true;
+      this.pendingStart = null;
       offEvent();
       offProgress();
       for (const live of this.captures.values()) {
         live.abort.abort();
         void live.handle.then((handle) => handle?.stop()).catch(() => undefined);
       }
-      for (const session of new Set([...this.captures.keys(), ...this.owners.keys()])) this.tell(() => this.host.voiceCancel(session));
+      for (const session of new Set([...this.captures.keys(), ...this.owners.keys(), ...this.closing])) this.tell(() => this.host.voiceCancel(session));
+      this.closing.clear();
       this.captures.clear();
       this.owners.clear();
     };
@@ -140,6 +145,7 @@ export class DictationEngine {
   /** Panes that left the main process's list were closed for good: their dictation is cancelled. */
   readonly syncSessions = (sessions: Array<Pick<EmbeddedTerminalSession, "id">>) => {
     const live = new Set(sessions.map((session) => session.id));
+    if (this.pendingStart && !live.has(this.pendingStart)) this.pendingStart = null;
     for (const paneId of Object.keys(this.state.panes)) {
       if (!live.has(paneId)) this.dispatch({ type: "pane-removed", paneId });
     }
@@ -152,16 +158,25 @@ export class DictationEngine {
     let installed = this.components.installed;
     const wouldStart = !pane || pane.status === "muted" || pane.status === "error";
     // A first start asks the main process again: the components may have been installed since the window opened.
-    if (wouldStart && !installed && !pane?.sending && !pane?.pendingSend) installed = (await this.refreshComponents())?.installed ?? false;
+    const request = ++this.click;
+    this.pendingStart = null;
+    if (wouldStart && !installed && !pane?.sending && !pane?.pendingSend) {
+      this.pendingStart = paneId;
+      installed = (await this.refreshComponents())?.installed ?? false;
+      if (request !== this.click || this.pendingStart !== paneId || this.disposed) return;
+      this.pendingStart = null;
+    }
     this.dispatch({ type: "toggle-requested", paneId, installed, now: Date.now(), session: this.nextSession() });
   };
 
   readonly mute = (paneId: string, reason: MuteReason) => {
+    if (this.pendingStart === paneId) this.pendingStart = null;
     const pane = this.state.panes[paneId];
     if (pane && isListening(pane)) this.dispatch({ type: "mute-requested", paneId, reason, generation: pane.generation });
   };
 
   readonly muteAll = (reason: MuteReason) => {
+    this.pendingStart = null;
     for (const paneId of Object.keys(this.state.panes)) this.mute(paneId, reason);
   };
 
@@ -175,25 +190,26 @@ export class DictationEngine {
 
   readonly confirmDownload = (paneId: string) => {
     if (this.state.panes[paneId]?.status !== "confirm-download") return;
-    this.dispatch({ type: "download-confirmed", paneId });
+    const attemptId = this.install ?? newVoiceSession();
+    this.dispatch({ type: "download-confirmed", paneId, attemptId });
     this.downloadingPanes.add(paneId);
+    if (this.install) return;
     if (this.components.installed) {
-      this.endDownloads({ type: "download-finished" });
+      this.endDownloads(attemptId, { type: "download-finished" });
       return;
     }
-    if (this.install) return; // already under way: this pane follows its progress
-    const install = { cancelled: false };
-    this.install = install;
-    void Promise.resolve().then(() => this.host.voiceInstall()).then(
+    this.install = attemptId;
+    void Promise.resolve().then(() => this.host.voiceInstall(attemptId)).then(
       (status) => {
+        if (this.install !== attemptId || status.attemptId !== attemptId) return;
         this.install = null;
         this.setComponents(status);
-        this.endDownloads(status.installed ? { type: "download-finished" } : { type: "download-failed", message: DOWNLOAD_FAILED });
+        this.endDownloads(attemptId, status.installed ? { type: "download-finished" } : { type: "download-failed", message: DOWNLOAD_FAILED });
       },
       (error: unknown) => {
+        if (this.install !== attemptId) return;
         this.install = null;
-        this.endDownloads(install.cancelled ? { type: "download-cancelled" } : { type: "download-failed", message: errorText(error) || DOWNLOAD_FAILED });
-        void this.refreshComponents();
+        this.endDownloads(attemptId, { type: "download-failed", message: errorText(error) || DOWNLOAD_FAILED });
       },
     );
   };
@@ -204,12 +220,11 @@ export class DictationEngine {
       if (this.state.panes[id]?.status === "confirm-download") this.dispatch({ type: "download-cancelled", paneId: id });
     }
     if (paneId && !this.downloadingPanes.has(paneId)) return;
-    if (this.install) {
-      this.install.cancelled = true;
-      void Promise.resolve().then(() => this.host.voiceCancelInstall()).catch(() => undefined);
-    } else {
-      this.endDownloads({ type: "download-cancelled" });
-    }
+    const attemptId = this.install;
+    if (!attemptId) return;
+    this.install = null;
+    this.endDownloads(attemptId, { type: "download-cancelled" });
+    void Promise.resolve().then(() => this.host.voiceCancelInstall(attemptId)).catch(() => undefined);
   };
 
   // Outside React state: the meter redraws on its own and nothing else re-renders [C12].
@@ -341,7 +356,7 @@ export class DictationEngine {
     const abort = new AbortController();
     const fail = (error: unknown) => {
       // Our own stop while the device was still opening is not a failure.
-      if (!abort.signal.aborted) {
+      if (!abort.signal.aborted && !(error instanceof DOMException && error.name === "AbortError")) {
         const message = error instanceof CaptureError ? error.message : CAPTURE_ERROR_TEXT.failed;
         this.dispatch({ type: "error", paneId, message, generation });
       }
@@ -370,6 +385,7 @@ export class DictationEngine {
   // its start may still be waiting in the queue.
   private stopSession(session: string, ending: "finish" | "cancel"): void {
     if (ending === "cancel") this.owners.delete(session);
+    this.closing.add(session);
     this.enqueue(async () => {
       const live = this.captures.get(session);
       this.captures.delete(session);
@@ -382,6 +398,7 @@ export class DictationEngine {
       } catch {
         // The device failed while closing: the session still ends below.
       } finally {
+        this.closing.delete(session);
         if (!this.disposed) {
           if (ending === "cancel") this.tell(() => this.host.voiceCancel(session));
           else if (!this.tell(() => this.host.voiceFinish(session))) this.failSession(session, FINISH_FAILED);
@@ -405,23 +422,23 @@ export class DictationEngine {
     })();
   }
 
-  private endDownloads(result: DownloadEnd): void {
+  private endDownloads(attemptId: string, result: DownloadEnd): void {
     const panes = [...this.downloadingPanes];
     this.downloadingPanes.clear();
-    for (const paneId of panes) this.dispatch({ ...result, paneId });
+    for (const paneId of panes) this.dispatch({ ...result, paneId, attemptId });
     if (result.type === "download-finished") {
       // Another pane still asking needs no download any more: it is ready as well.
       for (const [paneId, pane] of Object.entries(this.state.panes)) {
         if (pane.status !== "confirm-download") continue;
-        this.dispatch({ type: "download-confirmed", paneId });
-        this.dispatch({ type: "download-finished", paneId });
+        this.dispatch({ type: "download-confirmed", paneId, attemptId });
+        this.dispatch({ type: "download-finished", paneId, attemptId });
       }
     }
   }
 
   private readonly handleInstallProgress = (progress: VoiceInstallProgress) => {
     for (const paneId of this.downloadingPanes) {
-      this.dispatch({ type: "download-progress", paneId, done: progress.done, total: progress.total });
+      this.dispatch({ type: "download-progress", paneId, attemptId: progress.attemptId, done: progress.done, total: progress.total });
     }
   };
 

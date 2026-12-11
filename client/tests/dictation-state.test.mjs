@@ -353,3 +353,42 @@ test("isListening covers loading and listening, nothing else", () => {
   for (const status of ["loading", "listening"]) assert.equal(isListening({ status }), true);
   for (const status of ["muted", "confirm-download", "downloading", "finishing", "error"]) assert.equal(isListening({ status }), false);
 });
+
+
+test("Clear has no effect until all final words have arrived", () => {
+  for (const status of ["loading", "listening", "finishing"]) {
+    const active = listening({ status, draft: "First.", provisional: "tail" });
+    const after = step(active, { type: "clear", paneId: "a" });
+    assert.equal(after, active);
+    const late = step(after, { type: "final", session: "s1", paneId: "a", text: "Last." });
+    assert.equal(late.panes.a.draft, "First. Last.");
+    assert.equal(late.panes.a.trayOpen, true);
+  }
+});
+
+test("a running CPU worker applies to new and reopened panes until stopped", () => {
+  const toggle = { type: "toggle-requested", paneId: "b", installed: true, session: "s2", now: 1 };
+  let s = step(initialDictationState, { type: "worker-status", state: "ready", device: "cpu" });
+  s = step(s, toggle);
+  assert.equal(s.panes.b.cpuMode, true);
+  s = step(step(s, { type: "pane-removed", paneId: "b" }), toggle);
+  assert.equal(s.panes.b.cpuMode, true);
+  s = step(s, { type: "worker-status", state: "stopped" });
+  assert.equal(s.panes.b.cpuMode, false);
+  assert.equal(step(s, toggle).panes.b.cpuMode, false);
+});
+
+test("progress, failure and success cannot cross a download retry", () => {
+  const toggle = { type: "toggle-requested", paneId: "a", installed: false, session: "s1", now: 1 };
+  let s = step(initialDictationState, toggle);
+  const event = (type, attemptId, extra) => ({ type, paneId: "a", attemptId, ...extra });
+  s = step(s, event("download-confirmed", "old"));
+  s = step(s, event("download-cancelled", "old"));
+  s = step(step(s, toggle), event("download-confirmed", "new"));
+  s = step(s, event("download-progress", "new", { done: 2, total: 100 }));
+  for (const type of ["download-progress", "download-failed", "download-finished", "download-cancelled"]) {
+    assert.equal(step(s, event(type, "old", { done: 80, total: 100, message: "old" })), s);
+  }
+  assert.equal(s.panes.a.download.done, 2);
+  assert.equal(step(s, event("download-finished", "new")).panes.a.voiceReady, true);
+});
