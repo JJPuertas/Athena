@@ -42,6 +42,14 @@ for (const isPackaged of [false, true]) {
   });
 }
 
+test("a relative ATHENA_TEST_PROFILE_DIR is made absolute, as Electron's setPath requires", (t) => {
+  const m = machine(t);
+  const relative = path.relative(process.cwd(), m.profileDir);
+  const p = applyAppProfile(fakeHost(false, m.appData), { ATHENA_TEST_PROFILE_DIR: relative }, m.home);
+  assert.ok(path.isAbsolute(p.userData) && path.isAbsolute(p.stateDirectory));
+  assert.equal(p.userData, path.join(m.profileDir, "userData"));
+});
+
 test("without ATHENA_TEST_PROFILE_DIR (or with it empty) the usual directories are used", (t) => {
   const m = machine(t);
   for (const env of [{}, { ATHENA_TEST_PROFILE_DIR: "" }]) {

@@ -29,22 +29,6 @@ function isAppPage(requestingUrl: string | undefined, appUrl: string): boolean {
   return requested !== null && requested === pageKey(appUrl);
 }
 
-// The permission check may report only the origin of the page: `file:///` or `file://` for a file page.
-function isAppOrigin(origin: string, appUrl: string): boolean {
-  let app: URL;
-  try {
-    app = new URL(appUrl);
-  } catch {
-    return false;
-  }
-  if (app.protocol === "file:") return /^file:\/\/\/?$/i.test(origin);
-  try {
-    return new URL(origin).origin === app.origin;
-  } catch {
-    return false;
-  }
-}
-
 export function isAllowedMediaRequest(
   permission: string,
   details: { mediaTypes?: string[]; requestingUrl?: string; isMainFrame?: boolean },
@@ -58,13 +42,15 @@ export function isAllowedMediaRequest(
 
 export function isAllowedMediaCheck(
   permission: string,
-  requestingOrigin: string,
+  _requestingOrigin: string,
   details: { mediaType?: string; requestingUrl?: string; isMainFrame?: boolean },
   appUrl: string,
 ): boolean | null {
   if (permission !== "media") return null;
   if (details.mediaType !== "audio" || details.isMainFrame !== true) return false;
-  return details.requestingUrl ? isAppPage(details.requestingUrl, appUrl) : isAppOrigin(requestingOrigin, appUrl);
+  // The origin alone (`file:///` for a file page) cannot tell the app's page from another, so without the
+  // requesting URL nothing is granted.
+  return details.requestingUrl ? isAppPage(details.requestingUrl, appUrl) : false;
 }
 
 /**

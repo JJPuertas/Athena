@@ -44,11 +44,12 @@ test("the permission check follows the same rules", () => {
   assert.equal(check("file:///", { mediaType: "audio", requestingUrl: app, isMainFrame: false }), false);
   assert.equal(check("https://example.com", { mediaType: "audio", requestingUrl: "https://example.com/", isMainFrame: true }), false);
   assert.equal(isAllowedMediaCheck("notifications", "file:///", {}, app), null);
-  // A file page that reports only its origin is still the app's page.
-  assert.equal(check("file:///", { mediaType: "audio", isMainFrame: true }), true);
-  assert.equal(check("file://", { mediaType: "audio", isMainFrame: true }), true);
+  // Without the requesting URL nothing says the page is the app's, so the origin alone never grants audio.
+  assert.equal(check("file:///", { mediaType: "audio", isMainFrame: true }), false);
+  assert.equal(check("file://", { mediaType: "audio", isMainFrame: true }), false);
   assert.equal(check("https://example.com", { mediaType: "audio", isMainFrame: true }), false);
-  assert.equal(isAllowedMediaCheck("media", "http://127.0.0.1:5173", { mediaType: "audio", isMainFrame: true }, dev), true);
+  assert.equal(isAllowedMediaCheck("media", "http://127.0.0.1:5173", { mediaType: "audio", isMainFrame: true }, dev), false);
+  assert.equal(isAllowedMediaCheck("media", "http://127.0.0.1:5173", { mediaType: "audio", requestingUrl: "http://127.0.0.1:5173/", isMainFrame: true }, dev), true);
   assert.equal(isAllowedMediaCheck("media", "http://127.0.0.1:5173", { mediaType: "audio", isMainFrame: true }, app), false);
 });
 

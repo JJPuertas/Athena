@@ -48,7 +48,8 @@ export function applyAppProfile(
   const names = host.isPackaged ? INSTALLED : FROM_SOURCE;
   // Live tests run with a profile of their own: a different userData is a different single-instance lock too, so
   // they never meet the app of the person running them.
-  const testDirectory = env.ATHENA_TEST_PROFILE_DIR;
+  // Electron's setPath refuses a relative path, so a relative directory is resolved first.
+  const testDirectory = env.ATHENA_TEST_PROFILE_DIR ? path.resolve(env.ATHENA_TEST_PROFILE_DIR) : "";
   const profile: AppProfile = {
     stateDirectory: testDirectory ? path.join(testDirectory, "state") : path.join(homeDir, names.stateDirectory),
     userData: testDirectory ? path.join(testDirectory, "userData") : path.join(host.getPath("appData"), names.userData),
