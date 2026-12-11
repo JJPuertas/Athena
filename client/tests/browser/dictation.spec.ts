@@ -1436,3 +1436,50 @@ test("screenshots: chat strip and Dictation settings in classic and daylight", a
     await page.screenshot({ path: `${SHOTS}/settings-dictation-${theme}.png`, animations: "disabled" });
   }
 });
+
+test("a guarded chat delivery belongs to the pane across a terminal round trip", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const title = "Claude Builder";
+  const pane = paneNamed(page, title);
+  const composer = composerOf(page, title);
+  await page.clock.install();
+  await setVoice(page, { submitDelayMs: 20_000 });
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await emit(page, final(session, "Primera."));
+  await composer.press("Enter");
+  await emit(page, finished(session));
+  await expect.poll(async () => (await voice(page)).submitted).toHaveLength(1);
+  await pane.getByRole("button", { name: "Terminal", exact: true }).click();
+  await pane.getByRole("button", { name: "Back to chat" }).click();
+  await expect(composer).toBeDisabled({ timeout: 1000 });
+  await page.clock.fastForward(21_000);
+  await expect(composer).toBeEnabled();
+  await expect(composer).toHaveValue("");
+  await expect(pane.locator(".chatBubble.user pre")).toHaveText("Primera.");
+  expect((await voice(page)).submitted).toHaveLength(1);
+});
+
+test("an unanswered guarded submit unlocks chat without deleting or resending the draft", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const title = "Claude Builder";
+  const composer = composerOf(page, title);
+  await page.clock.install();
+  await setVoice(page, { submitDelayMs: 90_000 });
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await emit(page, final(session, "Conservar."));
+  await composer.press("Enter");
+  await emit(page, finished(session));
+  await expect.poll(async () => (await voice(page)).submitted).toHaveLength(1);
+  await page.clock.fastForward(61_000);
+  await expect(composer).toBeEnabled({ timeout: 1000 });
+  await expect(composer).toHaveValue("Conservar.");
+  await expect(paneNamed(page, title).locator(".chatError")).toContainText("check");
+  await composer.fill("Nueva versión.");
+  await page.clock.fastForward(31_000);
+  await expect(composer).toHaveValue("Nueva versión.");
+  expect((await voice(page)).submitted).toHaveLength(1);
+});

@@ -53,6 +53,18 @@ export function errorText(error: unknown): string {
   return raw.replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^\w*Error:\s*/, "").trim();
 }
 
+// Allow for the Windows paste delay even on long prompts. IPC can outlive a view or stop
+// responding. A timeout does not imply non-delivery: keep the draft, never retry automatically.
+export function submitGuarded(host: Pick<VoiceHost, "submitDictation">, id: string, text: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const delivery = host.submitDictation(id, text);
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Send not confirmed. Please check the terminal before retrying.")),
+      60_000 + text.length * 4);
+  });
+  return Promise.race([delivery, timeout]).finally(() => clearTimeout(timer));
+}
+
 let sessionCounter = 0;
 function newVoiceSession(): string {
   sessionCounter += 1;
@@ -383,7 +395,7 @@ export class DictationEngine {
     void (async () => {
       let outcome: DictationAction = { type: "send-failed", paneId, message: SEND_FAILED };
       try {
-        await this.host.submitDictation(paneId, draft.trim());
+        await submitGuarded(this.host, paneId, draft.trim());
         outcome = { type: "sent", paneId };
       } catch (error) {
         outcome = { type: "send-failed", paneId, message: errorText(error) || SEND_FAILED };

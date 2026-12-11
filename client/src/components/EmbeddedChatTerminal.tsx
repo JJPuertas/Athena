@@ -26,7 +26,7 @@ import { ChatTranscriptParser, SNAPSHOT_PARSE_CHARS, type ChatBlock } from "../c
 import { isNearScrollBottom } from "../embedded-scroll";
 import { nativeChatView, nextUnrecordedCheck, unrecordedPrompt, withTerminalTail } from "../native-chat";
 import { useNativeChat } from "../use-native-chat";
-import { errorText } from "../voice/dictation-engine";
+import { errorText, submitGuarded } from "../voice/dictation-engine";
 import { appendDictated, isListening, type PaneDictation } from "../voice/dictation-state";
 import { useDictationActions, useDictationPane } from "../voice/DictationProvider";
 import { DictationStrip } from "./DictationStrip";
@@ -62,6 +62,11 @@ const DICTATION_COMPOSER_LINES = 3;
 // chat view remounts (the terminal view and back, another room); a draft that empties is typed text again.
 const dictatedChatDrafts = new Set<string>();
 
+// A delivery can outlive the chat view (Terminal, project switch). Its lock and outcome belong to
+// the draft. Only the currently mounted view receives the completion, even if it is a different one.
+type ChatDelivery = { writing: boolean; complete?: (error: string | null) => void };
+const chatDeliveries = new Map<string, ChatDelivery>();
+
 function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -70,9 +75,8 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   const [prompt, setPromptState] = useState(() => chatDraftForSession(session.id));
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentRef = useRef<HTMLInputElement | null>(null);
-  const sendingRef = useRef(false);
   const flushRef = useRef<(() => void) | null>(null);
-  const [sending, setSending] = useState(false);
+  const [sending, setSending] = useState(() => chatDeliveries.has(session.id));
   const [sendError, setSendError] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -91,8 +95,20 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   const movedDictationRef = useRef<PaneDictation | undefined>(undefined);
   // A guarded send waiting for the pane's last words; it gets the composer's text, or null if the pane failed.
   const finishWaiterRef = useRef<((text: string | null) => void) | null>(null);
-  // While a guarded submit is out, newly heard text waits in the pane and lands in the composer once it ends.
-  const submittingRef = useRef(false);
+  const completeSend = useCallback((error: string | null) => {
+    setPromptState(chatDraftForSession(session.id));
+    setSendError(error);
+    setSending(false);
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  }, [session.id]);
+  useLayoutEffect(() => {
+    const delivery = chatDeliveries.get(session.id);
+    if (delivery) delivery.complete = completeSend;
+    return () => {
+      const current = chatDeliveries.get(session.id);
+      if (current?.complete === completeSend) delete current.complete;
+    };
+  }, [session.id, completeSend]);
   const caretRef = useRef<{ start: number; end: number; value: string } | null>(null);
   const [sentPrompts, setSentPrompts] = useState<SentPromptBlock[]>(() => promptHistoryForSession(session));
   const sentPromptsRef = useRef(sentPrompts);
@@ -182,7 +198,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
     const pane = paneDictation;
     if (!pane || movedDictationRef.current === pane) return;
     // The tray is sending it (sent from the terminal view), or a guarded submit is out: it waits.
-    if (pane.sending || pane.pendingSend || submittingRef.current) return;
+    if (pane.sending || pane.pendingSend || chatDeliveries.get(session.id)?.writing) return;
     movedDictationRef.current = pane;
     if (pane.draft !== "") {
       const heard = pane.draft;
@@ -465,10 +481,12 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   // the text sent and recorded, or kept in the composer with the reason shown.
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (session.status !== "running" || sendingRef.current) return;
+    if (session.status !== "running" || chatDeliveries.has(session.id)) return;
     const waitsForDictation = dictatedChatDrafts.has(session.id) || dictating;
     if (!waitsForDictation && !prompt.trim()) return;
-    sendingRef.current = true;
+    const delivery: ChatDelivery = { writing: false, complete: completeSend };
+    chatDeliveries.set(session.id, delivery);
+    let failure: string | null = null;
     setSending(true);
     setSendError(null);
     // Until the pane has finished, a failure is a dictation failure.
@@ -486,24 +504,23 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
       const marker = parserRef.current?.position ?? 0;
       const nativeAfter = snapshotRef.current?.messages.at(-1)?.id;
       stickToBottomRef.current = true;
+      delivery.writing = true;
       if (guarded) {
-        submittingRef.current = true;
-        await desktop.submitDictation(session.id, trimmed);
+        await submitGuarded(desktop, session.id, trimmed);
       } else {
         await writePromptToSession(session, trimmed);
       }
       setSentPrompts(recordChatPromptForSession(session.id, trimmed, marker, nativeAfter));
-      setPrompt("");
+      saveChatDraft(session.id, "");
+      dictatedChatDrafts.delete(session.id);
       if (guarded) dismissDictationError();
     } catch (error) {
-      setSendError(guarded
+      failure = guarded
         ? errorText(error) || DICTATION_SEND_FAILED
-        : `Message could not be sent: ${error instanceof Error ? error.message : String(error)}. Your draft is saved. Open the terminal to check whether any text reached the agent before retrying.`);
+        : `Message could not be sent: ${error instanceof Error ? error.message : String(error)}. Your draft is saved. Open the terminal to check whether any text reached the agent before retrying.`;
     } finally {
-      submittingRef.current = false;
-      sendingRef.current = false;
-      setSending(false);
-      window.setTimeout(() => composerRef.current?.focus(), 0);
+      chatDeliveries.delete(session.id);
+      delivery.complete?.(failure);
     }
   }
 
@@ -585,6 +602,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
 
   async function attachImages(images: File[]) {
     const paths = await desktop.getDroppedFilePaths(images).catch(() => []);
+    if (chatDeliveries.has(session.id)) return;
     const pasted = paths.filter(Boolean).map(quoteTerminalPath).join(" ");
     if (!pasted) { setSendError("Could not attach the image. Try dragging it from your file manager."); return; }
     const current = chatDraftForSession(session.id);
