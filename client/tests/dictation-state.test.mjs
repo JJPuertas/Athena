@@ -33,12 +33,13 @@ test("not installed asks before downloading", () => {
   assert.deepEqual(d.panes.a.download, { done: 0, total: 0 });
   const p = step(d, { type: "download-progress", paneId: "a", done: 10, total: 100 });
   assert.deepEqual(p.panes.a.download, { done: 10, total: 100 });
-  const f = step(p, { type: "download-finished", paneId: "a", now: 9, session: "s2" });
-  assert.equal(f.panes.a.status, "loading");
-  assert.equal(f.panes.a.session, "s2");
-  assert.equal(f.panes.a.generation, 1);
+  const f = step(p, { type: "download-finished", paneId: "a" });
+  assert.equal(f.panes.a.status, "muted");
+  assert.equal(f.panes.a.trayOpen, true);
+  assert.equal(f.panes.a.generation, 0);
+  assert.equal(f.panes.a.session, null);
   assert.equal(f.panes.a.download, null);
-  assert.equal(f.listeningPaneId, "a");
+  assert.equal(f.listeningPaneId, null);
   const failed = step(p, { type: "download-failed", paneId: "a", message: "No space" });
   assert.equal(failed.panes.a.status, "error");
   assert.equal(failed.panes.a.error, "No space");
@@ -101,17 +102,17 @@ test("events from an old generation or session are ignored", () => {
 });
 
 test("final text goes to the draft and provisional replaces itself", () => {
-  let s = step(listening(), { type: "provisional", paneId: "a", text: "ho" });
-  s = step(s, { type: "provisional", paneId: "a", text: "hola" });
+  let s = step(listening(), { type: "provisional", paneId: "a", text: "ho", session: "s1" });
+  s = step(s, { type: "provisional", paneId: "a", text: "hola", session: "s1" });
   assert.equal(s.panes.a.provisional, "hola");
-  s = step(s, { type: "final", paneId: "a", text: "hola" });
+  s = step(s, { type: "final", paneId: "a", text: "hola", session: "s1" });
   assert.equal(s.panes.a.draft, "hola");
   assert.equal(s.panes.a.provisional, "");
   assert.equal(s.panes.a.containsDictation, true);
 });
 
 test("capture ended finishes the received audio", () => {
-  const s = step(listening({ draft: "hola" }), { type: "capture-ended", paneId: "a" });
+  const s = step(listening({ draft: "hola" }), { type: "capture-ended", paneId: "a", generation: 1 });
   assert.equal(s.panes.a.status, "finishing");
   assert.equal(s.listeningPaneId, null);
   const done = step(s, { type: "finished", paneId: "a", session: "s1" });
@@ -122,7 +123,7 @@ test("capture ended finishes the received audio", () => {
 });
 
 test("an error moves provisional text into the draft", () => {
-  const s = dictationReducer(listening({ draft: "hola", provisional: "qué tal", sendAfterFinish: true, pendingSend: true }), { type: "error", paneId: "a", message: "x" });
+  const s = dictationReducer(listening({ draft: "hola", provisional: "qué tal", sendAfterFinish: true, pendingSend: true }), { type: "error", paneId: "a", message: "x", generation: 1 });
   assert.equal(s.panes.a.draft, "hola qué tal");
   assert.equal(s.panes.a.status, "error");
   assert.equal(s.panes.a.error, "x");
@@ -139,7 +140,7 @@ test("an error in another pane leaves the listening pane alone", () => {
 });
 
 test("finished mutes, clears provisional and arms a pending send", () => {
-  const s = step(listening({ provisional: "x", sendAfterFinish: true }), { type: "toggle-requested", paneId: "a", installed: true, now: 2, session: "z" });
+  const s = step(listening({ draft: "hola", provisional: "x" }), { type: "send-requested", paneId: "a" });
   assert.equal(s.panes.a.status, "finishing");
   const done = step(s, { type: "finished", paneId: "a", session: "s1" });
   assert.equal(done.panes.a.status, "muted");
@@ -224,4 +225,96 @@ test("starting again after an error clears the error and keeps the draft", () =>
   assert.equal(s.panes.a.status, "loading");
   assert.equal(s.panes.a.error, null);
   assert.equal(s.panes.a.draft, "hola");
+});
+
+test("a send in flight is not disturbed by the mic, a download or a clear", () => {
+  const sending = withPane("a", { draft: "hola", sending: true, trayOpen: true, containsDictation: true, generation: 1, session: "s1" });
+  assert.equal(step(sending, { type: "toggle-requested", paneId: "a", installed: true, now: 1, session: "s2" }), sending);
+  assert.equal(step(sending, { type: "clear", paneId: "a" }), sending);
+  const pending = withPane("a", { draft: "hola", pendingSend: true });
+  assert.equal(step(pending, { type: "toggle-requested", paneId: "a", installed: true, now: 1, session: "s2" }), pending);
+  const dl = withPane("a", { status: "downloading", sending: true, download: { done: 0, total: 0 } });
+  assert.equal(step(dl, { type: "download-finished", paneId: "a" }), dl);
+});
+
+test("sent and send-failed apply only while sending (sequence A and B)", () => {
+  const started = step(withPane("a", { draft: "hola", pendingSend: true, containsDictation: true }), { type: "send-started", paneId: "a" });
+  const toggled = step(started, { type: "toggle-requested", paneId: "a", installed: true, now: 1, session: "s2" });
+  const a = step(step(toggled, { type: "final", paneId: "a", text: "y mas", session: "s2" }), { type: "sent", paneId: "a" });
+  assert.equal(a.panes.a.draft, "");
+  assert.equal(step(a, { type: "sent", paneId: "a" }), a);
+  const idle = withPane("a", { draft: "hola y mas", containsDictation: true });
+  assert.equal(step(idle, { type: "sent", paneId: "a" }), idle);
+  assert.equal(step(idle, { type: "send-failed", paneId: "a", message: "x" }), idle);
+  const b = step(toggled, { type: "send-failed", paneId: "a", message: "Could not send" });
+  assert.equal(b.panes.a.draft, "hola");
+  assert.equal(b.panes.a.status, "error");
+});
+
+test("clear during a send keeps the draft for send-failed", () => {
+  const sending = withPane("a", { draft: "hola", sending: true, containsDictation: true });
+  const s = step(step(sending, { type: "clear", paneId: "a" }), { type: "send-failed", paneId: "a", message: "x" });
+  assert.equal(s.panes.a.draft, "hola");
+  assert.equal(s.panes.a.containsDictation, true);
+});
+
+test("a download that finishes after the pane was muted leaves it muted", () => {
+  let s = step(initialDictationState, { type: "toggle-requested", paneId: "a", installed: false, now: 1, session: "s1" });
+  s = step(s, { type: "download-confirmed", paneId: "a" });
+  s = step(s, { type: "mute-requested", paneId: "a", reason: "workspace" });
+  s = step(s, { type: "download-finished", paneId: "a" });
+  assert.equal(s.panes.a.status, "muted");
+  assert.equal(s.listeningPaneId, null);
+});
+
+test("worker stopped frees every waiting pane and keeps their text", () => {
+  let s = listening({ draft: "hola" });
+  s = step(s, { type: "toggle-requested", paneId: "b", installed: true, now: 2, session: "s2" });
+  assert.equal(s.panes.a.status, "finishing");
+  s = step(s, { type: "provisional", paneId: "a", text: "que tal", session: "s1" });
+  s = step(s, { type: "error", paneId: "b", message: "Dictation fell behind and stopped.", session: "s2" });
+  s = step(s, { type: "worker-status", state: "stopped" });
+  assert.equal(s.workerReady, false);
+  assert.equal(s.panes.a.status, "error");
+  assert.equal(s.panes.a.error, "Dictation stopped: the voice process ended.");
+  assert.equal(s.panes.a.draft, "hola que tal");
+  assert.equal(s.panes.a.provisional, "");
+  assert.equal(s.panes.b.error, "Dictation fell behind and stopped.");
+  assert.equal(s.listeningPaneId, null);
+  const again = step(s, { type: "toggle-requested", paneId: "a", installed: true, now: 3, session: "s3" });
+  assert.equal(again.panes.a.status, "loading");
+  const sendWait = step(listening({ draft: "x" }), { type: "send-requested", paneId: "a" });
+  const stopped = step(sendWait, { type: "worker-status", state: "stopped" });
+  assert.equal(stopped.panes.a.sendAfterFinish, false);
+  assert.equal(stopped.panes.a.pendingSend, false);
+});
+
+test("download failure and cancel apply only to a download", () => {
+  const idle = withPane("a", { draft: "hola" });
+  assert.equal(step(idle, { type: "download-failed", paneId: "a", message: "x" }), idle);
+  assert.equal(step(idle, { type: "download-cancelled", paneId: "a" }), idle);
+});
+
+test("finished only applies to a waiting pane and only arms a send with a draft", () => {
+  const idle = withPane("a", { status: "error", error: "x", session: "s1" });
+  assert.equal(step(idle, { type: "finished", paneId: "a", session: "s1" }), idle);
+  const muted = withPane("a", { session: "s1" });
+  assert.equal(step(muted, { type: "finished", paneId: "a", session: "s1" }), muted);
+  const blank = step(withPane("a", { status: "finishing", session: "s1", sendAfterFinish: true, draft: " " }), { type: "finished", paneId: "a", session: "s1" });
+  assert.equal(blank.panes.a.pendingSend, false);
+});
+
+test("mute-requested capture-ended behaves like the capture-ended action", () => {
+  const s = step(listening(), { type: "mute-requested", paneId: "a", reason: "capture-ended" });
+  assert.equal(s.panes.a.status, "finishing");
+  assert.equal(s.panes.a.error, CAPTURE_ERROR_TEXT.ended);
+});
+
+test("send can be retried from error, and toggle does nothing while a download waits", () => {
+  const failed = step(withPane("a", { status: "error", error: "x", draft: "hola" }), { type: "send-requested", paneId: "a" });
+  assert.equal(failed.panes.a.pendingSend, true);
+  for (const status of ["confirm-download", "downloading"]) {
+    const s = withPane("a", { status });
+    assert.equal(step(s, { type: "toggle-requested", paneId: "a", installed: true, now: 1, session: "z" }), s);
+  }
 });

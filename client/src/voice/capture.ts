@@ -47,29 +47,67 @@ export type CaptureOptions = {
   onEnded(): void;
 };
 
-// Injection points, so the abort path can be tested without a browser.
+type GraphPort = { onmessage: ((event: { data: unknown }) => void) | null; postMessage(message: unknown): void };
+type CaptureGraph = { port: GraphPort; close(): Promise<void> };
+
+// Injection points, so the abort and stop paths can be tested without a browser.
 export type CaptureDeps = {
   getUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream>;
+  openGraph(stream: MediaStream, signal: AbortSignal): Promise<CaptureGraph>;
+  flushTimeoutMs: number;
 };
 
 const SAMPLE_RATE = 16000;
-const FLUSH_TIMEOUT_MS = 2000;
 
 function abortError(): DOMException {
   return new DOMException("Microphone capture was cancelled.", "AbortError");
 }
 
+async function openWebAudioGraph(stream: MediaStream, signal: AbortSignal): Promise<CaptureGraph> {
+  const { default: workletUrl } = await import("./capture-worklet.ts?worker&url");
+  const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+  try {
+    if (context.sampleRate !== SAMPLE_RATE) throw new CaptureError("failed");
+    await context.resume();
+    await context.audioWorklet.addModule(workletUrl);
+    if (signal.aborted) throw abortError();
+    const source = context.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(context, "athena-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+    // The node has to reach the destination to be pulled; a zero gain keeps the microphone out of the speakers.
+    const mute = context.createGain();
+    mute.gain.value = 0;
+    source.connect(node);
+    node.connect(mute);
+    mute.connect(context.destination);
+    return {
+      port: node.port as unknown as GraphPort,
+      close: async () => {
+        source.disconnect();
+        node.disconnect();
+        mute.disconnect();
+        await context.close().catch(() => undefined);
+      },
+    };
+  } catch (error) {
+    void context.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 const browserDeps: CaptureDeps = {
   getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+  openGraph: openWebAudioGraph,
+  flushTimeoutMs: 2000,
 };
 
-export async function startCapture(options: CaptureOptions, deps: CaptureDeps = browserDeps): Promise<CaptureHandle> {
+export async function startCapture(options: CaptureOptions, deps: Partial<CaptureDeps> = {}): Promise<CaptureHandle> {
+  const { getUserMedia, openGraph, flushTimeoutMs } = { ...browserDeps, ...deps };
   const { signal } = options;
   if (signal.aborted) throw abortError();
 
   let stream: MediaStream;
   try {
-    stream = await deps.getUserMedia({
+    stream = await getUserMedia({
       audio: {
         ...(options.deviceId ? { deviceId: { exact: options.deviceId } } : {}),
         channelCount: 1,
@@ -79,6 +117,7 @@ export async function startCapture(options: CaptureOptions, deps: CaptureDeps = 
       },
     });
   } catch (error) {
+    if (signal.aborted) throw abortError();
     throw captureErrorFrom(error);
   }
   const stopTracks = () => { for (const track of stream.getTracks()) track.stop(); };
@@ -88,64 +127,47 @@ export async function startCapture(options: CaptureOptions, deps: CaptureDeps = 
     throw abortError();
   }
 
-  let context: AudioContext | null = null;
+  let graph: CaptureGraph;
   try {
-    const { default: workletUrl } = await import("./capture-worklet.ts?worker&url");
-    context = new AudioContext({ sampleRate: SAMPLE_RATE });
-    if (context.sampleRate !== SAMPLE_RATE) throw new CaptureError("failed");
-    await context.audioWorklet.addModule(workletUrl);
-    if (signal.aborted) throw abortError();
-
-    const source = context.createMediaStreamSource(stream);
-    const node = new AudioWorkletNode(context, "athena-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
-    // The node has to reach the destination to be pulled; a zero gain keeps the microphone out of the speakers.
-    const mute = context.createGain();
-    mute.gain.value = 0;
-    source.connect(node);
-    node.connect(mute);
-    mute.connect(context.destination);
-
-    let stopping = false;
-    let onFlushed: (() => void) | null = null;
-    node.port.onmessage = (event: MessageEvent) => {
-      const data = event.data as unknown;
-      if (data === "flushed") {
-        onFlushed?.();
-        return;
-      }
-      const message = data as { pcm?: Int16Array<ArrayBuffer>; level?: number };
-      if (message.pcm) options.onPcm(message.pcm);
-      if (typeof message.level === "number") options.onLevel(message.level);
-    };
-    const ended = () => { if (!stopping) options.onEnded(); };
-    for (const track of stream.getAudioTracks()) track.addEventListener("ended", ended);
-
-    const liveContext = context;
-    let stopped: Promise<void> | null = null;
-    const stop = () => {
-      stopped ??= (async () => {
-        stopping = true;
-        // Everything the worklet still holds is posted before "flushed", so the last onPcm happens before this resolves.
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
-          onFlushed = () => { clearTimeout(timer); resolve(); };
-          node.port.postMessage("flush");
-        });
-        node.port.onmessage = null;
-        for (const track of stream.getAudioTracks()) track.removeEventListener("ended", ended);
-        source.disconnect();
-        node.disconnect();
-        mute.disconnect();
-        stopTracks();
-        await liveContext.close().catch(() => undefined);
-      })();
-      return stopped;
-    };
-    return { stop };
+    graph = await openGraph(stream, signal);
   } catch (error) {
     stopTracks();
-    if (context) void context.close().catch(() => undefined);
-    if (error instanceof DOMException && error.name === "AbortError" && signal.aborted) throw error;
-    throw captureErrorFrom(error);
+    if (signal.aborted) throw abortError();
+    // Past getUserMedia the device is open, so no failure here means "in use by another app".
+    throw error instanceof CaptureError ? error : new CaptureError("failed");
   }
+
+  let stopping = false;
+  let onFlushed: (() => void) | null = null;
+  graph.port.onmessage = (event) => {
+    const data = event.data;
+    if (data === "flushed") {
+      onFlushed?.();
+      return;
+    }
+    const message = data as { pcm?: Int16Array<ArrayBuffer>; level?: number };
+    if (message.pcm) options.onPcm(message.pcm);
+    if (typeof message.level === "number") options.onLevel(message.level);
+  };
+  const ended = () => { if (!stopping) options.onEnded(); };
+  for (const track of stream.getAudioTracks()) track.addEventListener("ended", ended);
+
+  let stopped: Promise<void> | null = null;
+  const stop = () => {
+    stopped ??= (async () => {
+      stopping = true;
+      // Everything the worklet still holds is posted before "flushed", so the last onPcm happens before this resolves.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, flushTimeoutMs);
+        onFlushed = () => { clearTimeout(timer); resolve(); };
+        graph.port.postMessage("flush");
+      });
+      graph.port.onmessage = null;
+      for (const track of stream.getAudioTracks()) track.removeEventListener("ended", ended);
+      stopTracks();
+      await graph.close();
+    })();
+    return stopped;
+  };
+  return { stop };
 }

@@ -30,22 +30,24 @@ export type DictationState = {
 // Actions that come from something that outlives a click (the worker, the capture) can carry the generation or the
 // session they belong to. A stale one is ignored, so a late event from a stopped session never touches a newer one.
 type Guard = { generation?: number; session?: string | null };
+type Late = { generation: number };
 
 export type DictationAction =
   | { type: "toggle-requested"; paneId: string; installed: boolean; now: number; session: string }
+  // reason only says who muted; "capture-ended" takes the capture-ended branch, every other reason just finishes the pane.
   | { type: "mute-requested"; paneId: string; reason: MuteReason } & Guard
-  | { type: "capture-ended"; paneId: string } & Guard
-  | { type: "error"; paneId: string; message: string } & Guard
-  | { type: "provisional"; paneId: string; text: string } & Guard
-  | { type: "final"; paneId: string; text: string } & Guard
-  | { type: "finished"; paneId: string } & Guard
+  | { type: "capture-ended"; paneId: string } & Guard & Late
+  | { type: "error"; paneId: string; message: string } & Guard & Late
+  | { type: "provisional"; paneId: string; text: string; session: string } & Guard
+  | { type: "final"; paneId: string; text: string; session: string } & Guard
+  | { type: "finished"; paneId: string; session: string } & Guard
   | { type: "send-requested"; paneId: string }
   | { type: "send-started"; paneId: string }
   | { type: "sent"; paneId: string }
   | { type: "send-failed"; paneId: string; message: string }
   | { type: "download-confirmed"; paneId: string }
   | { type: "download-progress"; paneId: string; done: number; total: number }
-  | { type: "download-finished"; paneId: string; now: number; session: string }
+  | { type: "download-finished"; paneId: string }
   | { type: "download-failed"; paneId: string; message: string }
   | { type: "download-cancelled"; paneId: string }
   | { type: "worker-status"; state: "loading" | "ready" | "stopped"; device?: string }
@@ -80,10 +82,27 @@ function withPane(state: DictationState, paneId: string, pane: PaneDictation, li
   return { ...state, panes: { ...state.panes, [paneId]: pane }, listeningPaneId };
 }
 
+// The microphone no longer belongs to this pane.
+const released = (state: DictationState, paneId: string) => (state.listeningPaneId === paneId ? null : state.listeningPaneId);
+
+// A waiting pane gives up: dictated text it still held is kept, and nothing is left armed.
+function failPane(pane: PaneDictation, message: string): PaneDictation {
+  return {
+    ...pane,
+    status: "error",
+    error: message,
+    draft: appendDictated(pane.draft, pane.provisional),
+    provisional: "",
+    containsDictation: pane.containsDictation || pane.provisional.trim() !== "",
+    sendAfterFinish: false,
+    pendingSend: false,
+  };
+}
+
 // The pane stops listening: the microphone closes, but the worker still has audio to finish.
 function finish(state: DictationState, paneId: string, patch: Partial<PaneDictation> = {}): DictationState {
   const pane = state.panes[paneId];
-  return withPane(state, paneId, { ...pane, status: "finishing", ...patch }, state.listeningPaneId === paneId ? null : state.listeningPaneId);
+  return withPane(state, paneId, { ...pane, status: "finishing", ...patch }, released(state, paneId));
 }
 
 function start(state: DictationState, paneId: string, now: number, session: string): DictationState {
@@ -110,7 +129,17 @@ function start(state: DictationState, paneId: string, now: number, session: stri
 
 export function dictationReducer(state: DictationState, action: DictationAction): DictationState {
   if (action.type === "worker-status") {
-    if (action.state === "stopped") return state.workerReady ? { ...state, workerReady: false } : state;
+    if (action.state === "stopped") {
+      const panes: Record<string, PaneDictation> = {};
+      let listeningPaneId = state.listeningPaneId;
+      for (const [id, pane] of Object.entries(state.panes)) {
+        if (pane.status === "loading" || pane.status === "listening" || pane.status === "finishing") {
+          panes[id] = failPane(pane, "Dictation stopped: the voice process ended.");
+          if (listeningPaneId === id) listeningPaneId = null;
+        } else panes[id] = pane;
+      }
+      return { ...state, workerReady: false, panes, listeningPaneId };
+    }
     if (action.state === "loading") return state;
     const cpuMode = action.device === "cpu";
     const panes: Record<string, PaneDictation> = {};
@@ -123,6 +152,7 @@ export function dictationReducer(state: DictationState, action: DictationAction)
   if (action.type === "toggle-requested") {
     const pane = state.panes[action.paneId];
     const status = pane?.status ?? "muted";
+    if (pane && (pane.sending || pane.pendingSend)) return state;
     if (status === "muted" || status === "error") {
       if (!action.installed) return withPane(state, action.paneId, { ...(pane ?? newPane()), status: "confirm-download", trayOpen: true, error: null });
       return start(state, action.paneId, action.now, action.session);
@@ -133,8 +163,9 @@ export function dictationReducer(state: DictationState, action: DictationAction)
 
   if (action.type === "download-finished") {
     const pane = state.panes[action.paneId];
-    if (!pane || pane.status !== "downloading") return state;
-    return start(state, action.paneId, action.now, action.session);
+    if (!pane || pane.status !== "downloading" || pane.sending || pane.pendingSend) return state;
+    // The user clicks the mic to start; a download never opens the microphone by itself.
+    return withPane(state, action.paneId, { ...pane, status: "muted", download: null });
   }
 
   const pane = state.panes[action.paneId];
@@ -145,22 +176,12 @@ export function dictationReducer(state: DictationState, action: DictationAction)
 
   switch (action.type) {
     case "mute-requested":
-      return isActive(pane.status) ? finish(state, action.paneId) : state;
+      if (!isActive(pane.status)) return state;
+      return finish(state, action.paneId, action.reason === "capture-ended" ? { error: CAPTURE_ERROR_TEXT.ended } : {});
     case "capture-ended":
       return isActive(pane.status) ? finish(state, action.paneId, { error: CAPTURE_ERROR_TEXT.ended }) : state;
-    case "error": {
-      const provisional = pane.provisional;
-      return withPane(state, action.paneId, {
-        ...pane,
-        status: "error",
-        error: action.message,
-        draft: appendDictated(pane.draft, provisional),
-        provisional: "",
-        containsDictation: pane.containsDictation || provisional.trim() !== "",
-        sendAfterFinish: false,
-        pendingSend: false,
-      }, state.listeningPaneId === action.paneId ? null : state.listeningPaneId);
-    }
+    case "error":
+      return withPane(state, action.paneId, failPane(pane, action.message), released(state, action.paneId));
     case "provisional":
       if (pane.status !== "loading" && pane.status !== "listening" && pane.status !== "finishing") return state;
       return withPane(state, action.paneId, { ...pane, provisional: action.text });
@@ -173,14 +194,14 @@ export function dictationReducer(state: DictationState, action: DictationAction)
         containsDictation: true,
       });
     case "finished":
-      if (pane.status === "muted" || pane.status === "error") return state;
+      if (!isActive(pane.status) && pane.status !== "finishing") return state;
       return withPane(state, action.paneId, {
         ...pane,
         status: "muted",
         provisional: "",
         sendAfterFinish: false,
-        pendingSend: pane.pendingSend || pane.sendAfterFinish,
-      }, state.listeningPaneId === action.paneId ? null : state.listeningPaneId);
+        pendingSend: pane.pendingSend || (pane.sendAfterFinish && pane.draft.trim() !== ""),
+      }, released(state, action.paneId));
 
     case "send-requested":
       if (pane.sending || pane.pendingSend) return state;
@@ -193,6 +214,7 @@ export function dictationReducer(state: DictationState, action: DictationAction)
     case "send-started":
       return withPane(state, action.paneId, { ...pane, sending: true, pendingSend: false, error: null });
     case "sent":
+      if (!pane.sending) return state;
       return withPane(state, action.paneId, {
         ...pane,
         status: pane.status === "error" ? "muted" : pane.status,
@@ -204,6 +226,7 @@ export function dictationReducer(state: DictationState, action: DictationAction)
         error: null,
       });
     case "send-failed":
+      if (!pane.sending) return state;
       return withPane(state, action.paneId, { ...pane, status: "error", error: action.message, sending: false, pendingSend: false });
 
     case "download-confirmed":
@@ -213,8 +236,10 @@ export function dictationReducer(state: DictationState, action: DictationAction)
       if (pane.status !== "downloading") return state;
       return withPane(state, action.paneId, { ...pane, download: { done: action.done, total: action.total } });
     case "download-failed":
+      if (pane.status !== "confirm-download" && pane.status !== "downloading") return state;
       return withPane(state, action.paneId, { ...pane, status: "error", error: action.message, download: null });
     case "download-cancelled":
+      if (pane.status !== "confirm-download" && pane.status !== "downloading") return state;
       return withPane(state, action.paneId, { ...pane, status: "muted", download: null });
 
     case "draft-edited":
@@ -223,6 +248,7 @@ export function dictationReducer(state: DictationState, action: DictationAction)
     case "hide-tray":
       return withPane(state, action.paneId, { ...pane, trayOpen: false });
     case "clear":
+      if (pane.sending) return state;
       return withPane(state, action.paneId, {
         ...pane,
         status: isActive(pane.status) || pane.status === "finishing" ? pane.status : "muted",

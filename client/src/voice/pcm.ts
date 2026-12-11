@@ -4,7 +4,7 @@ export function floatToPcm16(input: Float32Array): Int16Array<ArrayBuffer> {
   const out = new Int16Array(new ArrayBuffer(input.length * 2));
   for (let i = 0; i < input.length; i += 1) {
     const sample = input[i];
-    if (!(sample === sample)) continue; // NaN stays 0
+    if (Number.isNaN(sample)) continue; // NaN stays 0
     const clamped = sample > 1 ? 1 : sample < -1 ? -1 : sample;
     out[i] = Math.round(clamped * 32767);
   }
