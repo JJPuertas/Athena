@@ -530,6 +530,7 @@ const browserFallback: WorkspaceApi = {
 };
 
 function fallbackVoiceStatus(): VoiceComponentsStatus {
+  // The downloadBytes literal mirrors voice-install.ts, which the renderer cannot import.
   return { supported: false, installed: false, bytes: 0, downloadBytes: 3_643_998_598, directory: "" };
 }
 

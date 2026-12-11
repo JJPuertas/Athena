@@ -1,7 +1,7 @@
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { backendPathEnv, resolveBackendParent } from "./backend.js";
+import { backendPathEnv, mergePythonPath, resolveBackendParent } from "./backend.js";
 import { defaultPythonExecutable } from "./platform.js";
 
 /** The voice process is stopped after this long without a dictation session. */
@@ -87,11 +87,10 @@ export function resolveVoiceLaunch(appRoot: string, voiceDir: string, mode: "wor
     process.env.CONTEXT_WORKSPACE_PYTHON?.trim() ||
     defaultPythonExecutable();
   const backendParent = resolveBackendParent(appRoot);
-  const existing = process.env.PYTHONPATH;
   return {
     command: python,
     args: ["-m", mode === "worker" ? "backend.voice.worker" : "backend.voice.install", "--voice-dir", voiceDir],
-    env: { ...env, PYTHONPATH: existing ? `${backendParent}${path.delimiter}${existing}` : backendParent },
+    env: { ...env, PYTHONPATH: mergePythonPath(backendParent, process.env.PYTHONPATH) },
     cwd: backendParent,
   };
 }
@@ -100,6 +99,8 @@ type VoiceWorkerOptions = {
   launch: () => VoiceLaunch;
   onEvent: (event: VoiceEvent) => void;
   idleMs?: number;
+  /** How long stop() waits for the process to exit before it kills it outright. */
+  stopTimeoutMs?: number;
   spawnImpl?: typeof nodeSpawn;
 };
 
@@ -115,12 +116,22 @@ export class VoiceWorkerHost {
   private running: Running | null = null;
   private active: string | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
+  private refusal: string | null = null;
 
   constructor(options: VoiceWorkerOptions) {
     this.options = options;
   }
 
+  /** While a reason is set, start() refuses with that message instead of launching the process. */
+  refuseStarts(reason: string | null): void {
+    this.refusal = reason;
+  }
+
   start(session: string, corrections: [string, string][]): void {
+    if (this.refusal !== null) {
+      this.options.onEvent({ event: "error", session, message: this.refusal });
+      return;
+    }
     this.clearIdleTimer();
     const running = this.running ?? this.spawnWorker();
     if (!running) return;
@@ -155,12 +166,27 @@ export class VoiceWorkerHost {
     this.armIdleTimer();
   }
 
+  /** Cancels whatever session is active, e.g. because the window that was dictating went away. */
+  cancelActive(): void {
+    if (this.active !== null) this.cancel(this.active);
+  }
+
   /** Quit: ask the process to shut down and kill it. */
   dispose(): void {
     void this.stop();
   }
 
-  /** Asks the process to shut down, kills it and resolves once it has exited. Nothing is reported. */
+  /** Stops the process for good reason and tells the renderer: an error for the active session, then stopped. */
+  async stopAndReport(message: string): Promise<void> {
+    const session = this.active;
+    const hadProcess = this.running !== null;
+    await this.stop();
+    if (!hadProcess) return;
+    if (session !== null) this.options.onEvent({ event: "error", session, message });
+    this.options.onEvent({ event: "status", state: "stopped" });
+  }
+
+  /** Asks the process to shut down, kills it and resolves once it has gone (or after a timeout). Nothing is reported. */
   stop(): Promise<void> {
     this.clearIdleTimer();
     const running = this.running;
@@ -173,8 +199,21 @@ export class VoiceWorkerHost {
         resolve();
         return;
       }
-      child.once("exit", () => resolve());
-      child.once("error", () => resolve());
+      let timer: NodeJS.Timeout | null = null;
+      const done = () => {
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      child.once("close", done);
+      child.once("error", done);
+      timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone.
+        }
+        done();
+      }, this.options.stopTimeoutMs ?? 5_000);
       try {
         child.stdin?.write(encodeVoiceFrame(FRAME_COMMAND, Buffer.from('{"cmd":"shutdown"}')));
       } catch {
@@ -202,9 +241,18 @@ export class VoiceWorkerHost {
     child.stdout?.on("error", () => undefined);
     child.stderr?.on("data", () => undefined); // read and thrown away: it can carry library noise
     child.stderr?.on("error", () => undefined);
-    child.stdin?.on("error", () => this.handleDeath(running));
-    child.once("error", () => this.handleDeath(running));
-    child.once("exit", () => this.handleDeath(running));
+    // A broken pipe only means the process is going: kill it and let its end report the real exit code.
+    child.stdin?.on("error", () => {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+    });
+    child.once("error", () => this.handleDeath(running, "Dictation could not start: the voice process failed to launch."));
+    // "close", not "exit": by then everything the process wrote has been read.
+    child.once("close", (code: number | null, signal: string | null) =>
+      this.handleDeath(running, `Dictation stopped: the voice process exited (code ${code ?? signal ?? "unknown"}).`));
     return running;
   }
 
@@ -221,15 +269,18 @@ export class VoiceWorkerHost {
   }
 
   /** The process died or its pipe broke. Several signals can say so; only the first one counts. */
-  private handleDeath(running: Running): void {
+  private handleDeath(running: Running, message: string): void {
     if (this.running !== running) return;
     this.running = null;
     this.clearIdleTimer();
     const session = this.active;
     this.active = null;
-    const code = running.child.exitCode ?? "unknown";
-    running.child.kill();
-    this.options.onEvent({ event: "error", session, message: `Dictation stopped: the voice process exited (code ${code}).` });
+    try {
+      running.child.kill();
+    } catch {
+      // Already gone.
+    }
+    this.options.onEvent({ event: "error", session, message });
     this.options.onEvent({ event: "status", state: "stopped" });
   }
 
@@ -253,7 +304,11 @@ export class VoiceWorkerHost {
     try {
       accepted = stdin.write(frame);
     } catch {
-      this.handleDeath(running);
+      try {
+        running.child.kill();
+      } catch {
+        // Already gone.
+      }
       return;
     }
     if (!accepted) {

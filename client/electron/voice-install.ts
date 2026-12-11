@@ -129,7 +129,7 @@ export function installVoiceComponents(
 
   const done = new Promise<void>((resolve, reject) => {
     child.once("error", () => reject(new Error("The voice download could not start.")));
-    child.once("exit", (code) => {
+    child.once("close", (code) => { // "close": the last lines the installer wrote have been read
       if (cancelled) {
         const error = new Error("The voice download was cancelled.");
         error.name = "VoiceInstallCancelled";

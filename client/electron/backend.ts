@@ -309,7 +309,7 @@ export function backendPathEnv(): Record<string, string> {
   return { [key]: fs.existsSync(bin) ? mergePathEntries(current, bin) : current };
 }
 
-function mergePythonPath(backendParent: string, existing: string | undefined): string {
+export function mergePythonPath(backendParent: string, existing: string | undefined): string {
   return existing ? `${backendParent}${path.delimiter}${existing}` : backendParent;
 }
 

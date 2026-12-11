@@ -40,13 +40,15 @@ class FakeChild extends EventEmitter {
   release() {
     for (const callback of this.pendingCallbacks.splice(0)) callback();
   }
-  kill() {
+  kill(signal) {
     this.killed += 1;
+    this.lastSignal = signal;
     return true;
   }
   die(code) {
     this.exitCode = code;
     this.emit("exit", code, null);
+    this.emit("close", code, null);
   }
   say(event) {
     this.stdout.write(`${JSON.stringify(event)}\n`);
@@ -156,6 +158,7 @@ test("unexpected exit reports one error and the next start respawns", async () =
   first.die(3); // the process exits...
   first.stdin.destroy(new Error("EPIPE")); // ...the pipe breaks...
   first.emit("error", new Error("late failure")); // ...and the process reports it as well
+  first.emit("close", 3, null);
   await tick();
   assert.deepEqual(events, [
     { event: "error", session: "a", message: "Dictation stopped: the voice process exited (code 3)." },
@@ -164,6 +167,102 @@ test("unexpected exit reports one error and the next start respawns", async () =
   host.start("b", []);
   assert.equal(children.length, 2);
   assert.deepEqual(children[1].commands(), [{ cmd: "start", session: "b", corrections: [] }]);
+  host.dispose();
+});
+
+test("a pipe error alone reports nothing and kills the child; a later child error reports once", async () => {
+  const { host, children, events } = makeHost();
+  host.start("a", []);
+  const child = children[0];
+  child.stdin.destroy(new Error("EPIPE"));
+  await tick();
+  assert.deepEqual(events, [], "nothing is reported until the process has ended");
+  assert.equal(child.killed >= 1, true);
+  child.emit("error", new Error("late"));
+  child.die(7);
+  assert.deepEqual(events.map((event) => event.message ?? event.state), [
+    "Dictation could not start: the voice process failed to launch.",
+    "stopped",
+  ]);
+});
+
+test("a pipe error then an exit gives exactly one error with the real code and one stopped", async () => {
+  const { host, children, events } = makeHost();
+  host.start("a", []);
+  children[0].stdin.destroy(new Error("EPIPE"));
+  await tick();
+  children[0].die(7);
+  assert.deepEqual(events, [
+    { event: "error", session: "a", message: "Dictation stopped: the voice process exited (code 7)." },
+    { event: "status", state: "stopped" },
+  ]);
+});
+
+test("a process that fails to launch reports it once, then stopped", () => {
+  const { host, children, events } = makeHost();
+  host.start("a", []);
+  children[0].emit("error", Object.assign(new Error("spawn voice ENOENT"), { code: "ENOENT" }));
+  children[0].die(-4058);
+  assert.deepEqual(events, [
+    { event: "error", session: "a", message: "Dictation could not start: the voice process failed to launch." },
+    { event: "status", state: "stopped" },
+  ]);
+  host.start("b", []);
+  assert.equal(children.length, 2);
+});
+
+test("starts are refused with an error while the components are being removed", () => {
+  const { host, children, events } = makeHost();
+  host.refuseStarts("Voice components are being removed.");
+  host.start("a", [["x", "y"]]);
+  assert.equal(children.length, 0, "the process is not respawned");
+  assert.deepEqual(events, [{ event: "error", session: "a", message: "Voice components are being removed." }]);
+  host.refuseStarts(null);
+  host.start("b", []);
+  assert.equal(children.length, 1);
+  host.dispose();
+});
+
+test("stopAndReport tells the renderer: an error for the active session, then stopped", async () => {
+  const { host, children, events } = makeHost();
+  host.start("a", []);
+  const stopping = host.stopAndReport("Dictation stopped: the voice components were removed.");
+  children[0].die(null);
+  await stopping;
+  assert.deepEqual(events, [
+    { event: "error", session: "a", message: "Dictation stopped: the voice components were removed." },
+    { event: "status", state: "stopped" },
+  ]);
+  events.length = 0;
+  await host.stopAndReport("unused");
+  assert.deepEqual(events, [], "nothing to report when no process was running");
+});
+
+test("stopAndReport without an active session only reports stopped", async () => {
+  const { host, children, events } = makeHost();
+  host.start("a", []);
+  children[0].say({ event: "finished", session: "a" });
+  await tick();
+  events.length = 0;
+  const stopping = host.stopAndReport("unused");
+  children[0].die(null);
+  await stopping;
+  assert.deepEqual(events, [{ event: "status", state: "stopped" }]);
+});
+
+test("stop cannot hang on a process that never exits", async () => {
+  const { host, children } = makeHost({ host: { stopTimeoutMs: 30 } });
+  host.start("a", []);
+  await host.stop(); // the fake never emits close
+  assert.equal(children[0].lastSignal, "SIGKILL");
+});
+
+test("cancelActive cancels the session of a renderer that went away", () => {
+  const { host, children } = makeHost();
+  host.cancelActive(); // nothing is running: harmless
+  host.start("a", []);
+  host.cancelActive();
+  assert.deepEqual(children[0].commands().at(-1), { cmd: "cancel", session: "a" });
   host.dispose();
 });
 
@@ -217,7 +316,7 @@ test("overflow stops the session with an error and a cancel", async () => {
   }
   const commands = child.commands();
   assert.deepEqual(commands.at(-1), { cmd: "cancel", session: "a" });
-  assert.ok(child.frames().filter((frame) => frame.kind === 2).length < 10, "queued audio was dropped");
+  assert.equal(child.frames().filter((frame) => frame.kind === 2).length, 0, "no stale audio is written after the cancel");
   host.dispose();
 });
 
@@ -309,6 +408,15 @@ test("voice channels with dictated text stay out of the IPC breadcrumbs", () => 
     assert.ok(source.includes(`ipcMain.on("${channel}"`), `${channel} is registered with ipcMain.on`);
     assert.equal(source.includes(`handle("${channel}"`), false, `${channel} does not go through handle()`);
   }
+  // The renderer going away cancels its session; the install is cancelled at quit; status is polled, so it is hot.
+  assert.match(source, /sender\.once\("destroyed"/);
+  assert.match(source, /sender\.on\("render-process-gone"/);
+  const flat = source.replace(/\r?\n\s*/g, " ");
+  assert.ok(flat.includes("disposeVoiceWorker(): void { voiceInstallation?.cancel();"));
+  assert.ok(flat.includes('IPC_HOT_CHANNELS = new Set([ "voice:status"'));
+  const preload = fs.readFileSync(new URL("../electron/preload.ts", import.meta.url), "utf8");
+  assert.match(preload, /onVoiceEvent = createIpcSubscription/);
+  assert.match(preload, /onVoiceInstallProgress = createIpcSubscription/);
   // The invoke channels carry no text in their arguments.
   for (const channel of ["voice:status", "voice:install", "voice:cancelInstall", "voice:remove"]) {
     assert.ok(source.includes(`handle("${channel}"`), `${channel} is registered with handle()`);

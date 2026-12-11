@@ -301,11 +301,8 @@ const onAttentionActivate = createIpcSubscription<AttentionActivatePayload>("att
 const onWorkspaceOpen = createIpcSubscription<{ workspace: WorkspacePath; select: boolean }>("workspace:open");
 const onWorkspaceClose = createIpcSubscription<{ workspace: WorkspacePath }>("workspace:close");
 
-function subscribeToChannel<T>(channel: string, callback: (payload: T) => void): () => void {
-  const listener = (_event: Electron.IpcRendererEvent, payload: T) => callback(payload);
-  ipcRenderer.on(channel, listener);
-  return () => ipcRenderer.removeListener(channel, listener);
-}
+const onVoiceEvent = createIpcSubscription<VoiceEvent>("voice:event");
+const onVoiceInstallProgress = createIpcSubscription<VoiceInstallProgress>("voice:installProgress");
 
 const api: WorkspaceApi = {
   getBackendState: () => ipcRenderer.invoke("backend:getState"),
@@ -367,12 +364,12 @@ const api: WorkspaceApi = {
   voiceInstall: () => ipcRenderer.invoke("voice:install"),
   voiceCancelInstall: () => ipcRenderer.invoke("voice:cancelInstall"),
   voiceRemove: () => ipcRenderer.invoke("voice:remove"),
-  onVoiceInstallProgress: (callback) => subscribeToChannel("voice:installProgress", callback),
+  onVoiceInstallProgress,
   voiceStart: (session, corrections) => ipcRenderer.send("voice:start", session, corrections),
   voiceAudio: (session, pcm) => ipcRenderer.send("voice:audio", session, pcm),
   voiceFinish: (session) => ipcRenderer.send("voice:finish", session),
   voiceCancel: (session) => ipcRenderer.send("voice:cancel", session),
-  onVoiceEvent: (callback) => subscribeToChannel("voice:event", callback),
+  onVoiceEvent,
 };
 
 contextBridge.exposeInMainWorld("contextWorkspace", api);

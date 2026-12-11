@@ -146,9 +146,11 @@ let voiceHost: VoiceWorkerHost | null = null;
 let voiceRenderer: Electron.WebContents | null = null;
 let voiceInstallation: { cancel(): void } | null = null;
 let voiceRemoving = false;
+const voiceRenderersWatched = new WeakSet<Electron.WebContents>();
 
 /** Quit: the voice process must not outlive the app. */
 export function disposeVoiceWorker(): void {
+  voiceInstallation?.cancel();
   voiceHost?.dispose();
   voiceHost = null;
 }
@@ -178,10 +180,25 @@ function registerVoiceIpc(appRoot: string, handle: (channel: string, listener: P
   };
   const status = (): VoiceComponentsStatus => voiceComponentsStatus(voiceDirectory());
 
+  // A renderer that reloads or closes cannot stop its dictation, so its session is cancelled for it.
+  const cancelWhenRendererGoes = (sender: Electron.WebContents): void => {
+    if (voiceRenderersWatched.has(sender)) return;
+    voiceRenderersWatched.add(sender);
+    const goneListener = (): void => {
+      if (voiceRenderer !== sender) return;
+      voiceHost?.cancelActive();
+      voiceRenderer = null;
+    };
+    sender.once("destroyed", goneListener);
+    sender.on("render-process-gone", goneListener);
+    sender.on("did-navigate", goneListener);
+  };
+
   ipcMain.on("voice:start", (event, session: unknown, corrections: unknown) => {
     if (typeof session !== "string" || !session) return;
     voiceRenderer = event.sender;
-    host().start(session, parseVoiceCorrections(corrections));
+    cancelWhenRendererGoes(event.sender);
+    host().start(session, parseVoiceCorrections(corrections)); // refuses by itself while components are removed
   });
   ipcMain.on("voice:audio", (_event, session: unknown, pcm: unknown) => {
     if (typeof session !== "string" || !voiceHost) return;
@@ -216,10 +233,12 @@ function registerVoiceIpc(appRoot: string, handle: (channel: string, listener: P
   handle("voice:remove", async (): Promise<VoiceComponentsStatus> => {
     if (voiceInstallation || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
     voiceRemoving = true;
+    host().refuseStarts("Voice components are being removed.");
     try {
-      await removeVoiceComponents(voiceDirectory(), () => (voiceHost ? voiceHost.stop() : Promise.resolve()));
+      await removeVoiceComponents(voiceDirectory(), () => host().stopAndReport("Dictation stopped: the voice components were removed."));
     } finally {
       voiceRemoving = false;
+      host().refuseStarts(null);
     }
     return status();
   });
@@ -564,6 +583,7 @@ const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboa
 // Per-keystroke, per-resize, list and polling channels. Everything else is
 // written through synchronously before its handler runs.
 const IPC_HOT_CHANNELS = new Set([
+  "voice:status",
   "embeddedTerminal:write",
   "embeddedTerminal:resize",
   "embeddedTerminal:list",
