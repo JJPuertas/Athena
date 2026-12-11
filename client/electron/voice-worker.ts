@@ -243,7 +243,20 @@ export class VoiceWorkerHost {
         // Already gone.
       }
     });
-    child.on("error", () => this.handleDeath(running, "Dictation could not start: the voice process failed to launch."));
+    let spawned = false;
+    child.once("spawn", () => { spawned = true; });
+    child.on("error", () => {
+      if (this.running !== running) return;
+      if (!spawned) {
+        this.handleDeath(running, "Dictation could not start: the voice process failed to launch.");
+        return;
+      }
+      // A failed signal is also an error. It does not mean the process released the model or the DLLs.
+      const session = this.active;
+      void this.stop().catch(() => undefined);
+      this.options.onEvent({ event: "error", session, message: "Dictation stopped: the voice process failed." });
+      this.options.onEvent({ event: "status", state: "stopped" });
+    });
     // "close", not "exit": by then everything the process wrote has been read.
     child.once("close", (code: number | null, signal: string | null) =>
       this.handleDeath(running, `Dictation stopped: the voice process exited (code ${code ?? signal ?? "unknown"}).`));

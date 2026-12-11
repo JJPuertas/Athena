@@ -486,3 +486,18 @@ test("the runtime smoke reports a closed input pipe and stops writing", async ()
   assert.equal(failed, true);
   await assert.rejects(send(Buffer.of(2)), /input/);
 });
+
+test("an error after spawn holds removal until the child really closes", async () => {
+  const { host, children, events } = makeHost({ host: { stopTimeoutMs: 8 } });
+  host.start("x", []);
+  const child = children[0];
+  child.emit("spawn");
+  child.emit("error", new Error("could not signal"));
+  await assert.rejects(host.stop(), /did not exit/);
+  assert.match(events[0].message, /stopped/);
+  assert.doesNotMatch(events[0].message, /launch/);
+  child.die(1);
+  host.start("y", []);
+  assert.equal(children.length, 2);
+  children[1].die(0);
+});
