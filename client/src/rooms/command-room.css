@@ -662,6 +662,55 @@
 }
 .dictationActions .primaryButton span { opacity: .7; }
 
+/* The chat view's strip: the tray's header and blocks between the conversation and the composer, which takes the
+   dictated text instead of a tray (Ruling 3). The same surface, border and spacing as the tray. While the pane
+   dictates nothing in it changes height (the status changes in place, the meter only scales, the grey words keep
+   their lines), so the composer below never moves; the conversation above gives it its room. */
+.dictationStrip {
+  container: dictationStrip / inline-size;
+  min-height: 0;
+  padding: 7px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  animation: athenaFadeIn var(--dur-2) ease;
+}
+/* Its row may give way, never the form's: in a pane too short for both, the notices scroll inside the strip. */
+.embeddedChatTerminal:has(> .dictationStrip) { grid-template-rows: auto minmax(0, 1fr) minmax(0, auto) auto; }
+.dictationStrip[data-status="listening"] { border-top-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+.dictationStrip[data-status="listening"] .dictationStatus { color: var(--text); }
+/* A short pane: one row, the grey words beside the status on a single line. The conversation keeps what little room
+   is left; its "get started" hint, cut to a sliver there, is left out. */
+.dictationStrip[data-compact="true"] { padding: 5px 10px 6px; gap: 4px; }
+.embeddedChatTerminal:has(> .dictationStrip[data-compact="true"]) .chatEmptyState { visibility: hidden; }
+.dictationStrip[data-compact="true"] .dictationHeader { justify-content: flex-start; }
+.dictationStrip[data-compact="true"] .dictationHeader .dictationProvisional {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 1lh;
+  margin: 0;
+}
+/* The status keeps its room; the hint on the right gives way first, and goes in a short or narrow pane. */
+.dictationStrip .dictationStatus { flex: 0 0 auto; }
+.dictationStripAside {
+  min-width: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+.dictationStripAside .dictationHint { flex: 0 1 auto; }
+.dictationStrip[data-compact="true"] .dictationHint { display: none; }
+@container dictationStrip (max-width: 380px) {
+  .dictationStripAside .dictationHint { display: none; }
+}
+
 .terminalPaneResizeHandle {
   position: absolute;
   z-index: 4;

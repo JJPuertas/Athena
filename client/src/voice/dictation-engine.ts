@@ -153,6 +153,9 @@ export class DictationEngine {
     for (const paneId of Object.keys(this.state.panes)) this.mute(paneId, reason);
   };
 
+  /** The components as the main process reported them elsewhere (Settings, after a removal): the next start uses them. */
+  readonly adoptComponents = (status: VoiceComponentsStatus) => this.setComponents(status);
+
   readonly send = (session: Pick<EmbeddedTerminalSession, "id">) => this.dispatch({ type: "send-requested", paneId: session.id });
   readonly setDraft = (paneId: string, draft: string) => this.dispatch({ type: "draft-edited", paneId, draft });
   readonly hideTray = (paneId: string) => this.dispatch({ type: "hide-tray", paneId });

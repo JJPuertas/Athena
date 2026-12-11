@@ -6,6 +6,8 @@ import "@fontsource-variable/jetbrains-mono/wght.css";
 import "../../src/styles/tokens.css";
 import "../../src/styles/themes.css";
 import "../../src/styles.css";
+// Pure (no electron import): what the main process's IPC breadcrumb file keeps of a call.
+import { isRedactedIpcChannel, summarizeIpcArgs } from "../../electron/ipc-redaction";
 
 // The whole App on the browser fallback of the desktop API (no Electron), with the workspaces an
 // older Athena left behind: two open tabs and a last workspace, but no project catalog yet.
@@ -205,6 +207,9 @@ const voice = {
   log: [] as string[],
   installCalls: 0,
   cancelInstallCalls: 0,
+  // Settings › Dictation › Remove: how often it was asked, and a reason to refuse the next removals with.
+  removeCalls: 0,
+  failRemove: null as string | null,
   // A delay before the submit settles, and a reason to reject it with (as Electron reports a rejected call) or to
   // throw synchronously.
   submitDelayMs: 0,
@@ -244,6 +249,12 @@ desktop.voiceCancelInstall = async () => {
   voice.cancelInstallCalls += 1;
   voice.failInstall("The voice download was cancelled.");
 };
+desktop.voiceRemove = async () => {
+  voice.removeCalls += 1;
+  if (voice.failRemove) throw new Error(`Error invoking remote method 'voice:remove': Error: ${voice.failRemove}`);
+  voice.installed = false;
+  return voiceStatus();
+};
 desktop.onVoiceInstallProgress = (listener) => {
   installListeners.add(listener);
   return () => installListeners.delete(listener);
@@ -279,9 +290,19 @@ desktop.submitDictation = (id, text) => {
   })();
 };
 
+// What the main process's IPC breadcrumb file (ipc-breadcrumb.json) would keep of each preference the renderer saves
+// through preferences:set: the same summary the real handle() wrapper builds.
+const preferenceBreadcrumbs: unknown[][] = [];
+const savePreference = desktop.setPreference.bind(desktop);
+desktop.setPreference = (key, value) => {
+  preferenceBreadcrumbs.push(summarizeIpcArgs([key, value], isRedactedIpcChannel("preferences:set")));
+  return savePreference(key, value);
+};
+
 (window as any).appTest = {
   voice,
   terminalIo,
+  preferenceBreadcrumbs,
   paneIds: () => [...panes.keys()],
   // The pane's program printed this.
   emitOutput(id: string, data: string) {

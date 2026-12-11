@@ -36,6 +36,7 @@ import {
   type GraphicsRuntimeStatus,
   type PerformanceDiagnostics,
   type UnrestoredEmbeddedTerminal,
+  type VoiceComponentsStatus,
   type WorkspacePath,
 } from "./electron";
 import { AthenaMark } from "./components/AthenaMark";
@@ -123,6 +124,8 @@ import {
   parseUiTheme,
   projectCatalogStorageKey,
   readDensity,
+  readDictationCorrections,
+  readDictationDevice,
   readInterfaceMode,
   readNotificationPreferences,
   readProjectCatalog,
@@ -135,6 +138,8 @@ import {
   upsertWorkspace,
   workspaceListStorageKey,
   writeDensity,
+  writeDictationCorrections,
+  writeDictationDevice,
   writeInterfaceMode,
   writeNotificationPreferences,
   writeProjectCatalog,
@@ -173,9 +178,6 @@ const launchableAgents: Array<{ kind: EmbeddedTerminalKind; label: string; grid:
 ];
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "context-workspace:sidebarCollapsed";
-
-// Dictation runs with the system microphone and no corrections until the Dictation settings exist.
-const NO_DICTATION_CORRECTIONS: [string, string][] = [];
 
 // Leaving the Command Room, opening the projects screen or switching workspace mutes the pane that is listening:
 // dictation never goes on out of sight. Its text stays in its tray.
@@ -290,6 +292,11 @@ export function App() {
   const [revealPaneRequest, setRevealPaneRequest] = useState<{ id: string; nonce: number } | null>(null);
   const toasts = useToasts();
   const [notificationPreferences, setNotificationPreferencesState] = useState<NotificationPreferences>(() => readNotificationPreferences());
+  // Settings › Dictation. The microphone and the corrections reach the dictation engine through its provider; the
+  // components are read from the main process while the section shows.
+  const [dictationDevice, setDictationDeviceState] = useState<string | null>(() => readDictationDevice());
+  const [dictationCorrections, setDictationCorrectionsState] = useState<[string, string][]>(() => readDictationCorrections());
+  const [voiceComponents, setVoiceComponents] = useState<VoiceComponentsStatus | null>(null);
   const [layoutResetNonce, setLayoutResetNonce] = useState(0);
   const [installingHermes, setInstallingHermes] = useState(false);
   const [performanceDiagnostics, setPerformanceDiagnostics] = useState<PerformanceDiagnostics | null>(null);
@@ -410,6 +417,26 @@ export function App() {
     writeNotificationPreferences(preferences);
     // Picking a sound plays it.
     if (preferences.sound !== previous.sound) playAttentionSound("action", preferences.sound, preferences.volume, { force: true });
+  }
+
+  function setDictationDevice(id: string | null) {
+    setDictationDeviceState(id);
+    writeDictationDevice(id);
+  }
+
+  function setDictationCorrections(list: [string, string][]) {
+    setDictationCorrectionsState(list);
+    writeDictationCorrections(list);
+  }
+
+  // A removal stops the voice process first (Ruling 39). Whatever happens, the section then shows what is on disk.
+  async function removeVoiceComponents() {
+    try {
+      setVoiceComponents(await desktop.voiceRemove());
+    } catch (error) {
+      void desktop.voiceStatus().then(setVoiceComponents).catch(() => undefined);
+      throw error;
+    }
   }
 
   function clearWorkspaceAttention(nextWorkspace: WorkspacePath | string) {
@@ -776,6 +803,14 @@ export function App() {
   useEffect(() => {
     if (activeRoom === "settings") void refreshAgentClis();
   }, [activeRoom, refreshAgentClis]);
+
+  // Settings › Dictation reads the voice components each time it opens: a pane may have downloaded them meanwhile.
+  useEffect(() => {
+    if (activeRoom !== "settings" || settingsSection !== "dictation") return undefined;
+    let live = true;
+    desktop.voiceStatus().then((status) => { if (live) setVoiceComponents(status); }, () => undefined);
+    return () => { live = false; };
+  }, [activeRoom, settingsSection]);
 
   useEffect(() => {
     const removeSession = desktop.onEmbeddedTerminalSession((session) => {
@@ -1476,7 +1511,12 @@ export function App() {
   }
 
   return (
-    <DictationProvider deviceId={null} corrections={NO_DICTATION_CORRECTIONS} sessions={embeddedSessions}>
+    <DictationProvider
+      deviceId={dictationDevice}
+      corrections={dictationCorrections}
+      sessions={embeddedSessions}
+      components={voiceComponents}
+    >
       <DictationLeaveGuard activeRoom={activeRoom} projectsVisible={projectsVisible} workspace={workspace} />
       <div className="appFrame">
         <AppTitleBar
@@ -1595,6 +1635,12 @@ export function App() {
                         onThemeChange={setUiTheme}
                         onDensityChange={setDensity}
                         onTerminalAppearanceChange={setTerminalAppearance}
+                        dictationDevice={dictationDevice}
+                        onDictationDeviceChange={setDictationDevice}
+                        dictationCorrections={dictationCorrections}
+                        onDictationCorrectionsChange={setDictationCorrections}
+                        voiceComponents={voiceComponents}
+                        onRemoveVoiceComponents={removeVoiceComponents}
                         onSectionChange={setSettingsSection}
                         onGraphicsPreferenceChange={updateGraphicsPreference}
                         notificationPreferences={notificationPreferences}

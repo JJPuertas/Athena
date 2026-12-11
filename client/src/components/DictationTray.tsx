@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { CircleCheck, Download, LoaderCircle, MicOff, TriangleAlert } from "lucide-react";
 import type { EmbeddedTerminalSession } from "../electron";
 import { isListening, type PaneDictation } from "../voice/dictation-state";
@@ -27,8 +27,8 @@ export function keyboardIsFree(): boolean {
   return !active || active === document.body;
 }
 
-// Decimal units, like the sizes the download reports (3.6 GB).
-function formatSize(bytes: number): string {
+// Decimal units, like the sizes the download reports (3.6 GB). Settings › Dictation shows the size on disk with it.
+export function formatVoiceSize(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`;
 }
 
@@ -98,13 +98,28 @@ export function DictationTray({ session, paneShowsTerminal, focusRequest, onFocu
 // Below this pane height the tray goes compact: the status joins the footer and the grey line keeps one line, so
 // the text box, the grey line and Send all fit in half the pane (205 px is the smallest pane). Above it the full
 // tray's minimum (header, one line of text, two grey lines, footer, a notice block) fits in half.
-const COMPACT_PANE_HEIGHT = 320;
+export const COMPACT_PANE_HEIGHT = 320;
 const DRAFT_MIN_LINES = 3;
 const DRAFT_MAX_LINES = 6;
 
+/** The height of the agent pane the element sits in, kept current as the pane is resized; null until measured. */
+export function usePaneHeight(elementRef: { current: HTMLElement | null }): number | null {
+  const [paneHeight, setPaneHeight] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const paneElement = elementRef.current?.closest<HTMLElement>("[data-pane-id]");
+    if (!paneElement) return undefined;
+    const measure = () => setPaneHeight(Math.round(paneElement.getBoundingClientRect().height));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(paneElement);
+    return () => observer.disconnect();
+  }, []);
+  return paneHeight;
+}
+
 // The words still being heard, in the height kept for them. Longer than that, they give up their start: an ellipsis,
-// then the newest words that fit, cut at a word.
-function ProvisionalLine({ text }: { text: string }) {
+// then the newest words that fit, cut at a word. The chat view's strip shows them the same way.
+export function ProvisionalLine({ text }: { text: string }) {
   const lineRef = useRef<HTMLParagraphElement | null>(null);
   useLayoutEffect(() => {
     const line = lineRef.current;
@@ -133,6 +148,110 @@ function ProvisionalLine({ text }: { text: string }) {
   return <p className="dictationProvisional" ref={lineRef} />;
 }
 
+// The pieces the tray and the chat view's strip share, so the two always read the same.
+
+/** What dictation is doing in this pane: sending, listening (time and level), loading, finishing or muted. */
+export function DictationStatus({ pane, paneId }: { pane: PaneDictation; paneId: string }) {
+  const { status } = pane;
+  return (
+    <div className="dictationStatus">
+      {pane.sending ? (
+        <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Sending…</>
+      ) : status === "listening" ? (
+        <>
+          <span className="dictationLiveDot" aria-hidden="true" />
+          Listening
+          {pane.startedAt !== null && <Elapsed since={pane.startedAt} />}
+          <LevelMeter paneId={paneId} />
+        </>
+      ) : status === "loading" ? (
+        <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Loading voice model…</>
+      ) : status === "finishing" ? (
+        <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Finishing…</>
+      ) : (
+        <><MicOff size={13} aria-hidden="true" />Dictation · muted</>
+      )}
+    </div>
+  );
+}
+
+/** Without a graphics card the voice process runs on the processor, and says so while it works. */
+export function DictationCpuBadge({ pane }: { pane: PaneDictation }) {
+  if (!pane.cpuMode || (pane.status !== "listening" && pane.status !== "finishing")) return null;
+  return <span className="dictationBadge">CPU mode (slower)</span>;
+}
+
+/** The one-time download: the question first, then its progress. Nothing for any other status. */
+export function DictationDownloadNotice({ pane, onDownload, onCancel, cancelRef }: {
+  pane: PaneDictation;
+  onDownload: () => void;
+  onCancel: () => void;
+  // The progress's Cancel, which takes the keyboard once Download is clicked.
+  cancelRef?: Ref<HTMLButtonElement>;
+}) {
+  const directory = useDictationSelector((snapshot) => snapshot.components.directory);
+  const downloadBytes = useDictationSelector((snapshot) => snapshot.components.downloadBytes);
+  const progressLabelId = useId();
+  if (pane.status === "confirm-download") {
+    return (
+      <div className="dictationNotice">
+        <p>
+          Dictation needs a one-time download of about {formatVoiceSize(downloadBytes)} (speech model and NVIDIA libraries).
+          {" "}It is saved in <code>{directory}</code> and never leaves this computer.
+        </p>
+        <div className="dictationNoticeActions">
+          <button type="button" className="primaryButton small" onClick={onDownload}>
+            <Download size={13} aria-hidden="true" />Download
+          </button>
+          <button type="button" className="ghostButton small" onClick={onCancel}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+  if (pane.status !== "downloading") return null;
+  const download = pane.download ?? { done: 0, total: 0 };
+  const total = download.total || downloadBytes;
+  const percent = total > 0 ? Math.min(100, Math.floor((download.done / total) * 100)) : 0;
+  return (
+    <div className="dictationNotice">
+      <p id={progressLabelId}>
+        {`Downloading voice components… ${percent}% (${formatVoiceSize(download.done)} of ${formatVoiceSize(total)})`}
+      </p>
+      <div className="dictationNoticeActions">
+        <div
+          className="dictationProgress"
+          role="progressbar"
+          aria-labelledby={progressLabelId}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent}
+        >
+          <span style={{ width: `${percent}%` }} />
+        </div>
+        <button ref={cancelRef} type="button" className="ghostButton small" onClick={onCancel}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+export function DictationErrorNotice({ message }: { message: string }) {
+  return (
+    <div className="dictationError" role="alert">
+      <TriangleAlert size={13} aria-hidden="true" />
+      <span>{message}</span>
+    </div>
+  );
+}
+
+/** After the download: what to do next (Ruling 47). */
+export function DictationReadyNotice() {
+  return (
+    <p className="dictationReady">
+      <CircleCheck size={13} aria-hidden="true" />Voice is ready. Click the mic to start.
+    </p>
+  );
+}
+
 function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   session: EmbeddedTerminalSession;
   pane: PaneDictation;
@@ -140,8 +259,6 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   onFocusHandled: () => void;
 }) {
   const { send, mute, setDraft, hideTray, clear, confirmDownload, cancelDownload } = useDictationActions();
-  const directory = useDictationSelector((snapshot) => snapshot.components.directory);
-  const downloadBytes = useDictationSelector((snapshot) => snapshot.components.downloadBytes);
   const sectionRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const progressCancelRef = useRef<HTMLButtonElement | null>(null);
@@ -151,8 +268,8 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   const focusProgressCancel = useRef(false);
   const previousStatus = useRef(pane.status);
   const frozenDraftHeight = useRef<number | null>(null);
-  const [paneHeight, setPaneHeight] = useState<number | null>(null);
-  const progressLabelId = useId();
+  // Ruling 48: the tray takes at most half its pane; a short pane gets the compact layout.
+  const paneHeight = usePaneHeight(sectionRef);
   const paneId = session.id;
   const { status } = pane;
   const listening = isListening(pane);
@@ -161,17 +278,6 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   const compact = paneHeight !== null && paneHeight < COMPACT_PANE_HEIGHT;
   // While the download is asked about or under way there is nothing to write yet, unless the pane already held text.
   const showsDraft = (status !== "confirm-download" && status !== "downloading") || pane.draft !== "";
-
-  // Ruling 48: the tray takes at most half its pane; a short pane gets the compact layout.
-  useLayoutEffect(() => {
-    const paneElement = sectionRef.current?.closest<HTMLElement>("[data-pane-id]");
-    if (!paneElement) return undefined;
-    const measure = () => setPaneHeight(Math.round(paneElement.getBoundingClientRect().height));
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(paneElement);
-    return () => observer.disconnect();
-  }, []);
 
   // Ruling 48: while the pane dictates, the box keeps the height it had and scrolls, so the tray, and the terminal
   // above it, never move. Otherwise it fits its text between three and six lines; the cap may still squeeze it.
@@ -304,33 +410,11 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
     && !(status === "finishing" && pane.sendAfterFinish)
     && (working || ((status === "muted" || status === "error") && pane.draft.trim() !== ""));
   const canClear = (status === "muted" || status === "error") && !sendingOut && (pane.draft !== "" || Boolean(pane.error));
-  const download = pane.download ?? { done: 0, total: 0 };
-  const total = download.total || downloadBytes;
-  const percent = total > 0 ? Math.min(100, Math.floor((download.done / total) * 100)) : 0;
 
   const statusLine = (
     <>
-      <div className="dictationStatus">
-        {pane.sending ? (
-          <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Sending…</>
-        ) : status === "listening" ? (
-          <>
-            <span className="dictationLiveDot" aria-hidden="true" />
-            Listening
-            {pane.startedAt !== null && <Elapsed since={pane.startedAt} />}
-            <LevelMeter paneId={paneId} />
-          </>
-        ) : status === "loading" ? (
-          <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Loading voice model…</>
-        ) : status === "finishing" ? (
-          <><LoaderCircle size={13} className="spinning" aria-hidden="true" />Finishing…</>
-        ) : (
-          <><MicOff size={13} aria-hidden="true" />Dictation · muted</>
-        )}
-      </div>
-      {pane.cpuMode && (status === "listening" || status === "finishing") && (
-        <span className="dictationBadge">CPU mode (slower)</span>
-      )}
+      <DictationStatus pane={pane} paneId={paneId} />
+      <DictationCpuBadge pane={pane} />
     </>
   );
   // Compact, the status takes the hint's place in the footer; without a footer (the download question) it stays
@@ -354,58 +438,17 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
           header, the grey line and the footer always show. */}
       {hasNotice && (
         <div className="dictationNotices">
-          {status === "confirm-download" && (
-            <div className="dictationNotice">
-              <p>
-                Dictation needs a one-time download of about {formatSize(downloadBytes)} (speech model and NVIDIA libraries).
-                {" "}It is saved in <code>{directory}</code> and never leaves this computer.
-              </p>
-              <div className="dictationNoticeActions">
-                <button
-                  type="button"
-                  className="primaryButton small"
-                  onClick={() => {
-                    focusProgressCancel.current = true;
-                    confirmDownload(paneId);
-                  }}
-                >
-                  <Download size={13} aria-hidden="true" />Download
-                </button>
-                <button type="button" className="ghostButton small" onClick={cancelDownloadNow}>Cancel</button>
-              </div>
-            </div>
-          )}
-          {status === "downloading" && (
-            <div className="dictationNotice">
-              <p id={progressLabelId}>
-                {`Downloading voice components… ${percent}% (${formatSize(download.done)} of ${formatSize(total)})`}
-              </p>
-              <div className="dictationNoticeActions">
-                <div
-                  className="dictationProgress"
-                  role="progressbar"
-                  aria-labelledby={progressLabelId}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={percent}
-                >
-                  <span style={{ width: `${percent}%` }} />
-                </div>
-                <button ref={progressCancelRef} type="button" className="ghostButton small" onClick={cancelDownloadNow}>Cancel</button>
-              </div>
-            </div>
-          )}
-          {pane.error && (
-            <div className="dictationError" role="alert">
-              <TriangleAlert size={13} aria-hidden="true" />
-              <span>{pane.error}</span>
-            </div>
-          )}
-          {readyLine && (
-            <p className="dictationReady">
-              <CircleCheck size={13} aria-hidden="true" />Voice is ready. Click the mic to start.
-            </p>
-          )}
+          <DictationDownloadNotice
+            pane={pane}
+            cancelRef={progressCancelRef}
+            onDownload={() => {
+              focusProgressCancel.current = true;
+              confirmDownload(paneId);
+            }}
+            onCancel={cancelDownloadNow}
+          />
+          {pane.error && <DictationErrorNotice message={pane.error} />}
+          {readyLine && <DictationReadyNotice />}
         </div>
       )}
 

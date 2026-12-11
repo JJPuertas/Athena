@@ -174,3 +174,16 @@ test("a send always ends: a submit that throws leaves the pane in error with its
   assert.equal(pane("a").draft, "Hola.");
   assert.equal(pane("a").trayOpen, true);
 });
+
+test("components removed in Settings are known at once: the next click asks for the download", async () => {
+  const { engine, host, log, pane } = harness();
+  await settle();
+  assert.equal(engine.getSnapshot().components.installed, true);
+  host.voiceStatus = async () => ({ supported: true, installed: false, bytes: 0, downloadBytes: 10, directory: "/voice" });
+  engine.adoptComponents({ supported: true, installed: false, bytes: 0, downloadBytes: 10, directory: "/voice" });
+  assert.equal(engine.getSnapshot().components.installed, false);
+  await engine.toggle(session("a"));
+  await settle();
+  assert.equal(pane("a").status, "confirm-download");
+  assert.deepEqual(log, []);
+});

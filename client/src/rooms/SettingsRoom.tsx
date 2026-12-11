@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   Activity,
   Bell,
@@ -8,8 +8,11 @@ import {
   Copy,
   Download,
   FolderOpen,
+  Info,
   Keyboard,
+  LoaderCircle,
   MessageSquare,
+  Mic,
   Minus,
   Palette,
   Plus,
@@ -17,11 +20,14 @@ import {
   RotateCcw,
   Server,
   TerminalSquare,
+  Trash2,
+  TriangleAlert,
   Volume2,
 } from "lucide-react";
 import "./settings.css";
 import type { AdapterStatus, BackendStatus, ElectronControlStatus, HermesStatus } from "../api";
 import { AgentGlyph } from "../components/AgentGlyph";
+import { formatVoiceSize } from "../components/DictationTray";
 import { adapterInstallStatusView, backendStatusView, electronControlStatusView, hermesStatusView, StatusPill, type StatusTone } from "../components/status";
 import { ThemePreviewCard } from "../components/ThemePreviewCard";
 import type {
@@ -32,7 +38,9 @@ import type {
   GraphicsPreference,
   GraphicsRuntimeStatus,
   PerformanceDiagnostics,
+  VoiceComponentsStatus,
 } from "../electron";
+import { errorText } from "../voice/dictation-engine";
 import { settingsSections, type SettingsSection } from "../settings-sections";
 import { shortcutReference } from "../shortcuts";
 import {
@@ -60,6 +68,7 @@ const sectionIcons: Record<SettingsSection, ReactNode> = {
   workspace: <FolderOpen size={15} />,
   notifications: <Bell size={15} />,
   agents: <Bot size={15} />,
+  dictation: <Mic size={15} />,
   system: <Server size={15} />,
   diagnostics: <Activity size={15} />,
   shortcuts: <Keyboard size={15} />,
@@ -140,6 +149,12 @@ export function SettingsRoom({
   onDensityChange,
   terminalAppearance,
   onTerminalAppearanceChange,
+  dictationDevice,
+  onDictationDeviceChange,
+  dictationCorrections,
+  onDictationCorrectionsChange,
+  voiceComponents,
+  onRemoveVoiceComponents,
   section,
   onSectionChange,
 }: {
@@ -178,6 +193,14 @@ export function SettingsRoom({
   onDensityChange: (density: Density) => void;
   terminalAppearance: TerminalAppearance;
   onTerminalAppearanceChange: (next: TerminalAppearance) => void;
+  // Settings › Dictation: the microphone (null: the system default), the corrections, and the voice components as
+  // the main process reports them (null until read).
+  dictationDevice: string | null;
+  onDictationDeviceChange: (id: string | null) => void;
+  dictationCorrections: [string, string][];
+  onDictationCorrectionsChange: (list: [string, string][]) => void;
+  voiceComponents: VoiceComponentsStatus | null;
+  onRemoveVoiceComponents: () => Promise<void>;
   // controlled so the command palette can deep-link into a section
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
@@ -304,6 +327,16 @@ export function SettingsRoom({
             />
           )}
 
+          {activeSection.id === "dictation" && (
+            <DictationSection
+              deviceId={dictationDevice}
+              onDeviceChange={onDictationDeviceChange}
+              corrections={dictationCorrections}
+              onCorrectionsChange={onDictationCorrectionsChange}
+              status={voiceComponents}
+              onRemove={onRemoveVoiceComponents}
+            />
+          )}
 
           {activeSection.id === "system" && (
             <>
@@ -368,13 +401,16 @@ export function SettingsRoom({
   );
 }
 
-function SettingsGroup({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+// Without a title or actions, a group is just its card of rows.
+function SettingsGroup({ title, actions, children }: { title?: string; actions?: ReactNode; children: ReactNode }) {
   return (
     <section className="settingsGroup">
-      <div className="settingsGroupHead">
-        <h3>{title}</h3>
-        {actions}
-      </div>
+      {(title || actions) && (
+        <div className="settingsGroupHead">
+          {title && <h3>{title}</h3>}
+          {actions}
+        </div>
+      )}
       <div className="settingsGroupBody">{children}</div>
     </section>
   );
@@ -890,6 +926,201 @@ function AgentsSection({
         </details>
       </SettingsGroup>
     </>
+  );
+}
+
+// Chromium's stand-ins for the system's default devices: "System default" already covers them.
+const PSEUDO_MICROPHONES = new Set(["default", "communications"]);
+
+function DictationSection({
+  deviceId,
+  onDeviceChange,
+  corrections,
+  onCorrectionsChange,
+  status,
+  onRemove,
+}: {
+  deviceId: string | null;
+  onDeviceChange: (id: string | null) => void;
+  corrections: [string, string][];
+  onCorrectionsChange: (list: [string, string][]) => void;
+  status: VoiceComponentsStatus | null;
+  onRemove: () => Promise<void>;
+}) {
+  // Until the main process answers there is nothing to say yet.
+  if (!status) return null;
+  if (!status.supported) {
+    return (
+      <p className="settingsCallout">
+        <Info size={14} aria-hidden="true" />
+        <span>Dictation is available on Windows only.</span>
+      </p>
+    );
+  }
+  return (
+    <SettingsGroup>
+      <MicrophoneRow deviceId={deviceId} onDeviceChange={onDeviceChange} />
+      <CorrectionsRow corrections={corrections} onCorrectionsChange={onCorrectionsChange} />
+      <VoiceComponentsRow status={status} onRemove={onRemove} />
+    </SettingsGroup>
+  );
+}
+
+// The microphones the system has, kept current as they come and go. Listing them never opens one.
+function MicrophoneRow({ deviceId, onDeviceChange }: { deviceId: string | null; onDeviceChange: (id: string | null) => void }) {
+  const [devices, setDevices] = useState<MediaDeviceInfo[] | null>(null);
+  useEffect(() => {
+    const media = navigator.mediaDevices;
+    if (!media?.enumerateDevices) {
+      setDevices([]);
+      return undefined;
+    }
+    let live = true;
+    const list = () => {
+      media.enumerateDevices().then(
+        (all) => {
+          if (live) setDevices(all.filter((device) => device.kind === "audioinput" && device.deviceId && !PSEUDO_MICROPHONES.has(device.deviceId)));
+        },
+        () => { if (live) setDevices([]); },
+      );
+    };
+    list();
+    media.addEventListener("devicechange", list);
+    return () => {
+      live = false;
+      media.removeEventListener("devicechange", list);
+    };
+  }, []);
+  // A microphone chosen earlier and not plugged in now stays chosen (dictation says it found no microphone), so
+  // the list shows it rather than pretend the system default is in use.
+  const missing = deviceId !== null && devices !== null && !devices.some((device) => device.deviceId === deviceId);
+  return (
+    <SettingsRow label="Microphone" labelId="settingsDictationMicrophoneLabel">
+      <select
+        className="textInput settingsSelect"
+        aria-labelledby="settingsDictationMicrophoneLabel"
+        value={deviceId ?? ""}
+        onChange={(event) => onDeviceChange(event.currentTarget.value || null)}
+      >
+        <option value="">System default</option>
+        {(devices ?? []).map((device, index) => (
+          <option key={device.deviceId} value={device.deviceId}>{device.label || `Microphone ${index + 1}`}</option>
+        ))}
+        {missing && deviceId && <option value={deviceId}>Unavailable microphone</option>}
+      </select>
+    </SettingsRow>
+  );
+}
+
+// What dictation hears and what it writes instead: whole words, any case, applied in this order.
+function CorrectionsRow({ corrections, onCorrectionsChange }: {
+  corrections: [string, string][];
+  onCorrectionsChange: (list: [string, string][]) => void;
+}) {
+  const [heard, setHeard] = useState("");
+  const [written, setWritten] = useState("");
+  const heardRef = useRef<HTMLInputElement | null>(null);
+  const canAdd = heard.trim() !== "";
+
+  function add(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canAdd) return;
+    const pair: [string, string] = [heard.trim(), written.trim()];
+    // The same heard words again replace their earlier correction, in its place.
+    const key = pair[0].toLocaleLowerCase();
+    const at = corrections.findIndex(([existing]) => existing.toLocaleLowerCase() === key);
+    onCorrectionsChange(at >= 0 ? corrections.map((item, index) => (index === at ? pair : item)) : [...corrections, pair]);
+    setHeard("");
+    setWritten("");
+    heardRef.current?.focus();
+  }
+
+  return (
+    <SettingsRow label="Corrections" wide>
+      <div className="dictationCorrections">
+        <form className="dictationCorrectionGrid dictationCorrectionAdd" onSubmit={add}>
+          <label>
+            <span>Heard</span>
+            <input ref={heardRef} className="textInput" value={heard} onChange={(event) => setHeard(event.currentTarget.value)} />
+          </label>
+          <span className="dictationCorrectionArrow" aria-hidden="true">→</span>
+          <label>
+            <span>Write</span>
+            <input className="textInput" value={written} onChange={(event) => setWritten(event.currentTarget.value)} />
+          </label>
+          <button type="submit" className="ghostButton" disabled={!canAdd}>
+            <Plus size={14} aria-hidden="true" />Add
+          </button>
+        </form>
+        {corrections.length > 0 && (
+          <ul className="dictationCorrectionList" aria-label="Corrections">
+            {corrections.map(([from, to], index) => (
+              <li key={`${index}:${from}`} className="dictationCorrectionGrid">
+                <span className="dictationCorrectionText" id={`dictationCorrection${index}`}>{from}</span>
+                <span className="dictationCorrectionArrow" aria-hidden="true">→</span>
+                <span className="dictationCorrectionText">{to || <span className="dictationCorrectionEmpty">—</span>}</span>
+                <button
+                  type="button"
+                  className="ghostButton quiet small"
+                  aria-describedby={`dictationCorrection${index}`}
+                  onClick={() => onCorrectionsChange(corrections.filter((_, other) => other !== index))}
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </SettingsRow>
+  );
+}
+
+// The downloaded speech model and NVIDIA libraries: where they are, how much room they take, and Remove. A removal
+// stops the voice process first (Ruling 39); one that fails names what is in the way.
+function VoiceComponentsRow({ status, onRemove }: { status: VoiceComponentsStatus; onRemove: () => Promise<void> }) {
+  const [removing, setRemoving] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  async function remove() {
+    setRemoving(true);
+    setFailure(null);
+    try {
+      await onRemove();
+    } catch (error) {
+      setFailure(errorText(error) || String(error));
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  return (
+    <SettingsRow
+      label="Voice components"
+      help={(status.installed || failure) ? (
+        <>
+          {status.installed && <code className="settingsPath">{status.directory}</code>}
+          {failure && (
+            <span className="settingsRowAlert" role="alert">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>{failure}</span>
+            </span>
+          )}
+        </>
+      ) : undefined}
+    >
+      <div className="settingsControlCluster">
+        <StatusPill tone={status.installed ? "ok" : "muted"}>
+          {status.installed ? `Installed · ${formatVoiceSize(status.bytes)}` : "Not installed"}
+        </StatusPill>
+        {status.installed && (
+          <button className="ghostButton small danger" type="button" disabled={removing} onClick={() => void remove()}>
+            {removing ? <LoaderCircle size={13} className="spinning" aria-hidden="true" /> : <Trash2 size={13} aria-hidden="true" />}
+            Remove
+          </button>
+        )}
+      </div>
+    </SettingsRow>
   );
 }
 

@@ -25,12 +25,16 @@ type VoiceRecord = {
   log: string[];
   installCalls: number;
   cancelInstallCalls: number;
+  // The corrections each start carried, in order.
+  corrections: Array<[string, string][]>;
+  removeCalls: number;
 };
 const voice = (page: Page): Promise<VoiceRecord> => page.evaluate(() => {
   const { voice: v } = (window as any).appTest;
   return JSON.parse(JSON.stringify({
     started: v.started, finished: v.finished, cancelled: v.cancelled, submitted: v.submitted, audio: v.audio,
     audioBytes: v.audioBytes, log: v.log, installCalls: v.installCalls, cancelInstallCalls: v.cancelInstallCalls,
+    corrections: v.corrections, removeCalls: v.removeCalls,
   }));
 });
 const setVoice = (page: Page, changes: Record<string, unknown>) =>
@@ -867,5 +871,568 @@ test("screenshots: dictation tray in classic and daylight", async ({ page }) => 
     await page.evaluate(() => (window as any).appTest.voice.finishInstall());
     await expect(trayOf(page, "Claude Builder").locator(".dictationNotice")).toHaveCount(0);
     await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/installed-pane-${theme}.png`, animations: "disabled" });
+  }
+});
+
+// ── Chat view ─────────────────────────────────────────────────────────────────────────────────────────────────
+// In chat view the dictated text goes into the chat's composer, a strip above the composer says what dictation is
+// doing, and a composer that holds dictated text only goes out through the guarded submit, after Enter or Send.
+const composerOf = (page: Page, title: string) => paneNamed(page, title).getByRole("textbox", { name: `Message ${title}` });
+const chatSendOf = (page: Page, title: string) => paneNamed(page, title).getByRole("button", { name: "Send message" });
+const chatFormOf = (page: Page, title: string) => paneNamed(page, title).locator("form.embeddedChatComposer");
+const stripOf = (page: Page, title: string) => paneNamed(page, title).locator(".dictationStrip");
+const stripStatusOf = (page: Page, title: string) => stripOf(page, title).locator(".dictationStatus");
+// What the pane's terminal was sent by the typed path (writePromptSequence and friends).
+const writtenTo = (page: Page, id: string) => page.evaluate((paneId) => (window as any).appTest.terminalIo.written
+  .filter((entry: { id: string }) => entry.id === paneId).map((entry: { data: string }) => entry.data).join(""), id);
+const boxOf = async (locator: ReturnType<Page["locator"]>) => {
+  const box = (await locator.boundingBox())!;
+  return { x: box.x, y: box.y, width: box.width, height: box.height };
+};
+
+// Agent panes show their chat view from the next load on.
+async function useChatView(page: Page) {
+  await page.evaluate(() => localStorage.setItem("context-workspace:interfaceMode", "chat"));
+  await page.reload();
+  await expect(sidebar(page)).toBeVisible();
+}
+
+test("chat mode sends dictated drafts through the guarded path", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const strip = stripOf(page, "Claude Builder");
+  const status = stripStatusOf(page, "Claude Builder");
+  await expect(composer).toBeVisible();
+  // Muted, there is no strip; the terminal view's tray is never in the chat view.
+  await expect(strip).toHaveCount(0);
+
+  const session = await startDictation(page, "Claude Builder");
+  await expect(status).toHaveText("Loading voice model…");
+  // The keyboard goes to the composer, so Enter sends instead of pressing the mic again.
+  await expect(composer).toBeFocused();
+  await emit(page, ready);
+  await expect(status).toContainText("Listening");
+  await expect(status).toContainText(/\d:\d\d/);
+  await expect(strip.locator(".dictationMeter")).toBeVisible();
+  await emit(page, provisional(session, "hola qué tal"));
+  await expect(strip.locator(".dictationProvisional")).toHaveText("hola qué tal");
+  await expect(composer).toHaveValue("");
+  await emit(page, final(session, "Hola, ¿qué tal?"));
+  await expect(composer).toHaveValue("Hola, ¿qué tal?");
+  await expect(strip.locator(".dictationProvisional")).toHaveText("");
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+
+  // Enter stops listening and waits for the last words before anything goes out.
+  await composer.press("Enter");
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await expect(micOf(page, "Claude Builder")).toHaveAttribute("aria-pressed", "false");
+  await expect(status).toHaveText("Finishing…");
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toEqual([]);
+  await emit(page, final(session, "Adiós."));
+  await emit(page, finished(session));
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola, ¿qué tal? Adiós." }]);
+  // Sent: in the conversation like a typed message, the composer empty and the strip gone.
+  await expect(paneNamed(page, "Claude Builder").locator(".chatBubble.user pre")).toHaveText("Hola, ¿qué tal? Adiós.");
+  await expect(composer).toHaveValue("");
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  // Only through the guarded submit: none of it was typed into the terminal.
+  expect(await writtenTo(page, id)).not.toContain("Hola");
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toHaveLength(1);
+});
+
+test("chat mode Send button also waits and uses the guarded path", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const send = chatSendOf(page, "Claude Builder");
+  await expect(send).toBeDisabled();
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  // While it listens, Send finishes first, even before any text has landed.
+  await expect(send).toBeEnabled();
+  await emit(page, final(session, "Revisa las pruebas."));
+  await expect(composer).toHaveValue("Revisa las pruebas.");
+  await send.click();
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  // Waiting for the last words: nothing can be sent twice meanwhile.
+  await expect(send).toBeDisabled();
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toEqual([]);
+  await emit(page, final(session, "Y el build."));
+  await emit(page, finished(session));
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Revisa las pruebas. Y el build." }]);
+  await expect(composer).toHaveValue("");
+  expect(await writtenTo(page, id)).not.toContain("Revisa");
+});
+
+test("a guarded chat send that fails keeps the text and unlocks the composer", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const alert = paneNamed(page, "Claude Builder").getByRole("alert");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+  await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(composer).toHaveValue("Hola.");
+
+  const asking = "Claude Builder is asking you something in its pane. Answer it first; your text stays here.";
+  await setVoice(page, { failSubmit: asking });
+  await composer.press("Enter");
+  await expect(alert).toHaveText(asking);
+  await expect(composer).toHaveValue("Hola.");
+  await expect(composer).toBeEnabled();
+  await expect(composer).toBeFocused();
+  await expect(micOf(page, "Claude Builder")).toBeEnabled();
+  // A submit that throws outright leaves it the same way.
+  await setVoice(page, { failSubmit: null, throwSubmit: "The pane went away." });
+  await composer.press("Enter");
+  await expect(alert).toHaveText("The pane went away.");
+  await expect(composer).toHaveValue("Hola.");
+  await expect(composer).toBeEnabled();
+
+  // Corrected by hand it is still dictated text, so it still goes through the guarded submit.
+  await composer.press("End");
+  await page.keyboard.type(" Gracias.");
+  await setVoice(page, { throwSubmit: null });
+  await composer.press("Enter");
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([
+    { id, text: "Hola." }, { id, text: "Hola." }, { id, text: "Hola. Gracias." },
+  ]);
+  await expect(composer).toHaveValue("");
+  await expect(alert).toHaveCount(0);
+  expect(await writtenTo(page, id)).not.toContain("Gracias");
+});
+
+test("a voice process that never finishes does not keep the chat composer locked", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const composer = composerOf(page, "Claude Builder");
+  await page.clock.install();
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await composer.press("Enter");
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await expect(composer).toBeDisabled();
+  // No finished ever comes: past the wait the send is given up, the text kept and the composer free.
+  await page.clock.runFor(61_000);
+  await expect(paneNamed(page, "Claude Builder").locator(".chatError")).toHaveText("The text was not sent.");
+  await expect(composer).toBeEnabled();
+  await expect(composer).toHaveValue("Hola.");
+  expect((await voice(page)).submitted).toEqual([]);
+  // Once the pane does finish, Enter sends it.
+  await emit(page, finished(session));
+  await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+  await composer.press("Enter");
+  await expect.poll(async () => (await voice(page)).submitted).toHaveLength(1);
+});
+
+test("two finals in a row both land in the composer", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const pane = paneNamed(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  await composer.fill("Nota:");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  // Two finals in one task, then one more on its own: none of them overwrites another.
+  await page.evaluate((id) => {
+    const { voice: v } = (window as any).appTest;
+    v.emit({ event: "final", session: id, text: "Primera frase." });
+    v.emit({ event: "final", session: id, text: "Segunda frase." });
+  }, session);
+  await emit(page, final(session, "Tercera."));
+  await expect(composer).toHaveValue("Nota: Primera frase. Segunda frase. Tercera.");
+
+  // The terminal view has the tray, open while the pane listens, and it never repeats what the composer holds.
+  await pane.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("");
+  await emit(page, final(session, "Cuarta."));
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Cuarta.");
+  // Back in the chat, it moves into the composer and leaves the tray.
+  await pane.getByRole("button", { name: "Back to chat" }).click();
+  await expect(composer).toHaveValue("Nota: Primera frase. Segunda frase. Tercera. Cuarta.");
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+  await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+  await pane.getByRole("button", { name: "Terminal", exact: true }).click();
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(micOf(page, "Claude Builder")).not.toHaveAttribute("data-draft", "true");
+  await pane.getByRole("button", { name: "Back to chat" }).click();
+  await expect(composer).toHaveValue("Nota: Primera frase. Segunda frase. Tercera. Cuarta.");
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("typed-only chat text keeps the normal path", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  await composer.fill("hola desde el teclado");
+  await composer.press("Enter");
+  await expect.poll(() => writtenTo(page, id)).toContain("hola desde el teclado");
+  await expect(composer).toHaveValue("");
+  expect((await voice(page)).submitted).toEqual([]);
+
+  // Dictated text deleted and written again by hand is typed text again.
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Uno."));
+  await expect(composer).toHaveValue("Uno.");
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+  await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+  await composer.press("Control+A");
+  await composer.press("Backspace");
+  await page.keyboard.type("escrito a mano");
+  await composer.press("Enter");
+  await expect.poll(() => writtenTo(page, id)).toContain("escrito a mano");
+  await expect(composer).toHaveValue("");
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("chat mode keeps the words heard while the pane was hidden", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const composer = composerOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Uno."));
+  await expect(composer).toHaveValue("Uno.");
+  await page.getByRole("button", { name: "Minimize Claude Builder" }).click();
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await emit(page, final(session, "Dos."));
+  await emit(page, finished(session));
+  await page.getByRole("button", { name: "Restore Claude Builder" }).click();
+  await expect(composer).toHaveValue("Uno. Dos.");
+  await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("a voice process error shows in the strip and the composer keeps the words", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const strip = stripOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await emit(page, provisional(session, "y esto también"));
+  await emit(page, { event: "error", session, message: "Dictation fell behind and stopped." });
+  await expect(strip.getByRole("alert")).toHaveText("Dictation fell behind and stopped.");
+  await expect(composer).toHaveValue("Hola. y esto también");
+  await expect(micOf(page, "Claude Builder")).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session]);
+  // Sending what was kept clears the error.
+  await composer.press("Enter");
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola. y esto también" }]);
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toHaveValue("");
+});
+
+test("chat mode asks before downloading, in the strip", async ({ page }) => {
+  await reloadWithVoice(page, { installed: false });
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const strip = stripOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  await micOf(page, "Claude Builder").click();
+  await expect(strip.locator(".dictationNotice p")).toHaveText(
+    "Dictation needs a one-time download of about 3.6 GB (speech model and NVIDIA libraries). "
+      + "It is saved in C:\\Users\\athena\\.athena-fork\\voice and never leaves this computer.",
+  );
+  // Cancel downloads nothing; the strip goes and the keyboard waits in the composer.
+  await strip.getByRole("button", { name: "Cancel" }).click();
+  await expect(strip).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  expect((await voice(page)).installCalls).toBe(0);
+
+  await micOf(page, "Claude Builder").click();
+  await strip.getByRole("button", { name: "Download" }).click();
+  await expect(strip.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.evaluate(() => (window as any).appTest.voice.emitProgress({ done: 911_000_000, total: 3_643_998_598, file: "model.bin" }));
+  await expect(strip.locator(".dictationNotice p")).toHaveText("Downloading voice components… 25% (911 MB of 3.6 GB)");
+  await expect(strip.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+  await page.evaluate(() => (window as any).appTest.voice.finishInstall());
+  await expect(strip.locator(".dictationReady")).toHaveText("Voice is ready. Click the mic to start.");
+  expect((await voice(page)).started).toEqual([]);
+  await startDictation(page, "Claude Builder");
+  await expect(strip.locator(".dictationReady")).toHaveCount(0);
+  await expect(stripStatusOf(page, "Claude Builder")).toHaveText("Loading voice model…");
+});
+
+test("the chat strip holds still while dictating, so the form never moves", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code"]);
+  const strip = stripOf(page, "Claude Builder");
+  const form = chatFormOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const line = strip.locator(".dictationProvisional");
+  const idle = await boxOf(form);
+  const session = await startDictation(page, "Claude Builder");
+  await expect(stripStatusOf(page, "Claude Builder")).toHaveText("Loading voice model…");
+  // At the click the strip opens above the form, and the composer takes room for three lines once; the form's foot
+  // stays where it was.
+  const formBefore = await boxOf(form);
+  expect({ x: formBefore.x, width: formBefore.width, bottom: formBefore.y + formBefore.height })
+    .toEqual({ x: idle.x, width: idle.width, bottom: idle.y + idle.height });
+  const composerLines = await composer.evaluate((element) =>
+    (element.clientHeight - 18) / parseFloat(getComputedStyle(element).lineHeight));
+  expect(Math.round(composerLines)).toBe(3);
+  const stripBefore = await boxOf(strip);
+  await emit(page, ready);
+  await expect(stripStatusOf(page, "Claude Builder")).toContainText("Listening");
+  for (let turn = 1; turn <= 12; turn += 1) {
+    await emit(page, provisional(session, `${LONG} `.repeat(turn % 3 + 1).trim()));
+    await emit(page, final(session, `${turn}. ${LONG}`));
+  }
+  await expect(composer).toHaveValue(new RegExp(`^1\\. .*12\\. ${LONG}$`));
+  await emit(page, { event: "status", state: "ready", device: "cpu" });
+  await expect(strip.getByText("CPU mode (slower)")).toBeVisible();
+  expect({ strip: await boxOf(strip), form: await boxOf(form) }).toEqual({ strip: stripBefore, form: formBefore });
+  // The composer scrolls to the newest words instead of growing.
+  expect(await composer.evaluate((element) => element.scrollTop + element.clientHeight >= element.scrollHeight - 2)).toBe(true);
+  // A long provisional keeps its lines and gives up its start.
+  await emit(page, provisional(session, `${LONG} `.repeat(6).trim()));
+  await expect(line).toHaveText(/^…/);
+  await expect(line).toHaveText(/dentro de la caja\.$/);
+  expect({ strip: await boxOf(strip), form: await boxOf(form) }).toEqual({ strip: stripBefore, form: formBefore });
+
+  // Stopped: the strip goes and the composer may grow again to show the text, up to its cap.
+  const composerDictating = (await boxOf(composer)).height;
+  await micOf(page, "Claude Builder").click();
+  await expect(stripStatusOf(page, "Claude Builder")).toHaveText("Finishing…");
+  expect(await boxOf(form)).toEqual(formBefore);
+  await emit(page, finished(session));
+  await expect(strip).toHaveCount(0);
+  await expect.poll(async () => (await boxOf(composer)).height).toBeGreaterThan(composerDictating);
+  expect((await boxOf(composer)).height).toBeLessThanOrEqual(160);
+});
+
+test("a crowded grid keeps the chat composer and Send in view while dictating", async ({ page }) => {
+  await useChatView(page);
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell"]);
+  const pane = paneNamed(page, "Claude Builder");
+  const send = chatSendOf(page, "Claude Builder");
+  const composer = composerOf(page, "Claude Builder");
+  const paneBox = await boxOf(pane);
+  expect(paneBox.height).toBeLessThan(260);
+  const inView = async (locator: ReturnType<Page["locator"]>) => {
+    const box = await boxOf(locator);
+    expect(box.y).toBeGreaterThanOrEqual(paneBox.y);
+    expect(box.y + box.height).toBeLessThanOrEqual(paneBox.y + paneBox.height);
+    // Nothing covers it.
+    expect(await locator.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })).toBe(true);
+  };
+  const idle = await boxOf(chatFormOf(page, "Claude Builder"));
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  for (let turn = 1; turn <= 4; turn += 1) await emit(page, final(session, `${turn}. ${LONG}`));
+  await emit(page, provisional(session, `${LONG} ${LONG}`));
+  await expect(stripStatusOf(page, "Claude Builder")).toContainText("Listening");
+  await page.waitForTimeout(300);
+  await page.mouse.move(640, 790);
+  await pane.screenshot({ path: `${SHOTS}/chat-crowded-pane.png`, animations: "disabled" });
+  await inView(send);
+  await inView(composer);
+  await inView(stripStatusOf(page, "Claude Builder"));
+  // A short pane gives no extra room to the composer: the form stays as it was.
+  expect(await boxOf(chatFormOf(page, "Claude Builder"))).toEqual(idle);
+  await emit(page, { event: "error", session, message: "Dictation fell behind and stopped." });
+  await expect(stripOf(page, "Claude Builder").getByRole("alert")).toBeVisible();
+  await pane.screenshot({ path: `${SHOTS}/chat-crowded-error-pane.png`, animations: "disabled" });
+  // Muted, the composer fits its text again, within the room left: the error, the composer and Send all show.
+  await inView(stripOf(page, "Claude Builder").getByRole("alert"));
+  await inView(composer);
+  await inView(send);
+});
+
+// ── Settings › Dictation ──────────────────────────────────────────────────────────────────────────────────────
+const settingsNav = (page: Page) => page.getByRole("navigation", { name: "Settings sections" });
+async function openDictationSettings(page: Page) {
+  await rooms(page).getByRole("button", { name: "Settings" }).click();
+  await settingsNav(page).getByRole("button", { name: "Dictation" }).click();
+  await expect(page.getByRole("heading", { name: "Dictation", level: 2 })).toBeVisible();
+}
+
+test("settings corrections reach the voice process", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  await openDictationSettings(page);
+  await expect(page.getByText("Microphone, corrections and voice components")).toBeVisible();
+  const heard = page.getByRole("textbox", { name: "Heard" });
+  const write = page.getByRole("textbox", { name: "Write" });
+  const add = page.getByRole("main").getByRole("button", { name: "Add", exact: true });
+  const list = page.getByRole("list", { name: "Corrections" });
+  await expect(add).toBeDisabled();
+  await heard.fill("clod");
+  await write.fill("Claude");
+  await add.click();
+  await expect(heard).toHaveValue("");
+  await expect(write).toHaveValue("");
+  await expect(heard).toBeFocused();
+  // Enter in either box adds as well.
+  await heard.fill("get hub");
+  await write.fill("GitHub");
+  await write.press("Enter");
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await expect(list.getByRole("listitem").nth(0)).toContainText("clod");
+  await expect(list.getByRole("listitem").nth(0)).toContainText("Claude");
+  // Nothing of them goes through preferences:set, whose arguments the IPC breadcrumb file previews [C1].
+  const breadcrumbs = JSON.stringify(await page.evaluate(() => (window as any).appTest.preferenceBreadcrumbs));
+  for (const text of ["clod", "Claude", "get hub", "GitHub", "dictation"]) expect(breadcrumbs).not.toContain(text);
+
+  // The next start carries them to the voice process.
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  let session = await startDictation(page, "Claude Builder");
+  expect((await voice(page)).corrections).toEqual([[["clod", "Claude"], ["get hub", "GitHub"]]]);
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+
+  // Removing one is seen by the next start too.
+  await openDictationSettings(page);
+  await list.getByRole("listitem").filter({ hasText: "clod" }).getByRole("button", { name: "Remove" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  session = await startDictation(page, "Claude Builder");
+  expect((await voice(page)).corrections.at(-1)).toEqual([["get hub", "GitHub"]]);
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+
+  // They are kept with the other settings: a reload still has them.
+  await page.reload();
+  await expect(sidebar(page)).toBeVisible();
+  await openAgents(page, ["Claude Code"]);
+  await startDictation(page, "Claude Builder");
+  expect((await voice(page)).corrections).toEqual([[["get hub", "GitHub"]]]);
+});
+
+test("the microphone chosen in settings is the one dictation opens", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  // One dictation first, so the browser lists its microphones with their ids, as Athena's window does.
+  await dictate(page, "Claude Builder", "Hola.");
+  await openDictationSettings(page);
+  const select = page.getByRole("combobox", { name: "Microphone" });
+  await expect(select).toHaveValue("");
+  await expect(select.locator("option").first()).toHaveText("System default");
+  await expect.poll(() => select.locator("option").count()).toBeGreaterThan(1);
+  const deviceId = (await select.locator("option").nth(1).getAttribute("value"))!;
+  expect(deviceId).not.toBe("");
+  await select.selectOption(deviceId);
+  // Kept like the corrections, out of preferences:set and so out of the IPC breadcrumb file.
+  expect(JSON.stringify(await page.evaluate(() => (window as any).appTest.preferenceBreadcrumbs))).not.toContain("dictation");
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  await page.evaluate(() => {
+    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    (window as any).microphones = [];
+    navigator.mediaDevices.getUserMedia = (constraints) => {
+      const audio = (constraints?.audio ?? {}) as MediaTrackConstraints;
+      (window as any).microphones.push((audio.deviceId as ConstrainDOMStringParameters | undefined)?.exact ?? null);
+      return real(constraints);
+    };
+  });
+  const session = await startDictation(page, "Claude Builder");
+  await expect.poll(() => page.evaluate(() => (window as any).microphones)).toEqual([deviceId]);
+  await micOf(page, "Claude Builder").click();
+  await expect.poll(async () => (await voice(page)).finished).toContain(session);
+  await emit(page, finished(session));
+
+  // Back to the system default: no device is asked for.
+  await openDictationSettings(page);
+  await page.getByRole("combobox", { name: "Microphone" }).selectOption("");
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  await startDictation(page, "Claude Builder");
+  await expect.poll(() => page.evaluate(() => (window as any).microphones)).toEqual([deviceId, null]);
+});
+
+test("settings show the voice components and remove them", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  await openDictationSettings(page);
+  const row = page.locator(".settingsRow", { hasText: "Voice components" });
+  await expect(row).toContainText("Installed · 3.9 GB");
+  await expect(row).toContainText("C:\\Users\\athena\\.athena-fork\\voice");
+  // A removal that fails says what is in the way, and nothing changes.
+  const refusal = "Could not remove model/model.bin (EBUSY). Close any program using it and try again.";
+  await setVoice(page, { failRemove: refusal });
+  await row.getByRole("button", { name: "Remove" }).click();
+  await expect(row.getByRole("alert")).toHaveText(refusal);
+  await expect(row).toContainText("Installed · 3.9 GB");
+  await setVoice(page, { failRemove: null });
+  await row.getByRole("button", { name: "Remove" }).click();
+  await expect(row).toContainText("Not installed");
+  await expect(row.getByRole("button", { name: "Remove" })).toHaveCount(0);
+  await expect(row.getByRole("alert")).toHaveCount(0);
+  expect((await voice(page)).removeCalls).toBe(2);
+  // The mic knows at once: it asks for the download again instead of starting.
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  await micOf(page, "Claude Builder").click();
+  await expect(trayOf(page, "Claude Builder").getByRole("button", { name: "Download" })).toBeVisible();
+  expect((await voice(page)).started).toEqual([]);
+
+  // Outside Windows there is nothing to set up.
+  await reloadWithVoice(page, { supported: false });
+  await openAgents(page, ["Claude Code"]);
+  await openDictationSettings(page);
+  await expect(page.getByText("Dictation is available on Windows only.")).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Microphone" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Remove" })).toHaveCount(0);
+});
+
+test("screenshots: chat strip and Dictation settings in classic and daylight", async ({ page }) => {
+  for (const theme of ["classic", "daylight"]) {
+    await page.evaluate((value) => {
+      localStorage.setItem("context-workspace:uiTheme", value);
+      localStorage.setItem("context-workspace:interfaceMode", "chat");
+      localStorage.setItem("context-workspace:dictationCorrections", JSON.stringify([["clod", "Claude"], ["get hub", "GitHub"]]));
+    }, theme);
+    await reloadWithVoice(page, { installed: true });
+    await openAgents(page, ["Claude Code", "Codex"]);
+    await page.evaluate(() => document.fonts.ready);
+    const pane = paneNamed(page, "Claude Builder");
+    const id = await paneIdOf(page, "Claude Builder");
+    await page.evaluate((paneId) => (window as any).appTest.emitOutput(paneId,
+      "Claude Code\r\n\r\n> Revisa el componente de la caja de dictado.\r\n\r\nHecho: el texto se lee bien en los dos temas.\r\n"), id);
+
+    const session = await startDictation(page, "Claude Builder");
+    await emit(page, ready);
+    await emit(page, final(session, "Revisa el componente de la franja de dictado y comprueba que no mueve el formulario."));
+    await emit(page, provisional(session, "y después ejecuta las pruebas"));
+    await page.waitForTimeout(600);
+    await page.mouse.move(640, 790);
+    await page.screenshot({ path: `${SHOTS}/chat-listening-${theme}.png`, animations: "disabled" });
+    await pane.screenshot({ path: `${SHOTS}/chat-listening-pane-${theme}.png`, animations: "disabled" });
+
+    await micOf(page, "Claude Builder").click();
+    await expect(stripStatusOf(page, "Claude Builder")).toHaveText("Finishing…");
+    await page.mouse.move(640, 790);
+    await pane.screenshot({ path: `${SHOTS}/chat-finishing-pane-${theme}.png`, animations: "disabled" });
+    await emit(page, finished(session));
+    await expect(stripOf(page, "Claude Builder")).toHaveCount(0);
+    await pane.screenshot({ path: `${SHOTS}/chat-muted-pane-${theme}.png`, animations: "disabled" });
+
+    const next = await startDictation(page, "Claude Builder");
+    await emit(page, final(next, "Y esto también."));
+    await emit(page, { event: "error", session: next, message: "Dictation fell behind and stopped." });
+    await expect(stripOf(page, "Claude Builder").getByRole("alert")).toBeVisible();
+    await page.mouse.move(640, 790);
+    await pane.screenshot({ path: `${SHOTS}/chat-error-pane-${theme}.png`, animations: "disabled" });
+
+    await openDictationSettings(page);
+    await page.evaluate(() => document.fonts.ready);
+    await page.mouse.move(640, 790);
+    await page.screenshot({ path: `${SHOTS}/settings-dictation-${theme}.png`, animations: "disabled" });
   }
 });

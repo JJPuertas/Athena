@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
-import { desktop, type EmbeddedTerminalSession } from "../electron";
+import { desktop, type EmbeddedTerminalSession, type VoiceComponentsStatus } from "../electron";
 import { startCapture } from "./capture";
 import { DictationEngine, type DictationSnapshot } from "./dictation-engine";
 import { initialDictationState, type DictationState, type MuteReason, type PaneDictation } from "./dictation-state";
@@ -81,11 +81,13 @@ export function useDictationPane(paneId: string): PaneDictation | undefined {
 }
 
 // Above the rooms, so a pane's draft outlives a room switch, and fed every pane of every workspace [C13].
-export function DictationProvider({ children, deviceId, corrections, sessions }: {
+export function DictationProvider({ children, deviceId, corrections, sessions, components = null }: {
   children: ReactNode;
   deviceId: string | null;
   corrections: [string, string][];
   sessions: EmbeddedTerminalSession[];
+  // The components as Settings last read them: a removal there is known before the next mic click.
+  components?: VoiceComponentsStatus | null;
 }): React.JSX.Element {
   const [{ engine, store }] = useState(() => {
     const created = new DictationEngine({ host: desktop, startCapture: (options) => startCapture(options) });
@@ -112,6 +114,9 @@ export function DictationProvider({ children, deviceId, corrections, sessions }:
     engine.deviceId = deviceId;
     engine.corrections = corrections;
   }, [engine, deviceId, corrections]);
+  useEffect(() => {
+    if (components) engine.adoptComponents(components);
+  }, [engine, components]);
   useEffect(() => engine.connect(), [engine]);
   useEffect(() => engine.syncSessions(sessions), [engine, sessions]);
 
