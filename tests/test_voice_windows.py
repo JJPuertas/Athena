@@ -2,13 +2,42 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from backend.voice.windows import Window, next_window
+from backend.voice.windows import Window, next_window, window_possible
 
 SR = 16_000
 
 
 def at(s):
     return int(s * SR)
+
+
+def reported(segments, length, vad):
+    """The segments a VAD reports for the first `length` samples; an end of None is still speaking.
+
+    "exact" ends a segment at its last speech sample, like FakeEngine. "silero" reports the
+    buffer end until 0.6 s of silence confirm the pause, then the end padded by 0.2 s.
+    """
+    out = []
+    for start, end in segments:
+        if start >= length:
+            break
+        if end is None:
+            out.append((start, length))
+        elif vad == "exact":
+            out.append((start, min(end, length)))
+        else:
+            out.append((start, end if length >= end - at(0.2) + at(0.6) else length))
+    return out
+
+
+def first_window(audio, segments, vad, until):
+    """Grow the buffer 100 ms at a time, as the worker does, until a window is returned."""
+    for length in range(at(20), at(until) + 1, at(0.1)):
+        window = next_window(audio[:length], reported(segments, length, vad), final=False)
+        if window is not None:
+            assert window_possible(length)
+            return length, window
+    return None, None
 
 
 def test_waits_while_the_window_can_still_grow():
@@ -37,3 +66,38 @@ def test_final_takes_the_rest_up_to_the_last_speech():
 
 def test_no_speech_gives_no_window():
     assert next_window(np.zeros(at(40), dtype=np.float32), [], final=True) is None
+
+
+@pytest.mark.parametrize("vad", ["exact", "silero"])
+def test_streaming_keeps_a_segment_that_ends_just_before_the_limit(vad):
+    audio = np.full(at(32), 0.1, dtype=np.float32)
+    segments = [(0, at(15)), (at(16), at(27.8)), (at(28.5), None)]
+    length, window = first_window(audio, segments, vad, until=32)
+    assert window == Window(0, at(27.8), False)
+    assert length <= at(28.8) + at(0.1)
+
+
+@pytest.mark.parametrize("vad", ["exact", "silero"])
+def test_streaming_never_force_cuts_speech_that_ends_at_27_9_s(vad):
+    audio = np.full(at(32), 0.1, dtype=np.float32)
+    assert first_window(audio, [(0, at(27.9))], vad, until=32) == (None, None)
+    confirmed = audio[:at(28.6)]
+    speech = reported([(0, at(27.9))], len(confirmed), vad)
+    assert next_window(confirmed, speech, final=True) == Window(0, at(27.9), False)
+    _, window = first_window(audio, [(0, at(27.9)), (at(29.5), None)], vad, until=32)
+    assert window == Window(0, at(27.9), False)
+
+
+@pytest.mark.parametrize("vad", ["exact", "silero"])
+def test_streaming_still_force_cuts_speech_that_goes_on(vad):
+    rng = np.random.default_rng(0)
+    audio = (rng.standard_normal(at(29)) * 0.1).astype(np.float32)
+    audio[at(23): at(23) + 1600] = 0.0
+    length, window = first_window(audio, [(0, None)], vad, until=29)
+    assert window.forced and window.start == 0 and abs(window.end - (at(23) + 800)) <= 160
+    assert length == at(28.8) + at(0.1)
+
+
+def test_no_window_is_possible_until_the_limit_and_a_pause_have_passed():
+    assert not window_possible(at(28) + at(0.6))
+    assert window_possible(at(28) + at(0.6) + 1)
