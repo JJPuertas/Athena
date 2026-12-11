@@ -4,6 +4,8 @@ import ssl
 import sys
 import types
 
+import pytest
+
 from backend import launcher
 from mcp_server import server as mcp_server
 
@@ -86,3 +88,29 @@ def test_ca_bundle_leaves_working_defaults_alone(monkeypatch, tmp_path) -> None:
     launcher.ensure_ca_bundle(environ)
 
     assert environ == {}
+
+
+def test_launcher_dispatches_the_voice_worker(monkeypatch) -> None:
+    worker = types.ModuleType("backend.voice.worker")
+    seen: list[list[str]] = []
+    worker.main = lambda argv: seen.append(list(argv)) or 0
+    monkeypatch.setitem(sys.modules, "backend.voice.worker", worker)
+    monkeypatch.setattr(launcher, "ensure_ca_bundle", lambda *args: pytest.fail("the voice worker needs no CA bundle"))
+
+    assert launcher.main(["--voice-worker", "--voice-dir", "x"]) == 0
+    assert seen == [["--voice-dir", "x"]]
+
+
+def test_launcher_dispatches_the_voice_installer(monkeypatch) -> None:
+    installer = types.ModuleType("backend.voice.install")
+    seen: list[list[str]] = []
+    installer.main = lambda argv: seen.append(list(argv)) or 0
+    monkeypatch.setitem(sys.modules, "backend.voice.install", installer)
+
+    assert launcher.main(["--voice-install", "--check"]) == 0
+    assert seen == [["--check"]]
+
+
+def test_launcher_still_rejects_unknown_http_options() -> None:
+    with pytest.raises(SystemExit):
+        launcher.main(["--nope"])
