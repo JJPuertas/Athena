@@ -51,7 +51,7 @@ class WhisperEngine(Engine):
         try:
             if cuda_dir is not None:
                 dll_directory = os.add_dll_directory(str(cuda_dir))
-                os.environ["PATH"] = str(cuda_dir) + os.pathsep + os.environ.get("PATH", "")
+                _put_first_on_path(str(cuda_dir))
             model = WhisperModel(str(model_dir), device="cuda", compute_type="float16", local_files_only=True)
             _warm_up(model, noise)
             engine = cls(model, "cuda", dll_directory)
@@ -82,6 +82,16 @@ class WhisperEngine(Engine):
 
         options = VadOptions(min_silence_duration_ms=VAD_MIN_SILENCE_MS, speech_pad_ms=VAD_SPEECH_PAD_MS)
         return [(int(t["start"]), int(t["end"])) for t in get_speech_timestamps(audio, options)]
+
+
+def _put_first_on_path(folder: str) -> None:
+    """Prepend folder to PATH unless PATH already lists it."""
+    def same(entry: str) -> str:
+        return os.path.normcase(os.path.normpath(entry))
+
+    path = os.environ.get("PATH", "")
+    if same(folder) not in {same(entry) for entry in path.split(os.pathsep) if entry}:
+        os.environ["PATH"] = folder + os.pathsep + path if path else folder
 
 
 def _warm_up(model, noise: np.ndarray) -> None:

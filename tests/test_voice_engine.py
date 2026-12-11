@@ -118,3 +118,18 @@ def test_the_warm_up_also_starts_the_vad_on_the_same_noise(monkeypatch, tmp_path
     assert engine.device == "cuda" and engine.provisional_enabled and engine.fallback_reason is None
     assert len(model_class.warmed) == 1 and len(vad_calls) == 1
     assert len(vad_calls[0]) == 16_000 and np.array_equal(vad_calls[0], model_class.warmed[0])
+
+
+def test_the_cuda_folder_goes_first_on_path_only_once(monkeypatch, tmp_path):
+    stub_faster_whisper(monkeypatch, fail_cuda=False)
+    monkeypatch.setattr(os, "add_dll_directory", lambda folder: ("dll", folder), raising=False)
+    folder, cuda = model_folder(tmp_path), tmp_path / "cuda"
+    cuda.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join(["first", "second"]))
+    for _ in range(2):
+        engine = WhisperEngine.load(folder, cuda)
+    assert os.environ["PATH"].split(os.pathsep) == [str(cuda), "first", "second"]
+    assert engine._dll_directory == ("dll", str(cuda))
+    monkeypatch.setenv("PATH", os.pathsep.join(["first", str(cuda) + os.sep]))  # already there, spelled otherwise
+    WhisperEngine.load(folder, cuda)
+    assert os.environ["PATH"].split(os.pathsep) == ["first", str(cuda) + os.sep]
