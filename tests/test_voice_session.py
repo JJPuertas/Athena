@@ -149,3 +149,26 @@ def test_a_short_chunk_closes_after_12_s_of_speech_and_is_transcribed_once():
     first_twelve = " ".join(f"s{k}" for k in range(12))
     # The open chunk starts at 12.5 s: refreshes at 13.5, 15.0 and 16.5 s transcribe 1.0, 2.5 and 4.0 s.
     assert [length for length, prompt in calls if prompt == first_twelve] == [SR, int(2.5 * SR), 4 * SR]
+
+
+class CountingVad(FakeEngine):
+    def __init__(self):
+        super().__init__()
+        self.speech_calls = 0
+
+    def speech(self, audio):
+        self.speech_calls += 1
+        return super().speech(audio)
+
+
+def test_step_runs_the_vad_only_when_a_window_or_a_refresh_can_follow():
+    gpu, cpu = CountingVad(), CountingVad()
+    cpu.provisional_enabled = False
+    pcm = (speech_audio(0, 10) * 32767).astype("<i2").tobytes()
+    for engine in (gpu, cpu):
+        session = DictationSession(engine)
+        for i in range(0, len(pcm), 3200):  # 100 steps
+            session.add_audio(pcm[i:i + 3200])
+            session.step()
+    assert gpu.speech_calls <= 10  # one per provisional refresh
+    assert cpu.speech_calls == 0

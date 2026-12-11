@@ -7,6 +7,7 @@ yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
 transcribed fast with the text already written as prompt. Each closed chunk is
 transcribed once; the open chunk is transcribed again on every refresh. Cutting
 a final window empties the provisional layer, so it never repeats final words.
+step() runs the VAD only when a window or a provisional refresh can follow.
 finish() cuts what is left and ends with "finished", without provisional text.
 
 Events: {"type": "provisional", "text"} carries the whole provisional tail,
@@ -22,7 +23,7 @@ from typing import Protocol
 import numpy as np
 
 from backend.voice.text import apply_corrections, end_at_forced_cut, start_after_forced_cut
-from backend.voice.windows import PAUSE_S, SAMPLE_RATE, Window, next_window
+from backend.voice.windows import PAUSE_S, SAMPLE_RATE, Window, next_window, window_possible
 
 PROVISIONAL_EVERY_S = 1.5
 SHORT_CHUNK_MAX_S = 12.0
@@ -42,6 +43,8 @@ def _join(*parts: str) -> str:
 
 
 class DictationSession:
+    """All calls must come from one thread."""
+
     def __init__(self, engine: Engine, corrections: Sequence[tuple[str, str]] = ()) -> None:
         self.engine = engine
         self.corrections = [(heard, written) for heard, written in corrections]
@@ -70,9 +73,13 @@ class DictationSession:
 
     def step(self) -> list[dict]:
         self._absorb()
+        due = self.engine.provisional_enabled and (
+            self._since_provisional >= int(PROVISIONAL_EVERY_S * SAMPLE_RATE)
+        )
+        if not due and not window_possible(len(self._pending)):
+            return []  # nothing can come out, so the VAD is not run
         events, speech = self._cut_windows(self._speech(), final=False)
-        due = self._since_provisional >= int(PROVISIONAL_EVERY_S * SAMPLE_RATE)
-        if self.engine.provisional_enabled and due:
+        if due:
             self._since_provisional = 0
             text = self._provisional_text(speech)
             if text != self._shown:
