@@ -45,12 +45,12 @@ class DictationSession:
     def __init__(self, engine: Engine, corrections: Sequence[tuple[str, str]] = ()) -> None:
         self.engine = engine
         self.corrections = [(heard, written) for heard, written in corrections]
-        # A correction's replacement keeps its first letter after a forced cut.
-        self._preserved = frozenset(
-            match.group(0)
-            for _, written in self.corrections
-            if (match := re.match(r"[^\W_]+", written.strip()))
-        )
+        # After a forced cut, a window that starts with a whole replacement keeps its capital.
+        self._replacements = [
+            re.compile(re.escape(written.strip()) + r"(?![^\W_])")
+            for heard, written in self.corrections
+            if heard and written.strip()
+        ]
         self.final_windows: list[tuple[int, int]] = []
         self._incoming: list[np.ndarray] = []
         self._pending = np.zeros(0, dtype=np.float32)
@@ -115,8 +115,8 @@ class DictationSession:
     def _final_text(self, window: Window) -> str:
         text = self.engine.transcribe(self._pending[window.start:window.end], None, fast=False).strip()
         text = apply_corrections(text, self.corrections).strip()
-        if self._previous_forced:
-            text = start_after_forced_cut(text, self._preserved)
+        if self._previous_forced and not any(r.match(text) for r in self._replacements):
+            text = start_after_forced_cut(text)
         if window.forced:
             text = end_at_forced_cut(text)
         self._previous_forced = window.forced
