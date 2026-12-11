@@ -431,3 +431,56 @@ def test_cancel_and_audio_after_the_end_say_nothing():
     run.audio(2)
     run.command(cmd="finish", session="a")
     assert kinds(run.run()) == ["status", "status"]
+
+
+@pytest.mark.parametrize("operation", ["step", "finish"])
+def test_worker_delivers_a_final_before_a_later_failure(operation):
+    class Fragile(FakeEngine):
+        def transcribe(self, audio, prompt, *, fast=False):
+            if self.calls:
+                run.inbox.put_control("eof")
+                raise RuntimeError("private")
+            return super().transcribe(audio, prompt, fast=fast)
+
+    run = Run(engine=Fragile())
+    run.command(cmd="start", session="a")
+    if operation == "step":
+        run.audio(30)
+        assert run.worker.run() == 0
+    else:
+        run.audio(45)
+        run.command(cmd="finish", session="a")
+        run.run()
+    assert kinds(run.events)[2:] == ["final", "error"]
+    assert run.events[2]["text"] == "s0"
+    assert "private" not in run.events[3]["message"]
+
+
+@pytest.mark.parametrize("seconds", [59, 75])
+def test_load_limits_only_the_session_that_falls_behind(seconds):
+    run = Run()
+    pending = []
+
+    def load():
+        run.command(cmd="finish", session="a")
+        run.command(cmd="start", session="b")
+        for _ in range(seconds):
+            run.audio(1, 2)
+        pending.append(run.inbox.audio_seconds_waiting())
+        run.command(cmd="finish", session="b")
+        run.command(cmd="start", session="c")
+        run.audio(1, 3)
+        run.command(cmd="finish", session="c")
+        run.inbox.put_control("eof")
+        return run.engine
+
+    run.worker.load_engine = load
+    run.command(cmd="start", session="a")
+    run.audio(2)
+    assert run.worker.run() == 0
+    assert pending[0] <= 60
+    assert [(e["session"], e["event"]) for e in run.events[2:4]] == [("a", "final"), ("a", "finished")]
+    b = kinds([e for e in run.events if e.get("session") == "b"])
+    assert b == (["error"] if seconds > 60 else ["final", "final", "final", "finished"])
+    assert run.events[-2]["text"] == "s2"
+    assert run.events[-1] == {"session": "c", "event": "finished"}

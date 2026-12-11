@@ -387,3 +387,22 @@ def test_pending_seconds_counts_the_audio_not_yet_in_a_final_window():
     assert session.pending_seconds == 29 - session.final_windows[0][1] / SR
     session.finish()
     assert session.pending_seconds == 0
+
+
+@pytest.mark.parametrize("length", [29, 29.5])
+def test_stop_uses_one_final_window_before_any_streaming_cut(length):
+    session = DictationSession(FakeEngine())
+    add_all(session, speech_audio(0, 30)[:int(length * SR)])
+    assert len(finals(session.finish())) == 1
+    assert session.final_windows == [(0, int(length * SR))]
+
+
+@pytest.mark.parametrize("before", [0, 1])
+def test_a_refresh_yields_before_each_fast_call_and_resumes_without_repeating(before):
+    engine = FakeEngine()
+    session = DictationSession(engine)
+    add_all(session, np.concatenate([speech_audio(0, 1), silence(1), speech_audio(1, 3)]))
+    assert session.step(should_yield=lambda: len(engine.calls) == before) == []
+    assert len(engine.calls) == before
+    assert session.step() == [{"type": "provisional", "text": "s0 s1 s2"}]
+    assert len(engine.calls) == 2

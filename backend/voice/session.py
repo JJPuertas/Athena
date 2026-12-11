@@ -61,7 +61,13 @@ def _join(*parts: str) -> str:
 class DictationSession:
     """All calls must come from one thread."""
 
-    def __init__(self, engine: Engine, corrections: Sequence[tuple[str, str]] = ()) -> None:
+    def __init__(
+        self, engine: Engine, corrections: Sequence[tuple[str, str]] = (), *,
+        on_final: Callable[[dict], None] | None = None,
+    ) -> None:
+        # The worker streams finals immediately, before the next inference can fail.
+        # Direct callers without a sink receive the same events in the return value.
+        self._on_final = on_final
         self.engine = engine
         self.corrections = [(heard, written) for heard, written in corrections]
         # After a forced cut, a window that starts with a whole replacement keeps its capital.
@@ -105,14 +111,13 @@ class DictationSession:
         events, speech = self._cut_windows(self._speech(), final=False)
         if self.engine.provisional_enabled and len(self.final_windows) > cut_before:
             # The client clears the grey text on a final: refresh it now, unless a finish waits.
-            if should_yield is not None and should_yield():
-                self._refresh_owed = True
-                return events
             due = True
         if due:
-            self._refresh_owed = False
+            text = self._provisional_text(speech, should_yield)
+            self._refresh_owed = text is None
+            if text is None:
+                return events
             self._since_provisional = 0
-            text = self._provisional_text(speech)
             if text != self._shown:
                 self._shown = text
                 events.append({"type": "provisional", "text": text})
@@ -120,9 +125,8 @@ class DictationSession:
 
     def finish(self) -> list[dict]:
         self._absorb()
-        events, speech = self._cut_windows(self._speech(), final=False)
-        more, _ = self._cut_windows(speech, final=True)
-        return events + more + [{"type": "finished"}]
+        events, _ = self._cut_windows(self._speech(), final=True)
+        return events + [{"type": "finished"}]
 
     def _absorb(self) -> None:
         if self._incoming:
@@ -140,7 +144,8 @@ class DictationSession:
             text = self._final_text(window)
             self.final_windows.append((self._offset + int(window.start), self._offset + int(window.end)))
             if text:
-                events.append({"type": "final", "text": text})
+                deliver = self._on_final or events.append
+                deliver({"type": "final", "text": text})
                 self._written = _join(self._written, text)[-PROMPT_CHARS:]
                 self._shown = ""  # the client empties its provisional text on a final
             self._pending = self._pending[window.end:]
@@ -169,29 +174,26 @@ class DictationSession:
         self._previous_forced = window.forced
         return text
 
-    def _provisional_text(self, speech: list[tuple[int, int]]) -> str:
-        open_from = self._close_chunks(speech)
-        texts = list(self._closed)
-        if open_from is not None:
-            texts.append(self._transcribe_fast(self._pending[open_from:]))
-        return _join(*texts)
-
-    def _close_chunks(self, speech: list[tuple[int, int]]) -> int | None:
-        """Close every short chunk that is complete; return where the open one starts, if any."""
+    def _provisional_text(
+        self, speech: list[tuple[int, int]], should_yield: Callable[[], bool] | None,
+    ) -> str | None:
+        """None defers the refresh, preserving any chunks already closed."""
         limit = int(SHORT_CHUNK_MAX_S * SAMPLE_RATE)
         pause = int(PAUSE_S * SAMPLE_RATE)
         for seg_start, seg_end in speech:
             if seg_end <= self._chunk_from:
                 continue
+            if should_yield is not None and should_yield():
+                return None
             start = max(seg_start, self._chunk_from)
             if len(self._pending) - seg_end >= pause:
                 self._close_chunk(start, seg_end)  # a pause closes it
             elif len(self._pending) - start >= limit:
                 self._close_chunk(start, len(self._pending))  # long enough: close it over all the audio
-                return None
+                break
             else:
-                return start
-        return None
+                return _join(*self._closed, self._transcribe_fast(self._pending[start:]))
+        return _join(*self._closed)
 
     def _close_chunk(self, start: int, end: int) -> None:
         self._closed.append(self._transcribe_fast(self._pending[start:end]))

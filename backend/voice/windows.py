@@ -29,7 +29,7 @@ QUIET_FRAME_S = 0.1
 SPEECH_PAD_S = 0.2  # the VAD's speech_pad_ms: a confirmed segment ends this far after the speech
 FINAL_WINDOW_MAX_S = 29.5  # at finish, speech up to this long is one window, not a forced cut
 
-_ENERGY_FRAME = 1600
+_ENERGY_FRAME = int(SAMPLE_RATE * QUIET_FRAME_S)
 _ENERGY_STEP = 160
 # Buffer length past the window start after which the window is certain.
 _SETTLED = int(MAX_WINDOW_S * SAMPLE_RATE) + int(PAUSE_S * SAMPLE_RATE) + int(SPEECH_PAD_S * SAMPLE_RATE)
@@ -48,7 +48,7 @@ def _quietest_cut(audio: np.ndarray, start: int) -> int:
     v = audio[lo:hi]
     count = len(range(0, len(v) - _ENERGY_FRAME, _ENERGY_STEP))
     if count <= 0:
-        return hi
+        return hi  # defensive fallback if the search interval is ever shortened
     squares = np.square(v.astype(np.float32, copy=False))  # float32, as measured
     frames = np.lib.stride_tricks.sliding_window_view(squares, _ENERGY_FRAME)[::_ENERGY_STEP][:count]
     energy = frames.mean(axis=1)

@@ -21,6 +21,7 @@ import struct
 import sys
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -85,6 +86,15 @@ def parse_command(data: bytes) -> dict:
     return {"cmd": name, "session": command["session"]}
 
 
+@dataclass
+class AudioBudget:
+    """One start in wire order, shared by the reader and consumer under the inbox lock."""
+
+    session: str
+    queued: int = 0
+    overflow: bool = False
+
+
 class Inbox:
     """What the reader thread hands to the main loop, with counts of what is waiting."""
 
@@ -92,26 +102,51 @@ class Inbox:
         self._items: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._controls = 0  # commands, end of file and bad frames waiting
-        self._audio_bytes = 0
+        self._input: AudioBudget | None = None
 
     def put_audio(self, data: bytes) -> None:
         with self._lock:
-            self._audio_bytes += len(data)
-        self._items.put(("audio", data))
+            budget = self._input
+            if budget is None or budget.overflow:
+                return
+            # Keep reading controls even while loading the model. One sentinel also covers
+            # the case where the very first block could not be admitted.
+            if budget.queued + len(data) > MAX_PENDING_SECONDS * BYTES_PER_SECOND:
+                budget.overflow = True
+                self._controls += 1
+                self._items.put(("overflow", budget))
+                return
+            budget.queued += len(data)
+        self._items.put(("audio", (budget, data)))
 
     def put_control(self, kind: str, value=None) -> None:
         with self._lock:
             self._controls += 1
+            if kind == "command":
+                if value["cmd"] == "start":
+                    self._input = AudioBudget(value["session"])
+                    value = {**value, "budget": self._input}
+                elif self._input and self._input.session == value["session"]:
+                    self._input = None
         self._items.put((kind, value))
 
     def get(self, block: bool = True) -> tuple[str, object]:
         item = self._items.get(block)
         with self._lock:
-            if item[0] == "audio":
-                self._audio_bytes -= len(item[1])
-            else:
+            if item[0] != "audio":
                 self._controls -= 1
         return item
+
+    def consume(self, budget: AudioBudget, size: int) -> None:
+        # Draining into a batch does not release the budget: the batch may wait for a model load.
+        with self._lock:
+            budget.queued -= size
+
+    def over_limit(self, budget: AudioBudget, pending: float) -> bool:
+        with self._lock:
+            if pending + budget.queued / BYTES_PER_SECOND > MAX_PENDING_SECONDS:
+                budget.overflow = True
+            return budget.overflow
 
     def control_waiting(self) -> bool:
         """True when something other than audio is waiting: the loop uses it as should_yield."""
@@ -120,7 +155,7 @@ class Inbox:
 
     def audio_seconds_waiting(self) -> float:
         with self._lock:
-            return self._audio_bytes / BYTES_PER_SECOND
+            return self._input.queued / BYTES_PER_SECOND if self._input else 0.0
 
 
 def read_into(inbox: Inbox, stream: BinaryIO) -> None:
@@ -151,6 +186,7 @@ class Worker:
         self.engine = None
         self.session = None  # the one active session
         self.session_id: str | None = None
+        self.budget: AudioBudget | None = None
 
     def run(self) -> int:
         while True:
@@ -162,7 +198,13 @@ class Worker:
                     break
             for kind, value in batch:
                 if kind == "audio":
-                    self._add_audio(value)
+                    budget, data = value
+                    self.inbox.consume(budget, len(data))
+                    if budget is self.budget:
+                        self._add_audio(data)
+                elif kind == "overflow":
+                    if value is self.budget:
+                        self._stop_if_too_far_behind()
                 elif kind == "command":
                     self._apply(value)
                 elif kind == "bad_frame":
@@ -181,6 +223,8 @@ class Worker:
             if self.session is not None:
                 self._finish()
             self._start(command["session"], command["corrections"])
+            if self.session is not None:
+                self.budget = command["budget"]
         elif command["session"] == self.session_id:
             if name == "finish":
                 self._finish()
@@ -199,7 +243,7 @@ class Worker:
             self.emit({"event": "status", "state": "ready", "device": self.engine.device})
         from backend.voice.session import DictationSession
 
-        self.session = DictationSession(self.engine, corrections)
+        self.session = DictationSession(self.engine, corrections, on_final=self._emit_event)
         self.session_id = session_id
 
     def _add_audio(self, data: bytes) -> None:
@@ -223,7 +267,7 @@ class Worker:
 
     def _stop_if_too_far_behind(self) -> None:
         # The audio the session holds that no final window has taken, plus what the reader still has queued.
-        if self.session.pending_seconds + self.inbox.audio_seconds_waiting() > MAX_PENDING_SECONDS:
+        if self.budget is not None and self.inbox.over_limit(self.budget, self.session.pending_seconds):
             self.emit({"event": "error", "session": self.session_id, "message": "Dictation fell behind and stopped."})
             self._drop()
 
@@ -241,13 +285,16 @@ class Worker:
         self._drop()
 
     def _emit_all(self, events: list[dict] | None) -> None:
-        session_id = self.session_id
         for event in events or []:
-            self.emit({"event": event["type"], "session": session_id, **{k: v for k, v in event.items() if k != "type"}})
+            self._emit_event(event)
+
+    def _emit_event(self, event: dict) -> None:
+        self.emit({"event": event["type"], "session": self.session_id, **{k: v for k, v in event.items() if k != "type"}})
 
     def _drop(self) -> None:
         self.session = None
         self.session_id = None
+        self.budget = None
 
 
 def make_loader(voice_dir: Path | None) -> Callable[[], object]:
