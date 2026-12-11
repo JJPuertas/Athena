@@ -155,9 +155,11 @@ class CountingVad(FakeEngine):
     def __init__(self):
         super().__init__()
         self.speech_calls = 0
+        self.speech_lengths = []
 
     def speech(self, audio):
         self.speech_calls += 1
+        self.speech_lengths.append(len(audio))
         return super().speech(audio)
 
 
@@ -172,3 +174,90 @@ def test_step_runs_the_vad_only_when_a_window_or_a_refresh_can_follow():
             session.step()
     assert gpu.speech_calls <= 10  # one per provisional refresh
     assert cpu.speech_calls == 0
+
+
+def to_pcm(audio):
+    return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+def decoded(audio):
+    """The audio as the session receives it."""
+    return np.frombuffer(to_pcm(audio), dtype="<i2").astype(np.float32) / 32768
+
+
+def historical(audio):
+    """The measured windows (ventanas_historicas): the whole recording at once, with FakeEngine's VAD."""
+    out, ini, fin = [], None, None
+    for start, end in FakeEngine().speech(audio):
+        if ini is None:
+            ini, fin = start, end
+        elif end - ini <= 28 * SR:
+            fin = end
+        else:
+            out.append((ini, fin))
+            ini, fin = start, end
+        while fin - ini > 28 * SR:
+            v = audio[ini + 20 * SR: ini + 28 * SR]
+            energy = [float(np.mean(v[k:k + 1600] ** 2)) for k in range(0, len(v) - 1600, 160)]
+            cut = ini + 20 * SR + int(np.argmin(energy)) * 160 + 800
+            out.append((ini, cut))
+            ini = cut
+    if ini is not None:
+        out.append((ini, fin))
+    return out
+
+
+def test_a_window_is_finalized_during_a_long_silence():
+    audio = np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 24), silence(30)])
+    session = DictationSession(FakeEngine())
+    data, arrivals = to_pcm(audio), []
+    for i in range(0, len(data), 3200):
+        session.add_audio(data[i:i + 3200])
+        if finals(session.step()):
+            arrivals.append((i + 3200) // 2)  # samples received so far
+    assert session.finish() == [{"type": "finished"}]
+    assert len(arrivals) == 1 and 24 * SR < arrivals[0] < len(audio)  # during the silence
+    assert session.final_windows == historical(decoded(audio)) == [(0, 24 * SR)]
+
+
+SCENARIOS = {
+    "continuous": lambda: speech_audio(0, 70),
+    "pauses": lambda: np.concatenate([speech_audio(0, 3), silence(1), speech_audio(4, 7), silence(1), speech_audio(8, 15), silence(1), speech_audio(16, 45)]),
+    "speech then a long silence": lambda: np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 24), silence(30)]),
+    "long pause mid-way": lambda: np.concatenate([speech_audio(0, 10), silence(40), speech_audio(10, 25)]),
+    "leading silence": lambda: np.concatenate([silence(2.5), speech_audio(0, 30)]),
+    "speech ending at 27.9 s": lambda: np.concatenate([speech_audio(0, 27), np.full(int(0.9 * SR), 0.03, dtype=np.float32), silence(1.5), speech_audio(30, 40)]),
+}
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_streamed_windows_are_the_historical_ones(scenario, provisional):
+    audio = SCENARIOS[scenario]()
+    engine = FakeEngine(); engine.provisional_enabled = provisional
+    session = DictationSession(engine); run(session, audio)
+    assert session.final_windows == historical(decoded(audio))
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+def test_ten_minutes_of_silence_keep_the_buffer_and_the_vad_small(provisional):
+    engine = CountingVad(); engine.provisional_enabled = provisional
+    session = DictationSession(engine)
+    for _ in range(6000):  # 10 minutes in 100 ms blocks
+        session.add_audio(bytes(3200))
+        assert session.step() == []
+    assert session.finish() == [{"type": "finished"}] and engine.calls == []
+    kept = int(0.6 * SR) + int(0.2 * SR)  # PAUSE_S + the VAD padding before a possible onset
+    if provisional:  # one VAD per refresh (plus finish), over what was kept plus 1.5 s of new audio
+        assert engine.speech_calls <= 401 and max(engine.speech_lengths) <= kept + int(1.5 * SR)
+    else:  # one VAD each time the buffer could hold a window, about every 28 s
+        assert engine.speech_calls <= 25 and max(engine.speech_lengths) <= 28 * SR + int(0.6 * SR) + 1600
+
+
+@pytest.mark.parametrize("provisional", [True, False])
+def test_speech_after_a_long_silence_gets_its_absolute_window(provisional):
+    engine = FakeEngine(); engine.provisional_enabled = provisional
+    session = DictationSession(engine)
+    events = run(session, np.concatenate([silence(300), speech_audio(0, 5)]))
+    assert session.final_windows == [(300 * SR, 305 * SR)]
+    assert finals(events) == ["s0 s1 s2 s3 s4"]

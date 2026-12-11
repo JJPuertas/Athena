@@ -5,8 +5,9 @@ while they fit in MAX_WINDOW_S, and speech longer than that is cut at the
 quietest point between MIN_WINDOW_S and MAX_WINDOW_S. A decision that depends
 on a segment still open (no PAUSE_S of silence after it yet) waits until the
 buffer is MAX_WINDOW_S + PAUSE_S + SPEECH_PAD_S past the window start, so the
-stream gives the windows the whole recording would. All positions are sample
-offsets relative to the buffer passed in.
+stream gives the windows the whole recording would. Past that point a silence
+also closes the window, since no later segment could fit in it. All positions
+are sample offsets relative to the buffer passed in.
 """
 
 from __future__ import annotations
@@ -51,8 +52,9 @@ def window_possible(length: int) -> bool:
     """Whether next_window(final=False) can return a window for a buffer this long.
 
     A closed segment overshoots only past MAX_WINDOW_S and is closed only after
-    PAUSE_S more, and an open one decides even later, so shorter buffers never
-    cut a window. Callers can skip the VAD for them.
+    PAUSE_S more. An open segment, or a silence that makes the window certain,
+    decides even later. So shorter buffers never cut a window, and callers can
+    skip the VAD for them.
     """
     return length > int(MAX_WINDOW_S * SAMPLE_RATE) + int(PAUSE_S * SAMPLE_RATE)
 
@@ -82,6 +84,19 @@ def next_window(
         if included_end is not None:
             return Window(start, included_end, False)
         return Window(start, _quietest_cut(audio, start), True)
-    if final and included_end is not None:
+    # Every segment is closed and fits. Once the buffer is this long, any later
+    # segment would end past the limit, so the window is already certain.
+    if included_end is not None and (final or len(audio) - start > settled):
         return Window(start, included_end, False)
     return None
+
+
+def leading_silence(length: int, speech: Sequence[tuple[int, int]]) -> int:
+    """How many samples at the start of the buffer no window can need.
+
+    That is everything up to PAUSE_S + SPEECH_PAD_S before the first speech, or
+    before the buffer end when there is no speech, so an onset is never cut.
+    """
+    keep = int(PAUSE_S * SAMPLE_RATE) + int(SPEECH_PAD_S * SAMPLE_RATE)
+    first = speech[0][0] if len(speech) else length
+    return max(0, first - keep)

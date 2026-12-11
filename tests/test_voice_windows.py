@@ -2,7 +2,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from backend.voice.windows import Window, next_window, window_possible
+from backend.voice.windows import Window, leading_silence, next_window, window_possible
 
 SR = 16_000
 
@@ -80,12 +80,19 @@ def test_streaming_keeps_a_segment_that_ends_just_before_the_limit(vad):
 @pytest.mark.parametrize("vad", ["exact", "silero"])
 def test_streaming_never_force_cuts_speech_that_ends_at_27_9_s(vad):
     audio = np.full(at(32), 0.1, dtype=np.float32)
-    assert first_window(audio, [(0, at(27.9))], vad, until=32) == (None, None)
+    assert first_window(audio, [(0, at(27.9))], vad, until=32) == (at(28.8) + at(0.1), Window(0, at(27.9), False))
     confirmed = audio[:at(28.6)]
     speech = reported([(0, at(27.9))], len(confirmed), vad)
     assert next_window(confirmed, speech, final=True) == Window(0, at(27.9), False)
     _, window = first_window(audio, [(0, at(27.9)), (at(29.5), None)], vad, until=32)
     assert window == Window(0, at(27.9), False)
+
+
+@pytest.mark.parametrize("vad", ["exact", "silero"])
+def test_a_window_followed_by_a_long_silence_is_decided_during_the_silence(vad):
+    audio = np.full(at(40), 0.1, dtype=np.float32)
+    segments = [(0, at(15)), (at(16), at(24))]  # then silence: no later segment can fit
+    assert first_window(audio, segments, vad, until=40) == (at(28.8) + at(0.1), Window(0, at(24), False))
 
 
 @pytest.mark.parametrize("vad", ["exact", "silero"])
@@ -101,3 +108,10 @@ def test_streaming_still_force_cuts_speech_that_goes_on(vad):
 def test_no_window_is_possible_until_the_limit_and_a_pause_have_passed():
     assert not window_possible(at(28) + at(0.6))
     assert window_possible(at(28) + at(0.6) + 1)
+
+
+def test_leading_silence_keeps_0_8_s_before_the_first_speech():
+    assert leading_silence(at(10), []) == at(10) - at(0.8)
+    assert leading_silence(at(10), [(at(5), at(7))]) == at(5) - at(0.8)
+    assert leading_silence(at(0.5), []) == 0
+    assert leading_silence(at(10), [(at(0.3), at(2))]) == 0

@@ -7,7 +7,9 @@ yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
 transcribed fast with the text already written as prompt. Each closed chunk is
 transcribed once; the open chunk is transcribed again on every refresh. Cutting
 a final window empties the provisional layer, so it never repeats final words.
-step() runs the VAD only when a window or a provisional refresh can follow.
+step() runs the VAD only when a window or a provisional refresh can follow,
+and after each VAD drops the silence before the first speech (keeping
+PAUSE_S + SPEECH_PAD_S), so the buffer stays small while nobody speaks.
 finish() cuts what is left and ends with "finished", without provisional text.
 
 Events: {"type": "provisional", "text"} carries the whole provisional tail,
@@ -23,7 +25,14 @@ from typing import Protocol
 import numpy as np
 
 from backend.voice.text import apply_corrections, end_at_forced_cut, start_after_forced_cut
-from backend.voice.windows import PAUSE_S, SAMPLE_RATE, Window, next_window, window_possible
+from backend.voice.windows import (
+    PAUSE_S,
+    SAMPLE_RATE,
+    Window,
+    leading_silence,
+    next_window,
+    window_possible,
+)
 
 PROVISIONAL_EVERY_S = 1.5
 SHORT_CHUNK_MAX_S = 12.0
@@ -117,6 +126,13 @@ class DictationSession:
             speech = self._speech()
             self._chunk_from = 0
             self._closed = []
+        # Drop the silence no window can need, so a microphone left on stays cheap.
+        drop = leading_silence(len(self._pending), speech)
+        if drop:
+            self._pending = self._pending[drop:]
+            self._offset += drop
+            self._chunk_from = max(0, self._chunk_from - drop)
+            speech = [(start - drop, end - drop) for start, end in speech]
         return events, speech
 
     def _final_text(self, window: Window) -> str:
