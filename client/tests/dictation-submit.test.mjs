@@ -216,3 +216,13 @@ test("dictation accepts only the three supported agent kinds", () => {
       { ok: false, reason: "not-running" });
   }
 });
+
+test("a failed Enter warns about the paste already in the input box", async () => {
+  const result = await runDictationWrites([{ data: "typed" }, { data: "\r" }], {
+    asking: () => false,
+    write: (data) => { if (data === "\r") throw new Error("offline"); },
+    delay: noDelay,
+  });
+  assert.equal(result, "failed-after-paste");
+  assert.match(dictationSubmitError(result, "Agent"), /check its input box/i);
+});

@@ -8,7 +8,7 @@ export type DictationSubmitPlan =
   | { ok: true; writes: TerminalInputWrite[] }
   | { ok: false; reason: "asking" | "not-running" | "empty" };
 
-export type DictationWritesResult = "sent" | "held-before-paste" | "held-before-enter" | "failed";
+export type DictationWritesResult = "sent" | "held-before-paste" | "held-before-enter" | "failed" | "failed-after-paste";
 
 export function planDictationSubmit(input: {
   kind: EmbeddedTerminalKind;
@@ -42,7 +42,7 @@ export async function runDictationWrites(
     try {
       await deps.write(write.data);
     } catch {
-      return "failed";
+      return index === 0 ? "failed" : "failed-after-paste";
     }
     if (write.delayAfterMs) await deps.delay(write.delayAfterMs);
   }
@@ -51,7 +51,7 @@ export async function runDictationWrites(
 
 /** The text shown to the user for a refusal. Never includes what was dictated. */
 export function dictationSubmitError(
-  reason: "asking" | "not-running" | "empty" | "held-before-paste" | "held-before-enter" | "failed",
+  reason: "asking" | "not-running" | "empty" | "held-before-paste" | "held-before-enter" | "failed" | "failed-after-paste",
   title: string,
 ): string {
   switch (reason) {
@@ -60,6 +60,8 @@ export function dictationSubmitError(
       return `${title} is asking you something in its pane. Answer it first; your text stays here.`;
     case "held-before-enter":
       return `${title} started asking something before the text was sent. The text may already be in its input box; check it before answering.`;
+    case "failed-after-paste":
+      return `${title} did not confirm Enter. Check its input box before sending again.`;
     case "not-running":
     case "failed":
       return `${title} is not running.`;
