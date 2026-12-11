@@ -138,6 +138,8 @@ export function ProvisionalLine({ text }: { text: string }) {
       }
       let start = low;
       while (start > 0 && start < text.length && !/\s/.test(text[start - 1])) start += 1;
+      // A long URL or identifier can occupy the whole line. Keep its tail and avoid splitting a surrogate pair.
+      if (!text.slice(start).trim()) start = low + (/[\uDC00-\uDFFF]/.test(text[low] ?? "") ? 1 : 0);
       line.textContent = `…${text.slice(start).trimStart()}`;
     };
     fit();
@@ -276,8 +278,9 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   const working = listening || status === "finishing";
   const sendingOut = pane.sending || pane.pendingSend;
   const compact = paneHeight !== null && paneHeight < COMPACT_PANE_HEIGHT;
-  // While the download is asked about or under way there is nothing to write yet, unless the pane already held text.
-  const showsDraft = (status !== "confirm-download" && status !== "downloading") || pane.draft !== "";
+  // In a short pane reserve the space for the question and its actions. The draft stays in the pane state.
+  const installing = status === "confirm-download" || status === "downloading";
+  const showsDraft = !installing || (!compact && pane.draft !== "");
 
   // Ruling 48: while the pane dictates, the box keeps the height it had and scrolls, so the tray, and the terminal
   // above it, never move. Otherwise it fits its text between three and six lines; the cap may still squeeze it.
@@ -292,16 +295,27 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
       return;
     }
     frozenDraftHeight.current = null;
-    const style = getComputedStyle(textarea);
-    const line = parseFloat(style.lineHeight);
-    const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    const border = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
-    const scrollTop = textarea.scrollTop;
-    textarea.style.height = "0px";
-    const content = textarea.scrollHeight + border;
-    const wanted = Math.min(Math.max(content, DRAFT_MIN_LINES * line + padding + border), DRAFT_MAX_LINES * line + padding + border);
-    textarea.style.height = `${wanted}px`;
-    textarea.scrollTop = scrollTop;
+    const fit = () => {
+      const style = getComputedStyle(textarea);
+      const line = parseFloat(style.lineHeight);
+      const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      const border = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+      const scrollTop = textarea.scrollTop;
+      textarea.style.height = "0px";
+      const content = textarea.scrollHeight + border;
+      const wanted = Math.min(Math.max(content, DRAFT_MIN_LINES * line + padding + border), DRAFT_MAX_LINES * line + padding + border);
+      textarea.style.height = `${wanted}px`;
+      textarea.scrollTop = scrollTop;
+    };
+    fit();
+    let width = textarea.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === textarea.clientWidth) return;
+      width = textarea.clientWidth;
+      fit();
+    });
+    observer.observe(textarea);
+    return () => observer.disconnect();
   }, [pane.draft, working, showsDraft]);
 
   useLayoutEffect(() => {
@@ -324,7 +338,8 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
       progressCancelRef.current?.focus();
     }
     const inTray = sectionRef.current?.contains(document.activeElement) ?? false;
-    if (before === "downloading" && status === "muted" && pane.voiceReady && (inTray || keyboardIsFree())) {
+    if ((before === "downloading" || before === "confirm-download") && status === "muted"
+        && (pane.voiceReady || pane.draft !== "") && (inTray || keyboardIsFree())) {
       textareaRef.current?.focus();
     }
   }, [status]);
@@ -383,7 +398,6 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
   function cancelDownloadNow() {
     if (pane.draft === "") leaving.current = true;
     cancelDownload(paneId);
-    if (pane.draft !== "") textareaRef.current?.focus();
   }
 
   function onDraftKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -432,10 +446,10 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
       style={paneHeight !== null ? { maxHeight: `${Math.floor(paneHeight / 2)}px` } : undefined}
       onKeyDown={onTrayKeyDown}
     >
-      {!statusInFooter && <div className="dictationHeader">{statusLine}</div>}
+      {!statusInFooter && !(compact && installing) && <div className="dictationHeader">{statusLine}</div>}
 
       {/* Under the half-pane cap the text box gives way first (down to one line), then the notices scroll; the
-          header, the grey line and the footer always show. */}
+          a compact error takes the grey line’s place. */}
       {hasNotice && (
         <div className="dictationNotices">
           <DictationDownloadNotice
@@ -465,7 +479,7 @@ function TrayPanel({ session, pane, focusRequest, onFocusHandled }: {
           onKeyDown={onDraftKeyDown}
         />
       )}
-      {showsDraft && working && <ProvisionalLine text={pane.provisional} />}
+      {showsDraft && working && !(compact && pane.error) && <ProvisionalLine text={pane.provisional} />}
 
       {showsDraft && (
         <div className="dictationFooter">

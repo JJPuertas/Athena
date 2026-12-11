@@ -446,6 +446,16 @@
   overflow-y: auto;
 }
 .dictationNotices > * { flex: 0 0 auto; }
+/* Keep both actions within the half-pane cap, even with a long install path or an existing draft. */
+.dictationTray .dictationNotices > .dictationNotice {
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.dictationTray .dictationNotice p { overflow-y: auto; }
+.dictationTray[data-compact="true"] .dictationNotice { padding: 4px 7px; gap: 4px; }
+.dictationTray[data-compact="true"]:has(.dictationError, .dictationReady) { padding-block: 3px; gap: 2px; }
+.dictationTray[data-compact="true"] :is(.dictationError, .dictationReady) { padding: 3px 6px; }
 .dictationHeader {
   flex: 0 0 auto;
   min-height: 20px;

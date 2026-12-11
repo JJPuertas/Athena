@@ -31,7 +31,7 @@ export type DictationEngineDeps = {
   newSession?: () => string;
 };
 
-export type ComponentsView = Pick<VoiceComponentsStatus, "supported" | "installed" | "directory" | "downloadBytes">;
+export type ComponentsView = VoiceComponentsStatus;
 export type DictationSnapshot = { state: DictationState; components: ComponentsView };
 
 type PaneSession = Pick<EmbeddedTerminalSession, "id" | "status">;
@@ -86,7 +86,7 @@ export class DictationEngine {
   private readonly openMicrophone: DictationEngineDeps["startCapture"];
   private readonly nextSession: () => string;
   private state: DictationState = initialDictationState;
-  private components: ComponentsView = { supported: false, installed: false, directory: "", downloadBytes: 0 };
+  private components: ComponentsView = { supported: false, installed: false, bytes: 0, directory: "", downloadBytes: 0 };
   private snapshot: DictationSnapshot = { state: this.state, components: this.components };
   private readonly listeners = new Set<() => void>();
   private readonly pending: DictationAction[] = [];
@@ -268,11 +268,11 @@ export class DictationEngine {
   }
 
   private setComponents(status: VoiceComponentsStatus): void {
-    const { supported, installed, directory, downloadBytes } = status;
+    const { supported, installed, bytes, directory, downloadBytes } = status;
     const current = this.components;
     if (current.supported === supported && current.installed === installed && current.directory === directory
-      && current.downloadBytes === downloadBytes) return;
-    this.components = { supported, installed, directory, downloadBytes };
+      && current.bytes === bytes && current.downloadBytes === downloadBytes) return;
+    this.components = { supported, installed, bytes, directory, downloadBytes };
     this.publish();
   }
 

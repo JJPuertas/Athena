@@ -1483,3 +1483,103 @@ test("an unanswered guarded submit unlocks chat without deleting or resending th
   await expect(composer).toHaveValue("Nueva versión.");
   expect((await voice(page)).submitted).toHaveLength(1);
 });
+
+test("compact tray keeps the end of one long token and locks Clear through the last final", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell"]);
+  const title = "Claude Builder";
+  const tray = trayOf(page, title);
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await emit(page, final(session, "First"));
+  const clear = tray.getByRole("button", { name: "Clear" });
+  await expect(clear).toBeDisabled();
+  await emit(page, provisional(session, "x".repeat(300) + "tail"));
+  await expect.soft(tray.locator(".dictationProvisional")).toHaveText(/^…x+tail$/, { timeout: 1000 });
+  await micOf(page, title).click();
+  await expect(clear).toBeDisabled();
+  await emit(page, final(session, "last"));
+  await emit(page, finished(session));
+  await expect(draftOf(page, title)).toHaveValue("First last");
+});
+
+test("compact tray keeps the download actions and the entire first line of errors in view", async ({ page }) => {
+  await reloadWithVoice(page, { installed: false });
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell"]);
+  const title = "Claude Builder";
+  const tray = trayOf(page, title);
+  await micOf(page, title).click();
+  const download = tray.getByRole("button", { name: "Download", exact: true });
+  await expect(download).toBeVisible();
+  expect.soft(await download.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(rect.x + 5, rect.bottom - 3));
+  })).toBe(true);
+  await tray.getByRole("button", { name: "Cancel" }).click();
+  await setVoice(page, { installed: true });
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await emit(page, final(session, "Keep"));
+  await emit(page, { event: "error", session, message: "Dictation stopped." });
+  const notice = tray.locator(".dictationNotices");
+  await expect(notice).toBeVisible();
+  expect(await heightOf(page, notice)).toBeGreaterThanOrEqual(22);
+});
+
+test("muted draft refits when the pane gets narrower without another edit", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const title = "Claude Builder";
+  await dictate(page, title, "Draft");
+  const draft = draftOf(page, title);
+  await draft.fill("measuring lines ".repeat(18));
+  const wide = await heightOf(page, draft);
+  await paneNamed(page, title).evaluate((el) => { el.style.width = "370px"; });
+  await expect.poll(() => heightOf(page, draft), { timeout: 2000 }).toBeGreaterThan(wide);
+});
+
+test("a minimized window finishes its dictation and keeps the last words", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const title = "Claude Builder";
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(async () => (await voice(page)).finished, { timeout: 2000 }).toContain(session);
+  await emit(page, final(session, "Last words"));
+  await emit(page, finished(session));
+  await page.evaluate(() => {
+    Reflect.deleteProperty(document, "visibilityState");
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(draftOf(page, title)).toHaveValue("Last words");
+  await expect(micOf(page, title)).toHaveAttribute("aria-pressed", "false");
+});
+
+test("scrolling the live mic out of the grid mutes only that pane", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell", "Shell", "Shell"]);
+  const title = "Claude Builder";
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await expect(micOf(page, title)).toBeInViewport();
+  await page.locator("[data-pane-id]").last().evaluate(el => el.scrollIntoView({ block: "end" }));
+  await expect(micOf(page, title)).not.toBeInViewport();
+  await expect.poll(async () => (await voice(page)).finished, { timeout: 2000 }).toContain(session);
+  await emit(page, final(session, "Still here"));
+  await emit(page, finished(session));
+  await expect(draftOf(page, title)).toHaveValue("Still here");
+});
+
+test("settings follow a download that finishes while the section is open", async ({ page }) => {
+  await reloadWithVoice(page, { installed: false });
+  await openAgents(page, ["Claude Code"]);
+  await micOf(page, "Claude Builder").click();
+  await trayOf(page, "Claude Builder").getByRole("button", { name: "Download" }).click();
+  await expect.poll(async () => (await voice(page)).installCalls).toBe(1);
+  await openDictationSettings(page);
+  const row = page.locator(".settingsRow", { hasText: "Voice components" });
+  await expect(row).toContainText("Not installed");
+  await page.evaluate(() => (window as any).appTest.voice.finishInstall());
+  await expect(row).toContainText("Installed · 3.9 GB", { timeout: 2000 });
+  await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
+});

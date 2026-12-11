@@ -36,7 +36,7 @@ const noop = () => undefined;
 // Without a provider (the room rendered on its own) there is no dictation: no mic, and every call does nothing.
 const inertSnapshot: DictationSnapshot = {
   state: initialDictationState,
-  components: { supported: false, installed: false, directory: "", downloadBytes: 0 },
+  components: { supported: false, installed: false, bytes: 0, directory: "", downloadBytes: 0 },
 };
 const inertStore: DictationStore = {
   subscribe: () => noop,
@@ -117,6 +117,13 @@ export function DictationProvider({ children, deviceId, corrections, sessions, c
   useEffect(() => {
     if (components) engine.adoptComponents(components);
   }, [engine, components]);
+  useEffect(() => {
+    const stopWhenHidden = () => {
+      if (document.visibilityState === "hidden") engine.muteAll("hidden");
+    };
+    document.addEventListener("visibilitychange", stopWhenHidden);
+    return () => document.removeEventListener("visibilitychange", stopWhenHidden);
+  }, [engine]);
   useEffect(() => engine.connect(), [engine]);
   useEffect(() => engine.syncSessions(sessions), [engine, sessions]);
 

@@ -41,6 +41,7 @@ import type {
   VoiceComponentsStatus,
 } from "../electron";
 import { errorText } from "../voice/dictation-engine";
+import { useDictationSelector } from "../voice/DictationProvider";
 import { settingsSections, type SettingsSection } from "../settings-sections";
 import { shortcutReference } from "../shortcuts";
 import {
@@ -947,6 +948,8 @@ function DictationSection({
   status: VoiceComponentsStatus | null;
   onRemove: () => Promise<void>;
 }) {
+  // A download started in a pane can finish while this section is open.
+  const current = useDictationSelector((snapshot) => snapshot.components);
   // Until the main process answers there is nothing to say yet.
   if (!status) return null;
   if (!status.supported) {
@@ -961,7 +964,7 @@ function DictationSection({
     <SettingsGroup>
       <MicrophoneRow deviceId={deviceId} onDeviceChange={onDeviceChange} />
       <CorrectionsRow corrections={corrections} onCorrectionsChange={onCorrectionsChange} />
-      <VoiceComponentsRow status={status} onRemove={onRemove} />
+      <VoiceComponentsRow status={current.supported ? current : status} onRemove={onRemove} />
     </SettingsGroup>
   );
 }

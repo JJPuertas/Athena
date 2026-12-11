@@ -18,7 +18,7 @@ type Props = {
 // The mic in an agent pane's title bar. It has one job: start or stop listening. Muted it is crossed out and grey;
 // listening it turns red. A dot says the pane holds dictated text in a tray that is not showing.
 export function DictationButton({ session, paneShowsTerminal, onBeforeToggle, onToggled }: Props) {
-  const { toggle } = useDictationActions();
+  const { toggle, mute } = useDictationActions();
   const pane = useDictationPane(session.id);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const status = pane?.status ?? "muted";
@@ -30,6 +30,17 @@ export function DictationButton({ session, paneShowsTerminal, onBeforeToggle, on
   const draftHidden = Boolean(pane?.draft.trim()) && !trayShown;
   // Just after the download the mic is ringed: it is the way to start (Ruling 47).
   const invite = Boolean(pane?.voiceReady) && status === "muted";
+
+  // The pane can still be mounted below the fold of a crowded grid. Stop when its live indicator disappears.
+  useEffect(() => {
+    const button = buttonRef.current;
+    if (!listening || !button) return;
+    const visibility = new IntersectionObserver(([entry]) => {
+      if (entry && !entry.isIntersecting) mute(session.id, "hidden");
+    });
+    visibility.observe(button);
+    return () => visibility.disconnect();
+  }, [listening, mute, session.id]);
 
   // A download that finished while its tray was out of sight leaves the keyboard on the mic, unless it is in use.
   const previousStatus = useRef(status);
