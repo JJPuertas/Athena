@@ -187,8 +187,8 @@ export type WorkspaceApi = {
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
   voiceStatus: () => Promise<VoiceComponentsStatus>;
-  voiceInstall: () => Promise<VoiceComponentsStatus>;
-  voiceCancelInstall: () => Promise<void>;
+  voiceInstall: (attemptId: string) => Promise<VoiceComponentsStatus & { attemptId: string }>;
+  voiceCancelInstall: (attemptId: string) => Promise<void>;
   voiceRemove: () => Promise<VoiceComponentsStatus>;
   onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress) => void) => () => void;
   voiceStart: (session: string, corrections: [string, string][]) => void;
@@ -363,8 +363,8 @@ const api: WorkspaceApi = {
   toggleMaximizeWindow: () => ipcRenderer.invoke("window:toggleMaximize"),
   closeWindow: () => ipcRenderer.invoke("window:close"),
   voiceStatus: () => ipcRenderer.invoke("voice:status"),
-  voiceInstall: () => ipcRenderer.invoke("voice:install"),
-  voiceCancelInstall: () => ipcRenderer.invoke("voice:cancelInstall"),
+  voiceInstall: (attemptId) => ipcRenderer.invoke("voice:install", attemptId),
+  voiceCancelInstall: (attemptId) => ipcRenderer.invoke("voice:cancelInstall", attemptId),
   voiceRemove: () => ipcRenderer.invoke("voice:remove"),
   onVoiceInstallProgress,
   voiceStart: (session, corrections) => ipcRenderer.send("voice:start", session, corrections),

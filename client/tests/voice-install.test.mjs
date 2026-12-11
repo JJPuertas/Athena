@@ -126,36 +126,6 @@ test("model and cuda overrides count as installed for tests", withTempDir((dir) 
   assert.equal(voiceComponentsStatus(voiceDir, "win32", { ATHENA_VOICE_MODEL_DIR: model }).installed, false);
 }));
 
-test("remove stops the worker first, then deletes installed.json and the component folders", withTempDir(async (dir) => {
-  installVoiceFolder(dir);
-  fs.mkdirSync(path.join(dir, "downloads"));
-  fs.writeFileSync(path.join(dir, "downloads", "x.part"), "x");
-  fs.writeFileSync(path.join(dir, "keep.txt"), "keep");
-  let workerStopped = false;
-  let leftAtStop = null;
-  await removeVoiceComponents(dir, async () => {
-    leftAtStop = fs.readdirSync(dir).sort();
-    workerStopped = true;
-  });
-  assert.equal(workerStopped, true);
-  assert.deepEqual(leftAtStop, ["cuda", "downloads", "installed.json", "keep.txt", "model"], "nothing is deleted before the worker is gone");
-  assert.deepEqual(fs.readdirSync(dir), ["keep.txt"]);
-  assert.equal(voiceComponentsStatus(dir, "win32", NO_OVERRIDES).installed, false);
-  await removeVoiceComponents(dir); // nothing left: still fine
-}));
-
-test("a failed deletion names the path and leaves the components alone", withTempDir(async (dir) => {
-  installVoiceFolder(dir);
-  fs.rmSync(path.join(dir, "installed.json"));
-  fs.mkdirSync(path.join(dir, "installed.json")); // cannot be unlinked as a file
-  fs.writeFileSync(path.join(dir, "installed.json", "inner"), "x");
-  await assert.rejects(removeVoiceComponents(dir), (error) => {
-    assert.match(error.message, /installed\.json/);
-    return true;
-  });
-  assert.ok(fs.existsSync(path.join(dir, "model", "model.bin")), "components stay when installed.json could not go");
-}));
-
 // The installer is stood in for by node running a small script that prints what install.py prints.
 function scriptLaunch(source) {
   return { command: process.execPath, args: ["-e", source], env: process.env, cwd: os.tmpdir() };
@@ -202,4 +172,59 @@ test("cancelling the install kills the process", async () => {
   await new Promise((resolve) => setTimeout(resolve, 300));
   run.cancel();
   await assert.rejects(run.done, (error) => error.name === "VoiceInstallCancelled");
+});
+
+
+function removeLaunch(response) {
+  const launch = scriptLaunch(`
+    if (process.argv.at(-1) !== "--remove") process.exit(2);
+    console.log(JSON.stringify(${JSON.stringify(response)}));
+  `);
+  launch.args.push("--");
+  return launch;
+}
+
+test("removal requires confirmed stop and invokes the installer with --remove", withTempDir(async (dir) => {
+  installVoiceFolder(dir);
+  const launch = removeLaunch({ event: "done" });
+  await assert.rejects(removeVoiceComponents(launch, async () => { throw new Error("still alive"); }), /still alive/);
+  assert.ok(fs.existsSync(path.join(dir, "installed.json")));
+  let stopped = false;
+  await removeVoiceComponents(launch, async () => { stopped = true; });
+  assert.equal(stopped, true);
+}));
+
+test("remove relays the installer lock or relative file error", async () => {
+  for (const message of ["Voice components are being installed by another ATHENA window.", "Could not remove the voice components: cuda/file.dll"]) {
+    await assert.rejects(removeVoiceComponents(removeLaunch({ event: "error", message }), async () => {}), { message });
+  }
+});
+
+test("cancel and immediate retry wait for close and keep attempt IDs separate", async () => {
+  const { VoiceDownloads } = await import("../dist-electron/voice-install.js");
+  const runs = [];
+  const downloads = new VoiceDownloads();
+  const begin = (id) => downloads.start(id, () => {
+    const run = { cancel() { this.cancelled = true; } };
+    run.done = new Promise((resolve, reject) => Object.assign(run, { resolve, reject }));
+    runs.push(run);
+    return run;
+  });
+  const first = begin("old");
+  let settled = false;
+  const cancelled = downloads.cancel("old").then(() => { settled = true; });
+  const next = begin("new");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].cancelled, true);
+  runs[0].reject(new Error("cancelled"));
+  await assert.rejects(first, /cancelled/);
+  await cancelled;
+  assert.equal(runs.length, 2);
+  await downloads.cancel("old");
+  assert.equal(runs[1].cancelled, undefined);
+  runs[1].resolve();
+  assert.equal(await next, "new");
+  assert.equal(downloads.busy, false);
 });

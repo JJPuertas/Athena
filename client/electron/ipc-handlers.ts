@@ -60,6 +60,7 @@ import { showTerminalContextMenu, type TerminalContextMenuChoice } from "./termi
 import { THEME_PREFERENCE_KEY, themeWindowBackground } from "./theme-window.js";
 import {
   installVoiceComponents,
+  VoiceDownloads,
   removeVoiceComponents,
   voiceComponentsStatus,
   voiceDirectory,
@@ -146,13 +147,13 @@ async function guardAgentLaunchMemory(
 // registered with ipcMain.on, never through handle(), so they never reach the IPC breadcrumbs.
 let voiceHost: VoiceWorkerHost | null = null;
 let voiceRenderer: Electron.WebContents | null = null;
-let voiceInstallation: { cancel(): void } | null = null;
+const voiceInstallation = new VoiceDownloads();
 let voiceRemoving = false;
 const voiceRenderersWatched = new WeakSet<Electron.WebContents>();
 
 /** Quit: the voice process must not outlive the app. */
 export function disposeVoiceWorker(): void {
-  voiceInstallation?.cancel();
+  void voiceInstallation.cancel();
   voiceHost?.dispose();
   voiceHost = null;
 }
@@ -215,29 +216,23 @@ function registerVoiceIpc(appRoot: string, handle: (channel: string, listener: P
   });
 
   handle("voice:status", (): VoiceComponentsStatus => status());
-  handle("voice:install", async (event): Promise<VoiceComponentsStatus> => {
+  handle("voice:install", async (event, attemptId: string) => {
     if (!status().supported) throw new Error("Voice dictation is only available on Windows.");
-    if (voiceInstallation || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    if (voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
     const sender = event.sender;
-    const installation = installVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"), (progress) =>
-      sendToVoiceRenderer(sender, "voice:installProgress", progress));
-    voiceInstallation = installation;
-    try {
-      await installation.done;
-    } finally {
-      voiceInstallation = null;
-    }
-    return status();
+    const id = await voiceInstallation.start(attemptId, () =>
+      installVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"), (progress) =>
+        sendToVoiceRenderer(sender, "voice:installProgress", { ...progress, attemptId })));
+    return { ...status(), attemptId: id };
   });
-  handle("voice:cancelInstall", (): void => {
-    voiceInstallation?.cancel();
-  });
+  handle("voice:cancelInstall", (_event, attemptId: string) => voiceInstallation.cancel(attemptId));
   handle("voice:remove", async (): Promise<VoiceComponentsStatus> => {
-    if (voiceInstallation || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
+    if (voiceInstallation.busy || voiceRemoving) throw new Error("The voice components are busy. Try again in a moment.");
     voiceRemoving = true;
     host().refuseStarts("Voice components are being removed.");
     try {
-      await removeVoiceComponents(voiceDirectory(), () => host().stopAndReport("Dictation stopped: the voice components were removed."));
+      await removeVoiceComponents(resolveVoiceLaunch(appRoot, voiceDirectory(), "install"),
+        () => host().stopAndReport("Dictation stopped: the voice components were removed."));
     } finally {
       voiceRemoving = false;
       host().refuseStarts(null);

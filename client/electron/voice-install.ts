@@ -11,7 +11,7 @@ export type VoiceComponentsStatus = {
   downloadBytes: number;
   directory: string;
 };
-export type VoiceInstallProgress = { done: number; total: number; file: string };
+export type VoiceInstallProgress = { attemptId: string; done: number; total: number; file: string };
 
 /** What the installer fetches: the five model files and the wheel that holds cuBLAS, exactly. */
 const DOWNLOAD_BYTES = 3_643_998_598;
@@ -21,7 +21,6 @@ const MODEL_FILES = ["config.json", "model.bin", "preprocessor_config.json", "to
 const CUDA_FILES = ["cublas64_12.dll", "cublasLt64_12.dll"];
 const REQUIRED_PATHS = [...MODEL_FILES.map((name) => `model/${name}`), ...CUDA_FILES.map((name) => `cuda/${name}`)];
 const INSTALLED_FILE = "installed.json";
-const COMPONENT_FOLDERS = ["model", "cuda", "downloads"];
 
 export function voiceDirectory(): string {
   return hostStatePath("voice");
@@ -47,7 +46,7 @@ function installedManifestIsValid(voiceDir: string): boolean {
       files?: unknown;
     };
     if (manifest.model_revision !== MODEL_REVISION || manifest.cublas !== CUBLAS_VERSION) return false;
-    if (!Array.isArray(manifest.files)) return false;
+    if (!Array.isArray(manifest.files) || manifest.files.length !== REQUIRED_PATHS.length) return false;
     const listed = new Set<string>();
     for (const entry of manifest.files) {
       const { path: relative, size } = (entry ?? {}) as { path?: unknown; size?: unknown };
@@ -55,7 +54,8 @@ function installedManifestIsValid(voiceDir: string): boolean {
       const target = path.resolve(voiceDir, relative);
       const inside = path.relative(voiceDir, target);
       if (!inside || inside.startsWith("..") || path.isAbsolute(inside)) return false;
-      if (fs.statSync(target).size !== size) return false;
+      const file = fs.statSync(target);
+      if (!file.isFile() || size <= 0 || file.size !== size) return false;
       listed.add(relative);
     }
     return REQUIRED_PATHS.every((required) => listed.has(required));
@@ -101,7 +101,7 @@ function folderBytes(directory: string): number {
 /** Runs the installer process. Cancelling kills it; what it downloaded stays, so the next run resumes. */
 export function installVoiceComponents(
   launch: VoiceLaunch,
-  onProgress: (progress: VoiceInstallProgress) => void,
+  onProgress: (progress: Omit<VoiceInstallProgress, "attemptId">) => void,
 ): { done: Promise<void>; cancel(): void } {
   const child = spawn(launch.command, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true });
   const decoder = new JsonLineDecoder();
@@ -128,7 +128,7 @@ export function installVoiceComponents(
   child.stderr.on("error", () => undefined);
 
   const done = new Promise<void>((resolve, reject) => {
-    child.once("error", () => reject(new Error("The voice download could not start.")));
+    child.on("error", () => { failure = "The voice installer could not start or stop."; });
     child.once("close", (code) => { // "close": the last lines the installer wrote have been read
       if (cancelled) {
         const error = new Error("The voice download was cancelled.");
@@ -149,39 +149,54 @@ export function installVoiceComponents(
   return {
     done,
     cancel() {
+      if (cancelled) return;
       cancelled = true;
-      child.kill();
+      try { child.kill(); } catch { /* The lock is not free until close. */ }
     },
   };
 }
 
-/**
- * Deletes the downloaded components. The worker holds cuBLAS open, so it is stopped first. installed.json
- * goes before anything else: a half-removed folder must never count as installed.
- */
-export async function removeVoiceComponents(voiceDir: string, stopWorker?: () => Promise<void>): Promise<void> {
-  if (stopWorker) await stopWorker();
-  try {
-    fs.rmSync(path.join(voiceDir, INSTALLED_FILE), { force: true });
-  } catch (error) {
-    throw removalError(voiceDir, error, INSTALLED_FILE);
-  }
-  for (const folder of COMPONENT_FOLDERS) {
-    try {
-      fs.rmSync(path.join(voiceDir, folder), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch (error) {
-      throw removalError(voiceDir, error, folder);
-    }
-  }
+/** The Python installer owns the cross-process lock for both install and removal. */
+export async function removeVoiceComponents(launch: VoiceLaunch, stopWorker: () => Promise<void>): Promise<void> {
+  await stopWorker();
+  await installVoiceComponents({ ...launch, args: [...launch.args, "--remove"] }, () => undefined).done;
 }
 
-function removalError(voiceDir: string, error: unknown, fallback: string): Error {
-  const failedPath = (error as { path?: unknown }).path;
-  let relative = fallback;
-  if (typeof failedPath === "string") {
-    const inside = path.relative(voiceDir, failedPath).split(path.sep).join("/");
-    if (inside && !inside.startsWith("..") && !path.isAbsolute(inside)) relative = inside;
+type Installation = ReturnType<typeof installVoiceComponents>;
+type Attempt = { id: string; cancelled: boolean; job?: Installation; closed: Promise<void> };
+
+/** A replacement can queue behind a cancelled process, never overlap it or inherit its callbacks. */
+export class VoiceDownloads {
+  private current?: Attempt;
+
+  get busy(): boolean { return Boolean(this.current); }
+
+  async start(id: string, launch: () => Installation): Promise<string> {
+    const previous = this.current;
+    if (previous && !previous.cancelled) throw new Error("The voice components are busy. Try again in a moment.");
+    let release!: () => void;
+    const closed = new Promise<void>((resolve) => { release = resolve; });
+    const attempt: Attempt = { id, cancelled: false, closed };
+    this.current = attempt;
+    try {
+      if (previous) await previous.closed;
+      if (attempt.cancelled) throw new Error("The voice download was cancelled.");
+      attempt.job = launch();
+      await attempt.job.done;
+      return id;
+    } finally {
+      if (this.current === attempt) this.current = undefined;
+      release();
+    }
   }
-  const code = (error as { code?: unknown }).code;
-  return new Error(`Could not remove ${relative}${typeof code === "string" ? ` (${code})` : ""}. Close any program using it and try again.`);
+
+  async cancel(id?: string): Promise<void> {
+    const attempt = this.current;
+    if (!attempt || (id !== undefined && id !== attempt.id)) return;
+    if (!attempt.cancelled) {
+      attempt.cancelled = true;
+      attempt.job?.cancel();
+    }
+    await attempt.closed;
+  }
 }
