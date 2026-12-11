@@ -154,7 +154,7 @@ async function expectOrchestratorLook(page: Page, title: string, on: boolean) {
   await expect(pane.getByRole("img", { name: "Orchestrator mode" })).toHaveCount(on ? 1 : 0);
 }
 
-test("the Orchestrator switch: on Claude, Codex and Gemini panes only, first in the title bar, hover text «Modo Orquestador»", async ({ page }) => {
+test("the Orchestrator switch: on Claude, Codex and Gemini panes only, right after the mic in the title bar, hover text «Modo Orquestador»", async ({ page }) => {
   await launchPanes(page, ["Claude Code", "Codex", "Gemini", "Shell", "OpenCode", "Grok", "Hermes"]);
   for (const title of ["Claude Builder", "Codex Builder", "Gemini Builder"]) {
     const toggle = orchestratorSwitch(page, title);
@@ -162,12 +162,13 @@ test("the Orchestrator switch: on Claude, Codex and Gemini panes only, first in 
     await expect(toggle).toHaveAttribute("title", "Modo Orquestador");
     await expect(toggle).toHaveAttribute("aria-checked", "false");
     await expect(toggle).toBeEnabled();
-    // The switch comes first; the four buttons keep their order after it.
+    // The dictation mic comes first, then the switch; the four buttons keep their order after it.
     const actions = paneNamed(page, title).locator(".paneActions > *");
-    await expect(actions).toHaveCount(5);
-    await expect(actions.nth(0)).toHaveAttribute("role", "switch");
+    await expect(actions).toHaveCount(6);
+    await expect(actions.nth(0)).toHaveAttribute("aria-label", `Dictation (${title})`);
+    await expect(actions.nth(1)).toHaveAttribute("role", "switch");
     for (const [index, name] of ["Rename", "Minimize", "Maximize", "Close"].entries()) {
-      await expect(actions.nth(index + 1)).toHaveAttribute("aria-label", `${name} ${title}`);
+      await expect(actions.nth(index + 2)).toHaveAttribute("aria-label", `${name} ${title}`);
     }
   }
   for (const title of ["Shell", "OpenCode Builder", "Grok Builder", "Hermes"]) {

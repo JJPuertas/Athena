@@ -1,0 +1,667 @@
+import { test, expect, type Page } from "@playwright/test";
+import os from "node:os";
+import path from "node:path";
+
+// Dictation in a pane's terminal view: the mic in the title bar, the tray at the foot of the pane, and when it
+// mutes. Over the simulated main process of app-harness.tsx (appTest.voice); Chromium runs with a fake
+// microphone (playwright.config.ts), so the real capture path sends real PCM. The tests play the voice worker.
+const SHOTS = path.join(os.tmpdir(), "athena-dictado-capturas");
+const sidebar = (page: Page) => page.getByRole("navigation", { name: "Workspaces" });
+const rooms = (page: Page) => page.getByRole("navigation", { name: "Rooms" });
+const paneNamed = (page: Page, title: string) => page.locator(`[data-pane-id][aria-label="${title} terminal pane"]`);
+const micOf = (page: Page, title: string) => page.getByRole("button", { name: `Dictation (${title})` });
+const trayOf = (page: Page, title: string) => paneNamed(page, title).locator(".dictationTray");
+const draftOf = (page: Page, title: string) => trayOf(page, title).getByRole("textbox");
+const statusOf = (page: Page, title: string) => trayOf(page, title).locator(".dictationStatus");
+const paneIdOf = async (page: Page, title: string) => (await paneNamed(page, title).getAttribute("data-pane-id"))!;
+
+type VoiceRecord = {
+  started: string[];
+  finished: string[];
+  cancelled: string[];
+  submitted: Array<{ id: string; text: string }>;
+  audio: Record<string, number>;
+  audioBytes: number;
+  log: string[];
+  installCalls: number;
+  cancelInstallCalls: number;
+};
+const voice = (page: Page): Promise<VoiceRecord> => page.evaluate(() => {
+  const { voice: v } = (window as any).appTest;
+  return JSON.parse(JSON.stringify({
+    started: v.started, finished: v.finished, cancelled: v.cancelled, submitted: v.submitted, audio: v.audio,
+    audioBytes: v.audioBytes, log: v.log, installCalls: v.installCalls, cancelInstallCalls: v.cancelInstallCalls,
+  }));
+});
+const setVoice = (page: Page, changes: Record<string, unknown>) =>
+  page.evaluate((values) => { Object.assign((window as any).appTest.voice, values); }, changes);
+const emit = (page: Page, event: Record<string, unknown>) =>
+  page.evaluate((value) => (window as any).appTest.voice.emit(value), event);
+const audioOf = async (page: Page, session: string) => (await voice(page)).audio[session] ?? 0;
+
+const ready = { event: "status", state: "ready", device: "cuda" };
+const final = (session: string, text: string) => ({ event: "final", session, text });
+const provisional = (session: string, text: string) => ({ event: "provisional", session, text });
+const finished = (session: string) => ({ event: "finished", session });
+
+// The page starts from this voice setup on its next load (app-harness reads it).
+async function reloadWithVoice(page: Page, setup: { supported?: boolean; installed?: boolean }) {
+  await page.evaluate((value) => sessionStorage.setItem("appTest:voiceSetup", JSON.stringify(value)), setup);
+  await page.reload();
+  await expect(sidebar(page)).toBeVisible();
+}
+
+// Opens client-portal and launches one pane per label from the New menu ("Shell" uses New Shell).
+async function openAgents(page: Page, labels: string[]) {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  for (const label of labels) {
+    const count = await page.locator("[data-pane-id]").count();
+    if (label === "Shell") await page.getByRole("button", { name: "New Shell" }).click();
+    else {
+      await page.getByRole("button", { name: "New", exact: true }).click();
+      await page.getByRole("menuitem", { name: new RegExp(`^${label}`) }).click();
+    }
+    await expect(page.locator("[data-pane-id]")).toHaveCount(count + 1);
+  }
+}
+
+// Clicks the mic of a muted pane and returns the voice session that click started.
+async function startDictation(page: Page, title: string): Promise<string> {
+  const before = (await voice(page)).started.length;
+  await micOf(page, title).click();
+  await expect.poll(async () => (await voice(page)).started.length).toBe(before + 1);
+  return (await voice(page)).started[before];
+}
+
+// Dictates `text`, stops and lets the worker finish: the pane ends muted with the text in its tray.
+async function dictate(page: Page, title: string, text: string): Promise<string> {
+  const session = await startDictation(page, title);
+  await emit(page, ready);
+  await emit(page, final(session, text));
+  await micOf(page, title).click();
+  await expect.poll(async () => (await voice(page)).finished).toContain(session);
+  await emit(page, finished(session));
+  await expect(statusOf(page, title)).toHaveText("Dictation · muted");
+  return session;
+}
+
+// Dictation writes nothing to the console: not the text, not the audio, not a warning. Only the dev server's and
+// React's own notices are expected there.
+let consoleMessages: string[] = [];
+test.beforeEach(async ({ page }) => {
+  consoleMessages = [];
+  page.on("console", (message) => {
+    const text = message.text();
+    if (text.startsWith("[vite]") || text.includes("React DevTools")) return;
+    consoleMessages.push(`${message.type()}: ${text}`);
+  });
+  page.on("pageerror", (error) => consoleMessages.push(`pageerror: ${error.message}`));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/tests/browser/app.html");
+  await expect(sidebar(page)).toBeVisible();
+});
+
+test.afterEach(() => {
+  expect(consoleMessages).toEqual([]);
+});
+
+test("the mic shows on agent panes only and starts muted", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "Shell", "OpenCode", "Grok", "Hermes"]);
+  for (const title of ["Claude Builder", "Codex Builder", "Gemini Builder"]) {
+    const mic = micOf(page, title);
+    await expect(mic).toBeVisible();
+    await expect(mic).toBeEnabled();
+    await expect(mic).toHaveAttribute("aria-pressed", "false");
+    await expect(mic).toHaveAttribute("title", "Start dictation");
+    await expect(mic.locator("svg.lucide-mic-off")).toHaveCount(1);
+    // Immediately left of the Orchestrator switch; the rest of the row keeps its order.
+    const actions = paneNamed(page, title).locator(".paneActions > *");
+    await expect(actions).toHaveCount(6);
+    await expect(actions.nth(0)).toHaveAttribute("aria-label", `Dictation (${title})`);
+    await expect(actions.nth(1)).toHaveAttribute("role", "switch");
+    await expect(trayOf(page, title)).toHaveCount(0);
+  }
+  for (const title of ["Shell", "OpenCode Builder", "Grok Builder", "Hermes"]) {
+    await expect(paneNamed(page, title).getByRole("button", { name: `Rename ${title}` })).toBeVisible();
+    await expect(micOf(page, title)).toHaveCount(0);
+  }
+  // It fits the row of icon buttons: an agent pane's title bar stays as tall as a shell's.
+  const micBox = await micOf(page, "Claude Builder").boundingBox();
+  const renameBox = await page.getByRole("button", { name: "Rename Claude Builder" }).boundingBox();
+  expect(micBox!.height).toBeLessThanOrEqual(renameBox!.height);
+  const agentBar = await paneNamed(page, "Claude Builder").locator(".terminalChrome").boundingBox();
+  const shellBar = await paneNamed(page, "Shell").locator(".terminalChrome").boundingBox();
+  expect(agentBar!.height).toBe(shellBar!.height);
+  // Muted means nothing was opened: no voice session and no audio.
+  expect(await voice(page)).toMatchObject({ started: [], audioBytes: 0 });
+
+  // A pane that is not running cannot dictate.
+  const id = await paneIdOf(page, "Codex Builder");
+  await page.evaluate((paneId) => (window as any).appTest.emitSession(paneId, { status: "exited", exitCode: 0 }), id);
+  await expect(micOf(page, "Codex Builder")).toBeDisabled();
+
+  // Where dictation is not supported (outside Windows) there is no mic at all.
+  await reloadWithVoice(page, { supported: false });
+  await openAgents(page, ["Claude Code"]);
+  await expect(paneNamed(page, "Claude Builder").getByRole("switch")).toBeVisible();
+  await expect(micOf(page, "Claude Builder")).toHaveCount(0);
+});
+
+test("listening streams audio and shows provisional then final text", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const status = statusOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await expect(mic).toHaveAttribute("aria-pressed", "true");
+  await expect(mic).toHaveAttribute("title", "Stop dictation");
+  await expect(mic.locator("svg.lucide-mic")).toHaveCount(1);
+  await expect(status).toHaveText("Loading voice model…");
+  await expect(draftOf(page, "Claude Builder")).toBeFocused();
+  // The capture starts with the click: audio already flows while the model loads.
+  await expect.poll(() => audioOf(page, session)).toBeGreaterThan(0);
+
+  await emit(page, ready);
+  await expect(status).toContainText("Listening");
+  await expect(status).toContainText(/\d:\d\d/);
+  await expect(tray.locator(".dictationMeter")).toBeVisible();
+  await expect(tray.locator(".dictationHint")).toHaveText("Click the mic to stop");
+  await expect(tray.getByText("CPU mode (slower)")).toHaveCount(0);
+
+  await emit(page, provisional(session, "hola qué tal"));
+  await expect(tray.locator(".dictationProvisional")).toHaveText("hola qué tal");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("");
+  await emit(page, final(session, "Hola, ¿qué tal?"));
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola, ¿qué tal?");
+  await expect(tray.locator(".dictationProvisional")).toHaveText("");
+  await emit(page, final(session, "Esto es una prueba."));
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola, ¿qué tal? Esto es una prueba.");
+
+  // The level meter moves without changing the tray's height.
+  const height = (await tray.boundingBox())!.height;
+  await page.waitForTimeout(400);
+  expect((await tray.boundingBox())!.height).toBe(height);
+
+  // Without a graphics card the worker runs on the processor, and the tray says so.
+  await emit(page, { event: "status", state: "ready", device: "cpu" });
+  await expect(tray.getByText("CPU mode (slower)")).toBeVisible();
+
+  // Stopping closes the microphone, then asks the worker for the last words.
+  await mic.click();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(status).toHaveText("Finishing…");
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  const atFinish = await audioOf(page, session);
+  await page.waitForTimeout(400);
+  expect(await audioOf(page, session)).toBe(atFinish);
+  await emit(page, finished(session));
+  await expect(status).toHaveText("Dictation · muted");
+  await expect(tray.locator(".dictationHint")).toHaveText("Enter sends to Claude Builder · Shift+Enter new line · Esc hides");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola, ¿qué tal? Esto es una prueba.");
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("after clicking the mic, Enter goes to the tray, not the button", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const mic = micOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, final(session, "Hola."));
+  await mic.click();
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await emit(page, finished(session));
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola." }]);
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  // Enter did not start the mic again.
+  expect((await voice(page)).started).toEqual([session]);
+  // Sent: the tray goes and the keyboard is back in the agent's terminal.
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(paneNamed(page, "Claude Builder").locator(".xterm-helper-textarea")).toBeFocused();
+
+  // Clear does the same.
+  await dictate(page, "Claude Builder", "Otra cosa.");
+  await trayOf(page, "Claude Builder").getByRole("button", { name: "Clear" }).click();
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(paneNamed(page, "Claude Builder").locator(".xterm-helper-textarea")).toBeFocused();
+  await expect(mic).not.toHaveAttribute("data-draft", "true");
+  expect((await voice(page)).submitted).toHaveLength(1);
+});
+
+test("Enter while listening finishes, then sends once", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const mic = micOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await expect(draftOf(page, "Claude Builder")).toBeFocused();
+  await page.keyboard.press("Enter");
+  // Enter stops listening and waits for the last words before sending anything.
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Finishing…");
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toEqual([]);
+  await emit(page, final(session, "Adiós."));
+  await emit(page, finished(session));
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola. Adiós." }]);
+  // Sent: the tray empties and hides.
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(mic).not.toHaveAttribute("data-draft", "true");
+  await page.waitForTimeout(300);
+  expect((await voice(page)).submitted).toHaveLength(1);
+});
+
+test("double Enter with a pending send sends once", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const mic = micOf(page, "Claude Builder");
+  await dictate(page, "Claude Builder", "Hola.");
+  await setVoice(page, { submitDelayMs: 1500 });
+  await expect(draftOf(page, "Claude Builder")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Sending…");
+  await expect(draftOf(page, "Claude Builder")).toHaveAttribute("readonly", "");
+  // While a send is out the mic cannot start, so nothing dictated meanwhile is lost.
+  await expect(mic).toBeDisabled();
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0, { timeout: 5_000 });
+  expect((await voice(page)).submitted).toEqual([{ id, text: "Hola." }]);
+  await expect(mic).toBeEnabled();
+});
+
+test("dictated text is never sent without Enter or Send", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const mic = micOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await emit(page, provisional(session, "y esto"));
+  // Stopping, finishing, hiding, clicking elsewhere and another pane listening send nothing.
+  await mic.click();
+  await emit(page, finished(session));
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await page.keyboard.press("Escape");
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await paneNamed(page, "Codex Builder").locator(".paneTitle").click();
+  const other = await startDictation(page, "Codex Builder");
+  await emit(page, final(other, "Otra cosa."));
+  await micOf(page, "Codex Builder").click();
+  await emit(page, finished(other));
+  await page.waitForTimeout(500);
+  expect((await voice(page)).submitted).toEqual([]);
+  const written = await page.evaluate(() => (window as any).appTest.terminalIo.written.map((entry: any) => entry.data).join(""));
+  expect(written).not.toContain("Hola");
+  expect(written).not.toContain("Otra cosa");
+
+  // The mic shows the tray again with its text; Send sends it.
+  const again = await startDictation(page, "Claude Builder");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola.");
+  await mic.click();
+  await emit(page, finished(again));
+  await trayOf(page, "Claude Builder").getByRole("button", { name: /^Send/ }).click();
+  await expect.poll(async () => (await voice(page)).submitted).toEqual([{ id, text: "Hola." }]);
+});
+
+test("Shift+Enter adds a line and Esc hides the tray with a dot on the mic", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const draft = draftOf(page, "Claude Builder");
+  await dictate(page, "Claude Builder", "Hola.");
+  await expect(draft).toBeFocused();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("Segunda línea.");
+  await expect(draft).toHaveValue("Hola.\nSegunda línea.");
+  expect((await voice(page)).submitted).toEqual([]);
+
+  await page.keyboard.press("Escape");
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  await expect(mic).toHaveAttribute("data-draft", "true");
+  // The keyboard goes back to the agent's terminal.
+  await expect(paneNamed(page, "Claude Builder").locator(".xterm-helper-textarea")).toBeFocused();
+
+  // The mic does what it always does, and the tray comes back with its text.
+  await startDictation(page, "Claude Builder");
+  await expect(draft).toHaveValue("Hola.\nSegunda línea.");
+  await expect(mic).not.toHaveAttribute("data-draft", "true");
+
+  // Esc while listening stops first, then hides.
+  await expect(draft).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(trayOf(page, "Claude Builder")).toHaveCount(0);
+  expect((await voice(page)).finished).toHaveLength(2);
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("handoff A to B keeps A's last words", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex"]);
+  const a = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(a, "Primera parte."));
+  await expect.poll(() => audioOf(page, a)).toBeGreaterThan(0);
+
+  const b = await startDictation(page, "Codex Builder");
+  // Only one pane listens.
+  await expect(micOf(page, "Claude Builder")).toHaveAttribute("aria-pressed", "false");
+  await expect(micOf(page, "Codex Builder")).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => audioOf(page, b)).toBeGreaterThan(0);
+  // A's microphone is emptied into A, then A finishes, and only then B starts and sends audio.
+  const { log } = await voice(page);
+  const finishA = log.indexOf(`finish:${a}`);
+  expect(finishA).toBeGreaterThan(-1);
+  expect(log.lastIndexOf(`audio:${a}`)).toBe(finishA - 1);
+  expect(log.indexOf(`start:${b}`)).toBeGreaterThan(finishA);
+  expect(log.indexOf(`audio:${b}`)).toBeGreaterThan(log.indexOf(`start:${b}`));
+
+  // What the worker still had of A lands in A's tray, not in B's.
+  await emit(page, final(a, "Última frase."));
+  await emit(page, finished(a));
+  await emit(page, final(b, "Para Codex."));
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Primera parte. Última frase.");
+  await expect(draftOf(page, "Codex Builder")).toHaveValue("Para Codex.");
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect(statusOf(page, "Codex Builder")).toContainText("Listening");
+});
+
+test("a pane stopped while its start still waits never opens the microphone", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex"]);
+  // The microphone takes a while to open, so A's stop holds the queue and B's start waits behind it.
+  await page.evaluate(() => {
+    const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = (constraints) =>
+      new Promise((resolve) => setTimeout(resolve, 1200)).then(() => real(constraints));
+  });
+  const a = await startDictation(page, "Claude Builder");
+  // The first click hands the microphone from A to B; the second stops B before its start has had its turn.
+  await micOf(page, "Codex Builder").click();
+  await micOf(page, "Codex Builder").click();
+  await expect(micOf(page, "Codex Builder")).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(async () => (await voice(page)).started.length, { timeout: 8_000 }).toBe(2);
+  const b = (await voice(page)).started[1];
+  await expect.poll(async () => (await voice(page)).finished, { timeout: 8_000 }).toEqual([a, b]);
+  // Long enough for a late microphone to have opened and sent audio.
+  await page.waitForTimeout(2_500);
+  const { log } = await voice(page);
+  expect(log.indexOf(`start:${b}`)).toBeGreaterThan(log.indexOf(`finish:${a}`));
+  expect(log.filter((entry) => entry === `audio:${b}`)).toEqual([]);
+  expect(await audioOf(page, b)).toBe(0);
+});
+
+test("maximizing another pane, opening Settings or Sessions mutes", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex"]);
+  const mic = micOf(page, "Claude Builder");
+  const expectMuted = async (session: string) => {
+    // A CSS locator: while another pane is maximized this one is out of the accessibility tree.
+    await expect(paneNamed(page, "Claude Builder").locator(".dictationButton")).toHaveAttribute("aria-pressed", "false");
+    await expect.poll(async () => (await voice(page)).finished).toContain(session);
+    await emit(page, finished(session));
+  };
+
+  let session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Uno."));
+  await page.getByRole("button", { name: "Maximize Codex Builder" }).click();
+  await expectMuted(session);
+  await page.getByRole("button", { name: "Restore Codex Builder" }).click();
+
+  session = await startDictation(page, "Claude Builder");
+  await emit(page, final(session, "Dos."));
+  await page.getByRole("button", { name: "Minimize Claude Builder" }).click();
+  await expectMuted(session);
+  await expect(mic).toHaveAttribute("data-draft", "true");
+
+  // The mic of a minimized pane brings the pane back and listens, with the keyboard in its tray.
+  session = await startDictation(page, "Claude Builder");
+  await expect(paneNamed(page, "Claude Builder")).not.toHaveClass(/\bcollapsed\b/);
+  await expect(mic).toHaveAttribute("aria-pressed", "true");
+  await expect(draftOf(page, "Claude Builder")).toBeFocused();
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Uno. Dos.");
+  await page.waitForTimeout(300);
+  expect((await voice(page)).finished).not.toContain(session);
+  await emit(page, final(session, "Tres."));
+  await rooms(page).getByRole("button", { name: "Settings" }).click();
+  await expect.poll(async () => (await voice(page)).finished).toContain(session);
+  await emit(page, finished(session));
+  await rooms(page).getByRole("button", { name: "Command Room" }).click();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+
+  session = await startDictation(page, "Claude Builder");
+  await emit(page, final(session, "Cuatro."));
+  await page.getByRole("tab", { name: /Sessions/ }).click();
+  await expect.poll(async () => (await voice(page)).finished).toContain(session);
+  await emit(page, finished(session));
+  await page.getByRole("tab", { name: /Terminals/ }).click();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  // Hiding never clears the draft.
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Uno. Dos. Tres. Cuatro.");
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("switching project and back keeps the draft", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await sidebar(page).locator(".sidebarWorkspaceMain", { hasText: "athena-fork" }).click();
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session]);
+  await emit(page, finished(session));
+  await sidebar(page).locator(".sidebarWorkspaceMain", { hasText: "client-portal" }).click();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola.");
+
+  // The projects screen hides the room as well.
+  const next = await startDictation(page, "Claude Builder");
+  await emit(page, final(next, "Adiós."));
+  await sidebar(page).getByRole("button", { name: "Projects" }).click();
+  await expect.poll(async () => (await voice(page)).finished).toEqual([session, next]);
+  await emit(page, finished(next));
+  await sidebar(page).getByRole("list", { name: "Panes in client-portal" }).getByRole("button").click();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola. Adiós.");
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("first use asks before downloading 3.6 GB and shows progress", async ({ page }) => {
+  await reloadWithVoice(page, { installed: false });
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const consent = "Dictation needs a one-time download of about 3.6 GB (speech model and NVIDIA libraries). "
+    + "It is saved in C:\\Users\\athena\\.athena-fork\\voice and never leaves this computer.";
+
+  await mic.click();
+  await expect(tray.locator(".dictationNotice p")).toHaveText(consent);
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  expect(await voice(page)).toMatchObject({ installCalls: 0, started: [], audioBytes: 0 });
+  // Cancel downloads nothing.
+  await tray.getByRole("button", { name: "Cancel" }).click();
+  await expect(tray.locator(".dictationNotice")).toHaveCount(0);
+  expect((await voice(page)).installCalls).toBe(0);
+
+  // Download shows its progress; Cancel stops it.
+  await mic.click();
+  await tray.getByRole("button", { name: "Download" }).click();
+  await expect.poll(async () => (await voice(page)).installCalls).toBe(1);
+  await expect(tray.locator(".dictationNotice p")).toHaveText("Downloading voice components… 0% (0 MB of 3.6 GB)");
+  await page.evaluate(() => (window as any).appTest.voice.emitProgress({ done: 911_000_000, total: 3_643_998_598, file: "model.bin" }));
+  await expect(tray.locator(".dictationNotice p")).toHaveText("Downloading voice components… 25% (911 MB of 3.6 GB)");
+  await expect(tray.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+  await tray.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(async () => (await voice(page)).cancelInstallCalls).toBe(1);
+  await expect(tray.locator(".dictationNotice")).toHaveCount(0);
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+
+  // Downloaded: the pane stays muted with its tray open, and the mic starts it.
+  await mic.click();
+  await tray.getByRole("button", { name: "Download" }).click();
+  await expect.poll(async () => (await voice(page)).installCalls).toBe(2);
+  await page.evaluate(() => (window as any).appTest.voice.emitProgress({ done: 2_400_000_000, total: 3_643_998_598, file: "model.bin" }));
+  await expect(tray.locator(".dictationNotice p")).toHaveText("Downloading voice components… 65% (2.4 GB of 3.6 GB)");
+  await page.evaluate(() => (window as any).appTest.voice.finishInstall());
+  await expect(tray.locator(".dictationNotice")).toHaveCount(0);
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await page.waitForTimeout(300);
+  expect(await voice(page)).toMatchObject({ started: [], audioBytes: 0 });
+  await startDictation(page, "Claude Builder");
+  await expect(mic).toHaveAttribute("aria-pressed", "true");
+});
+
+test("an agent asking a question keeps the text", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const id = await paneIdOf(page, "Claude Builder");
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const draft = draftOf(page, "Claude Builder");
+  await dictate(page, "Claude Builder", "Hola.");
+  const asking = "Claude Builder is asking you something in its pane. Answer it first; your text stays here.";
+  await setVoice(page, { failSubmit: asking });
+  await page.keyboard.press("Enter");
+  await expect(tray.getByRole("alert")).toHaveText(asking);
+  await expect(draft).toHaveValue("Hola.");
+  await expect(draft).not.toHaveAttribute("readonly", "");
+  await expect(mic).toBeEnabled();
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+
+  // A submit that throws outright leaves the pane the same way: the text kept and the mic free.
+  await setVoice(page, { failSubmit: null, throwSubmit: "The pane went away." });
+  await draft.press("Enter");
+  await expect(tray.getByRole("alert")).toHaveText("The pane went away.");
+  await expect(draft).toHaveValue("Hola.");
+  await expect(mic).toBeEnabled();
+
+  // Once answered, Enter sends it.
+  await setVoice(page, { throwSubmit: null });
+  await draft.press("Enter");
+  await expect(tray).toHaveCount(0);
+  expect((await voice(page)).submitted).toEqual([{ id, text: "Hola." }, { id, text: "Hola." }, { id, text: "Hola." }]);
+});
+
+test("a voice process error keeps the draft and mutes", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await emit(page, final(session, "Hola."));
+  await emit(page, provisional(session, "y esto también"));
+  await emit(page, { event: "error", session, message: "Dictation fell behind and stopped." });
+  await expect(tray.getByRole("alert")).toHaveText("Dictation fell behind and stopped.");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola. y esto también");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  // The microphone closes and the session is dropped.
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session]);
+  const stopped = await audioOf(page, session);
+  await page.waitForTimeout(400);
+  expect(await audioOf(page, session)).toBe(stopped);
+
+  // The voice process ending stops a pane that is listening the same way.
+  const next = await startDictation(page, "Claude Builder");
+  await expect(tray.getByRole("alert")).toHaveCount(0);
+  await emit(page, final(next, "Otra."));
+  await expect.poll(() => audioOf(page, next)).toBeGreaterThan(0);
+  await emit(page, { event: "status", state: "stopped" });
+  await expect(tray.getByRole("alert")).toHaveText("Dictation stopped: the voice process ended.");
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola. y esto también Otra.");
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session, next]);
+  const after = await audioOf(page, next);
+  await page.waitForTimeout(400);
+  expect(await audioOf(page, next)).toBe(after);
+  expect((await voice(page)).submitted).toEqual([]);
+});
+
+test("a blocked microphone says where to turn it on and keeps the draft", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const mic = micOf(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  await dictate(page, "Claude Builder", "Hola.");
+  // Windows refuses the microphone to desktop apps.
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+  });
+  const session = await startDictation(page, "Claude Builder");
+  await expect(tray.getByRole("alert")).toHaveText(
+    "Windows is blocking the microphone for desktop apps. Turn it on in Settings › Privacy & security › Microphone.",
+  );
+  await expect(mic).toHaveAttribute("aria-pressed", "false");
+  await expect(mic).toBeEnabled();
+  await expect(draftOf(page, "Claude Builder")).toHaveValue("Hola.");
+  // The session that was started for it is dropped, and it never got audio.
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session]);
+  expect(await audioOf(page, session)).toBe(0);
+});
+
+test("closing a listening pane cancels its dictation", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await expect.poll(() => audioOf(page, session)).toBeGreaterThan(0);
+  await page.getByRole("button", { name: "Close Claude Builder" }).click();
+  await page.getByRole("button", { name: "Confirm closing Claude Builder" }).click();
+  await expect(paneNamed(page, "Claude Builder")).toHaveCount(0);
+  await expect.poll(async () => (await voice(page)).cancelled).toEqual([session]);
+  // Cancelled, not finished: nothing of it is wanted any more.
+  expect((await voice(page)).finished).toEqual([]);
+  const stopped = await audioOf(page, session);
+  await page.waitForTimeout(400);
+  expect(await audioOf(page, session)).toBe(stopped);
+});
+
+// Screenshots to look at, not compared: saved outside the repository.
+test("screenshots: dictation tray in classic and daylight", async ({ page }) => {
+  for (const theme of ["classic", "daylight"]) {
+    await page.evaluate((value) => localStorage.setItem("context-workspace:uiTheme", value), theme);
+    await reloadWithVoice(page, { installed: true });
+    await openAgents(page, ["Claude Code", "Codex"]);
+    await page.evaluate(() => document.fonts.ready);
+    const claude = paneNamed(page, "Claude Builder");
+
+    await micOf(page, "Claude Builder").click();
+    await expect(statusOf(page, "Claude Builder")).toHaveText("Loading voice model…");
+    await page.screenshot({ path: `${SHOTS}/loading-${theme}.png`, animations: "disabled" });
+    const session = (await voice(page)).started[0];
+    await emit(page, ready);
+    await emit(page, final(session, "Revisa el componente de la caja de dictado y comprueba que el texto se lee bien en los dos temas."));
+    await emit(page, provisional(session, "y después ejecuta las pruebas"));
+    await page.waitForTimeout(600);
+    await page.screenshot({ path: `${SHOTS}/listening-${theme}.png`, animations: "disabled" });
+    await claude.screenshot({ path: `${SHOTS}/listening-pane-${theme}.png`, animations: "disabled" });
+
+    await micOf(page, "Claude Builder").click();
+    await emit(page, finished(session));
+    await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+    await claude.screenshot({ path: `${SHOTS}/muted-pane-${theme}.png`, animations: "disabled" });
+
+    await setVoice(page, { failSubmit: "Claude Builder is asking you something in its pane. Answer it first; your text stays here." });
+    await page.keyboard.press("Enter");
+    await expect(trayOf(page, "Claude Builder").getByRole("alert")).toBeVisible();
+    await claude.screenshot({ path: `${SHOTS}/error-pane-${theme}.png`, animations: "disabled" });
+
+    await page.keyboard.press("Escape");
+    await expect(micOf(page, "Claude Builder")).toHaveAttribute("data-draft", "true");
+    await page.mouse.move(640, 790);
+    await claude.locator(".terminalChrome").screenshot({ path: `${SHOTS}/draft-dot-${theme}.png`, animations: "disabled" });
+
+    await reloadWithVoice(page, { installed: false });
+    await openAgents(page, ["Claude Code", "Codex"]);
+    await page.evaluate(() => document.fonts.ready);
+    await micOf(page, "Claude Builder").click();
+    await expect(trayOf(page, "Claude Builder").getByRole("button", { name: "Download" })).toBeVisible();
+    await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/download-pane-${theme}.png`, animations: "disabled" });
+    await trayOf(page, "Claude Builder").getByRole("button", { name: "Download" }).click();
+    await page.evaluate(() => (window as any).appTest.voice.emitProgress({ done: 1_380_000_000, total: 3_643_998_598, file: "model.bin" }));
+    await expect(trayOf(page, "Claude Builder").getByRole("progressbar")).toHaveAttribute("aria-valuenow", "37");
+    await page.mouse.move(640, 790);
+    await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/progress-pane-${theme}.png`, animations: "disabled" });
+    await page.evaluate(() => (window as any).appTest.voice.finishInstall());
+    await expect(trayOf(page, "Claude Builder").locator(".dictationNotice")).toHaveCount(0);
+    await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/installed-pane-${theme}.png`, animations: "disabled" });
+  }
+});

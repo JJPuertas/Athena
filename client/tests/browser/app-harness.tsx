@@ -181,7 +181,106 @@ desktop.forgetEmbeddedTerminalRestores = async (ids) => {
   return before - restore.saved.length;
 };
 
+// The voice side of that main process (voice:* and the guarded submit). It records what the renderer sent, in
+// order (`log`, with a run of audio frames for one session kept as one entry), and the tests play the worker and
+// the installer through emit, emitProgress, finishInstall and failInstall. A test that needs another starting
+// point (not installed, not supported) stores it in sessionStorage under appTest:voiceSetup and reloads.
+type VoiceEvent = Parameters<Parameters<typeof desktop.onVoiceEvent>[0]>[0];
+type VoiceInstallProgress = Parameters<Parameters<typeof desktop.onVoiceInstallProgress>[0]>[0];
+const voiceSetup = JSON.parse(sessionStorage.getItem("appTest:voiceSetup") ?? "{}") as { supported?: boolean; installed?: boolean };
+const voiceListeners = new Set<(event: VoiceEvent) => void>();
+const installListeners = new Set<(progress: VoiceInstallProgress) => void>();
+let pendingInstall: { resolve: () => void; reject: (error: Error) => void } | null = null;
+const voice = {
+  supported: voiceSetup.supported ?? true,
+  installed: voiceSetup.installed ?? true,
+  directory: "C:\\Users\\athena\\.athena-fork\\voice",
+  started: [] as string[],
+  corrections: [] as Array<[string, string][]>,
+  audioBytes: 0,
+  audio: {} as Record<string, number>,
+  finished: [] as string[],
+  cancelled: [] as string[],
+  submitted: [] as Array<{ id: string; text: string }>,
+  log: [] as string[],
+  installCalls: 0,
+  cancelInstallCalls: 0,
+  // A delay before the submit settles, and a reason to reject it with (as Electron reports a rejected call) or to
+  // throw synchronously.
+  submitDelayMs: 0,
+  failSubmit: null as string | null,
+  throwSubmit: null as string | null,
+  emit(event: VoiceEvent) {
+    for (const listener of voiceListeners) listener(event);
+  },
+  emitProgress(progress: VoiceInstallProgress) {
+    for (const listener of installListeners) listener(progress);
+  },
+  finishInstall() {
+    voice.installed = true;
+    pendingInstall?.resolve();
+    pendingInstall = null;
+  },
+  failInstall(message: string) {
+    pendingInstall?.reject(new Error(`Error invoking remote method 'voice:install': Error: ${message}`));
+    pendingInstall = null;
+  },
+};
+const voiceStatus = () => ({
+  supported: voice.supported,
+  installed: voice.installed,
+  bytes: voice.installed ? 3_860_000_000 : 0,
+  downloadBytes: 3_643_998_598,
+  directory: voice.directory,
+});
+desktop.voiceStatus = async () => voiceStatus();
+desktop.voiceInstall = () => {
+  voice.installCalls += 1;
+  return new Promise((resolve, reject) => {
+    pendingInstall = { resolve: () => resolve(voiceStatus()), reject };
+  });
+};
+desktop.voiceCancelInstall = async () => {
+  voice.cancelInstallCalls += 1;
+  voice.failInstall("The voice download was cancelled.");
+};
+desktop.onVoiceInstallProgress = (listener) => {
+  installListeners.add(listener);
+  return () => installListeners.delete(listener);
+};
+desktop.voiceStart = (session, corrections) => {
+  voice.started.push(session);
+  voice.corrections.push(corrections);
+  voice.log.push(`start:${session}`);
+};
+desktop.voiceAudio = (session, pcm) => {
+  voice.audioBytes += pcm.byteLength;
+  voice.audio[session] = (voice.audio[session] ?? 0) + pcm.byteLength;
+  if (voice.log[voice.log.length - 1] !== `audio:${session}`) voice.log.push(`audio:${session}`);
+};
+desktop.voiceFinish = (session) => {
+  voice.finished.push(session);
+  voice.log.push(`finish:${session}`);
+};
+desktop.voiceCancel = (session) => {
+  voice.cancelled.push(session);
+  voice.log.push(`cancel:${session}`);
+};
+desktop.onVoiceEvent = (listener) => {
+  voiceListeners.add(listener);
+  return () => voiceListeners.delete(listener);
+};
+desktop.submitDictation = (id, text) => {
+  voice.submitted.push({ id, text });
+  if (voice.throwSubmit) throw new Error(voice.throwSubmit);
+  return (async () => {
+    if (voice.submitDelayMs) await new Promise((resolve) => setTimeout(resolve, voice.submitDelayMs));
+    if (voice.failSubmit) throw new Error(`Error invoking remote method 'embeddedTerminal:submitDictation': Error: ${voice.failSubmit}`);
+  })();
+};
+
 (window as any).appTest = {
+  voice,
   terminalIo,
   paneIds: () => [...panes.keys()],
   // The pane's program printed this.
