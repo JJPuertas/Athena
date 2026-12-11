@@ -19,6 +19,7 @@ import shutil
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -91,7 +92,7 @@ def status(voice_dir: Path) -> dict:
 def _is_installed(voice_dir: Path) -> bool:
     try:
         meta = json.loads((voice_dir / "installed.json").read_text("utf-8"))
-        if meta["model_revision"] != MODEL_REVISION or not meta["files"]:
+        if meta["model_revision"] != MODEL_REVISION or meta["cublas"] != CUBLAS_VERSION or not meta["files"]:
             return False
         for entry in meta["files"]:
             if (voice_dir / entry["path"]).stat().st_size != entry["size"]:
@@ -122,10 +123,26 @@ def _exclusive(voice_dir: Path):
 
 def remove(voice_dir: Path) -> None:
     voice_dir = Path(voice_dir)
+    if not voice_dir.is_dir():
+        return
     with _exclusive(voice_dir):
-        for name in ("model", "cuda", "downloads"):
-            shutil.rmtree(voice_dir / name, ignore_errors=True)
-        (voice_dir / "installed.json").unlink(missing_ok=True)
+        _clear(voice_dir, ("model", "cuda", "downloads"))
+
+
+def _clear(voice_dir: Path, folders: tuple[str, ...]) -> None:
+    """Uninstall first, so a failure half way leaves the voice not installed, then delete."""
+    (voice_dir / "installed.json").unlink(missing_ok=True)
+    for name in folders:
+        try:
+            shutil.rmtree(voice_dir / name)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            try:
+                relative = Path(exc.filename).relative_to(voice_dir).as_posix()
+            except (TypeError, ValueError):
+                relative = name
+            raise OSError(f"Could not remove the voice components: {relative}") from None
 
 
 class _Progress:
@@ -147,28 +164,40 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download(item: RemoteFile, part: Path, progress: _Progress) -> None:
+def _download(item: RemoteFile, part: Path, progress: _Progress, restart_on_416: bool = True) -> None:
     """Fill part with the file, resuming what is already there, and verify it."""
     have = part.stat().st_size if part.exists() else 0
-    if have > item.size:
-        part.unlink()
-        have = 0
     if have < item.size:
         request = urllib.request.Request(item.url)
         if have:
             request.add_header("Range", f"bytes={have}-")
-        context = ssl.create_default_context()
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S, context=context) as response:
+        try:
+            response = urllib.request.urlopen(request, timeout=TIMEOUT_S, context=ssl.create_default_context())
+        except urllib.error.HTTPError as exc:
+            if exc.code != 416 or not have or not restart_on_416:
+                raise
+            part.unlink()  # the partial does not fit what the server has: start this file again
+            progress.done -= have
+            return _download(item, part, progress, restart_on_416=False)
+        with response:
             if have and response.status == 206:
                 mode = "ab"
             else:
                 mode = "wb"  # no resume: the server sent everything again
                 progress.done -= have
+                have = 0
+            written = have
             with open(part, mode) as out:
-                while chunk := response.read(CHUNK):
+                while chunk := response.read(min(CHUNK, item.size - written + 1)):
+                    written += len(chunk)
+                    if written > item.size:
+                        break  # more bytes than the manifest says: the verification below rejects it
                     out.write(chunk)
                     progress.done += len(chunk)
                     progress.emit(item.name)
+            if written > item.size:
+                part.unlink(missing_ok=True)
+                raise ValueError(f"checksum mismatch: {item.name}")
     if part.stat().st_size != item.size or _sha256(part) != item.sha256:
         part.unlink(missing_ok=True)
         raise ValueError(f"checksum mismatch: {item.name}")
@@ -192,24 +221,46 @@ def install(voice_dir: Path, report, manifest: Manifest = DEFAULT_MANIFEST) -> N
         _install(voice_dir, report, manifest)
 
 
+def _prune_partials(downloads: Path, manifest: Manifest) -> None:
+    """Drop partials the manifest does not know, or that are larger than their file."""
+    sizes = {item.name + ".part": item.size for item in (*manifest.model, manifest.cublas_wheel)}
+    for part in downloads.iterdir():
+        if part.name not in sizes or part.stat().st_size > sizes[part.name]:
+            part.unlink()
+
+
+def _discard_stale_install(voice_dir: Path) -> None:
+    """An installed.json of another model or cuBLAS version, or an unreadable one, means start clean."""
+    marker = voice_dir / "installed.json"
+    if not marker.exists():
+        return
+    try:
+        meta = json.loads(marker.read_text("utf-8"))
+        current = meta["model_revision"] == MODEL_REVISION and meta["cublas"] == CUBLAS_VERSION
+    except (OSError, ValueError, KeyError, TypeError):
+        current = False
+    if not current:
+        _clear(voice_dir, ("model", "cuda"))
+
+
 def _install(voice_dir: Path, report, manifest: Manifest) -> None:
+    _discard_stale_install(voice_dir)
     model_dir, cuda_dir, downloads = voice_dir / "model", voice_dir / "cuda", voice_dir / "downloads"
     for folder in (model_dir, cuda_dir, downloads):
         folder.mkdir(parents=True, exist_ok=True)
     wheel = manifest.cublas_wheel
     dll_names = [m.rsplit("/", 1)[1] for m in manifest.cublas_members]
     dlls_ready = all((cuda_dir / n).is_file() for n in dll_names)
+    _prune_partials(downloads, manifest)
 
-    def on_disk(item: RemoteFile, final: Path | None) -> int:
-        if final is not None and final.is_file() and final.stat().st_size == item.size:
+    def on_disk(item: RemoteFile) -> int:
+        if (model_dir / item.name).is_file() and (model_dir / item.name).stat().st_size == item.size:
             return item.size
         part = downloads / (item.name + ".part")
-        return min(part.stat().st_size, item.size) if part.exists() else 0
+        return part.stat().st_size if part.exists() else 0
 
-    items = [(item, model_dir / item.name) for item in manifest.model]
-    items.append((wheel, cuda_dir / dll_names[0] if dlls_ready else None))
-    total = sum(item.size for item, _ in items)
-    done = sum(on_disk(item, final) for item, final in items)
+    total = sum(item.size for item in (*manifest.model, wheel))
+    done = sum(on_disk(item) for item in manifest.model) + (wheel.size if dlls_ready else on_disk(wheel))
     needed = total - done + HEADROOM_BYTES
     if shutil.disk_usage(voice_dir).free < needed:
         raise OSError(f"Not enough disk space: {needed / 1e9:.1f} GB needed in {voice_dir}")

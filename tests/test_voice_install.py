@@ -3,6 +3,7 @@ import io
 import json
 import shutil
 import threading
+import types
 import zipfile
 from collections import namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,7 +34,8 @@ def payloads():
 
 
 class Server:
-    """Local HTTP server. mode: "range" honours Range, "ignore" answers 200 to it.
+    """Local HTTP server. mode: "range" honours Range, "ignore" answers 200 to it, "416" refuses a
+    Range with 416 (a plain request still works), "always416" refuses everything, "long" sends extra bytes.
     redirect sends every request through a 302 first, like the Hugging Face CDN."""
 
     def __init__(self, files, mode="range", redirect=False):
@@ -56,6 +58,14 @@ class Server:
                     return
                 body = owner.files[path.rsplit("/", 1)[1]]
                 rng = self.headers.get("Range")
+                if owner.mode == "always416" or (rng and owner.mode == "416"):
+                    owner.requests.append((path, rng, 416))
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if owner.mode == "long":
+                    body = body + b"extra"
                 if rng and owner.mode == "range":
                     start = int(rng.split("=")[1].rstrip("-"))
                     self.send_response(206)
@@ -244,11 +254,21 @@ def test_main_prints_json_lines_and_reports_errors(tmp_path, capsys):
     assert lines[-1] == {"event": "done"}
     assert any(e["event"] == "progress" for e in lines)
 
-    bad = Manifest(manifest.model, RemoteFile("http://127.0.0.1:9/none", "w.whl", 3, "0" * 64), MEMBERS)
-    other = tmp_path / "other"
-    assert install.main(["--voice-dir", str(other)], manifest=bad) == 1
+
+
+def test_main_reports_a_real_error_event(tmp_path, capsys):
+    files = payloads()
+    with Server(files) as server:
+        good = make_manifest(server, files)
+        first = good.model[0]
+        bad = Manifest(
+            (RemoteFile(first.url, first.name, first.size, "0" * 64), *good.model[1:]),
+            good.cublas_wheel,
+            good.cublas_members,
+        )
+        assert install.main(["--voice-dir", str(tmp_path)], manifest=bad) == 1
     last = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert last["event"] == "error" and last["message"]
+    assert last == {"event": "error", "message": "checksum mismatch: config.json"}
 
 
 def test_default_manifest_matches_the_pinned_values():
@@ -258,3 +278,164 @@ def test_default_manifest_matches_the_pinned_values():
     assert sum(f.size for f in m.model) == 3_090_835_702
     assert sum(f.size for f in (*m.model, m.cublas_wheel)) == 3_643_998_598
     assert m.cublas_members == MEMBERS
+
+
+def seed_dlls(voice_dir):
+    (voice_dir / "cuda").mkdir(parents=True)
+    (voice_dir / "cuda" / "cublas64_12.dll").write_bytes(b"blas" * 500)
+    (voice_dir / "cuda" / "cublasLt64_12.dll").write_bytes(b"blasLt" * 700)
+
+
+def test_present_dlls_count_the_wheel_as_on_disk(tmp_path, monkeypatch):
+    files = payloads()
+    seed_dlls(tmp_path)
+    (tmp_path / "model").mkdir()
+    for name in MODEL_FILES:
+        if name != "tokenizer.json":
+            (tmp_path / "model" / name).write_bytes(files[name])
+    usage = namedtuple("usage", "total used free")
+    # exactly the missing file plus the headroom: the wheel must not be asked for
+    free = install.HEADROOM_BYTES + len(files["tokenizer.json"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10**12, 0, free))
+    with Server(files) as server:
+        events, report = collect()
+        install.install(tmp_path, report, make_manifest(server, files))
+    assert not [r for r in server.requests if r[0].endswith("wheel.whl")]
+    progress = [e for e in events if e["event"] == "progress"]
+    assert progress[0]["done"] == progress[0]["total"] - len(files["tokenizer.json"])
+    assert progress[-1]["done"] == progress[-1]["total"]
+    assert install.status(tmp_path)["installed"] is True
+
+
+def test_oversized_partial_is_replaced_without_overcounting(tmp_path):
+    files = payloads()
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "model.bin.part").write_bytes(b"x" * (len(files["model.bin"]) + 50))
+    with Server(files) as server:
+        events, report = collect()
+        install.install(tmp_path, report, make_manifest(server, files))
+    progress = [e for e in events if e["event"] == "progress"]
+    assert all(e["done"] <= e["total"] for e in progress)
+    assert progress[0]["done"] == 0
+    assert (tmp_path / "model" / "model.bin").read_bytes() == files["model.bin"]
+
+
+def test_416_restarts_that_file_once(tmp_path):
+    files = payloads()
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "model.bin.part").write_bytes(files["model.bin"][:300])
+    with Server(files, mode="416") as server:
+        events, report = collect()
+        install.install(tmp_path, report, make_manifest(server, files))
+    assert ("/f/model.bin", "bytes=300-", 416) in server.requests
+    assert ("/f/model.bin", None, 200) in server.requests
+    assert (tmp_path / "model" / "model.bin").read_bytes() == files["model.bin"]
+    progress = [e for e in events if e["event"] == "progress"]
+    assert all(e["done"] <= e["total"] for e in progress)
+
+
+def test_a_second_416_raises(tmp_path):
+    files = payloads()
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "model.bin.part").write_bytes(files["model.bin"][:300])
+    with Server(files, mode="always416") as server:
+        with pytest.raises(Exception, match="416"):
+            install.install(tmp_path, lambda e: None, make_manifest(server, files))
+    assert install.status(tmp_path)["installed"] is False
+
+
+def test_a_body_longer_than_the_file_is_a_checksum_mismatch(tmp_path):
+    files = payloads()
+    with Server(files, mode="long") as server:
+        with pytest.raises(ValueError, match="checksum mismatch: config.json"):
+            install.install(tmp_path, lambda e: None, make_manifest(server, files))
+    assert not (tmp_path / "downloads" / "config.json.part").exists()
+
+
+def test_a_stale_install_is_cleared_but_fitting_partials_are_kept(tmp_path):
+    files = payloads()
+    with Server(files) as server:
+        manifest = make_manifest(server, files)
+        install.install(tmp_path, lambda e: None, manifest)
+        meta = json.loads((tmp_path / "installed.json").read_text("utf-8"))
+        meta["model_revision"] = "old"
+        (tmp_path / "installed.json").write_text(json.dumps(meta), "utf-8")
+        (tmp_path / "model" / "stale.bin").write_bytes(b"stale")
+        (tmp_path / "downloads" / "model.bin.part").write_bytes(files["model.bin"][:200])
+        (tmp_path / "downloads" / "other.part").write_bytes(b"not in the manifest")
+        server.requests.clear()
+        install.install(tmp_path, lambda e: None, manifest)
+    assert not (tmp_path / "model" / "stale.bin").exists()
+    assert not (tmp_path / "downloads" / "other.part").exists()
+    assert ("/f/model.bin", "bytes=200-", 206) in server.requests
+    assert install.status(tmp_path)["installed"] is True
+
+
+def test_a_different_cublas_version_is_not_installed(tmp_path):
+    files = payloads()
+    with Server(files) as server:
+        install.install(tmp_path, lambda e: None, make_manifest(server, files))
+    meta = json.loads((tmp_path / "installed.json").read_text("utf-8"))
+    meta["cublas"] = "11.0"
+    (tmp_path / "installed.json").write_text(json.dumps(meta), "utf-8")
+    assert install.status(tmp_path)["installed"] is False
+
+
+def test_remove_that_cannot_delete_raises_and_leaves_it_uninstalled(tmp_path):
+    files = payloads()
+    with Server(files) as server:
+        install.install(tmp_path, lambda e: None, make_manifest(server, files))
+    with open(tmp_path / "cuda" / "cublas64_12.dll", "rb"):  # a DLL in use
+        with pytest.raises(OSError, match="Could not remove the voice components: cuda"):
+            install.remove(tmp_path)
+        assert install.status(tmp_path)["installed"] is False
+    install.remove(tmp_path)
+    assert install.status(tmp_path) == {"installed": False, "bytes": 0}
+
+
+def test_status_and_remove_do_not_create_the_folder(tmp_path):
+    missing = tmp_path / "nope"
+    assert install.status(missing) == {"installed": False, "bytes": 0}
+    install.remove(missing)
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize("text", ["not json {", "[1, 2]", '{"model_revision": 5}'])
+def test_a_corrupt_installed_json_is_not_installed(tmp_path, text):
+    (tmp_path / "installed.json").write_text(text, "utf-8")
+    assert install.status(tmp_path)["installed"] is False
+
+
+def test_the_lock_is_released_after_a_failed_install(tmp_path):
+    files = payloads()
+    with Server(files) as server:
+        manifest = make_manifest(server, files)
+        bad = Manifest(
+            (RemoteFile(manifest.model[0].url, "config.json", 2, "0" * 64), *manifest.model[1:]),
+            manifest.cublas_wheel,
+            manifest.cublas_members,
+        )
+        with pytest.raises(ValueError):
+            install.install(tmp_path, lambda e: None, bad)
+        install.install(tmp_path, lambda e: None, manifest)  # not "already running"
+    assert install.status(tmp_path)["installed"] is True
+
+
+def test_progress_is_throttled(tmp_path, monkeypatch):
+    files = payloads()
+    clock = types.SimpleNamespace(now=0.0)
+
+    def monotonic():
+        clock.now += 0.001
+        return clock.now
+
+    monkeypatch.setattr(install, "time", types.SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(install, "CHUNK", 16)  # thousands of tiny chunks
+    with Server(files) as server:
+        events, report = collect()
+        install.install(tmp_path, report, make_manifest(server, files))
+    progress = [e for e in events if e["event"] == "progress"]
+    chunks = sum(len(files[n]) for n in files) // 16
+    assert chunks > 1000
+    assert len(progress) <= clock.now / install.PROGRESS_EVERY_S + 1 + 6
+    assert len(progress) >= 6  # one per file end at least
