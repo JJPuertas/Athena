@@ -152,6 +152,28 @@ def test_a_short_chunk_closes_after_12_s_of_speech_and_is_transcribed_once():
     assert [length for length, prompt in calls if prompt == first_twelve] == [int(2.5 * SR), 5 * SR, int(7.5 * SR)]
 
 
+class EmptyFirstFinal(FakeEngine):
+    """Hears nothing in the first final window, as if Whisper's VAD filter had emptied it."""
+
+    def __init__(self):
+        super().__init__()
+        self.finals = 0
+
+    def transcribe(self, audio, prompt, *, fast=False):
+        text = super().transcribe(audio, prompt, fast=fast)
+        if not fast:
+            self.finals += 1
+            return "" if self.finals == 1 else text
+        return text
+
+
+def test_a_window_with_empty_text_is_recorded_without_a_final_event():
+    session = DictationSession(EmptyFirstFinal())
+    events = run(session, np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 30)]))
+    assert session.final_windows == [(0, 15 * SR), (16 * SR, 30 * SR)]
+    assert finals(events) == [" ".join(f"s{k}" for k in range(16, 30))]
+
+
 class CountingVad(FakeEngine):
     def __init__(self):
         super().__init__()

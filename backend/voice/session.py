@@ -66,7 +66,7 @@ class DictationSession:
             for heard, written in self.corrections
             if heard and written.strip()
         ]
-        self.final_windows: list[tuple[int, int]] = []
+        self.final_windows: list[tuple[int, int]] = []  # every cut window, in absolute samples, even without text
         self._incoming: list[np.ndarray] = []
         self._pending = np.zeros(0, dtype=np.float32)
         self._offset = 0  # absolute sample of _pending[0]
@@ -120,9 +120,9 @@ class DictationSession:
         events: list[dict] = []
         while (window := next_window(self._pending, speech, final=final, continues_cut=self._at_cut)) is not None:
             text = self._final_text(window)
+            self.final_windows.append((self._offset + int(window.start), self._offset + int(window.end)))
             if text:
                 events.append({"type": "final", "text": text})
-                self.final_windows.append((self._offset + int(window.start), self._offset + int(window.end)))
                 self._written = _join(self._written, text)[-PROMPT_CHARS:]
                 self._shown = ""  # the client empties its provisional text on a final
             self._pending = self._pending[window.end:]
