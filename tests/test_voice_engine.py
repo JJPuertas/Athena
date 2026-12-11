@@ -110,3 +110,11 @@ def test_a_cuda_failure_falls_back_to_the_processor_and_keeps_the_reason(monkeyp
     assert engine._model.compute_type == "int8"
     assert engine.fallback_reason == "RuntimeError('no CUDA device')"
     assert os.environ["HF_HUB_OFFLINE"] == "1"
+
+
+def test_the_warm_up_also_starts_the_vad_on_the_same_noise(monkeypatch, tmp_path):
+    model_class, vad_calls = stub_faster_whisper(monkeypatch, fail_cuda=False)
+    engine = WhisperEngine.load(model_folder(tmp_path), None)
+    assert engine.device == "cuda" and engine.provisional_enabled and engine.fallback_reason is None
+    assert len(model_class.warmed) == 1 and len(vad_calls) == 1
+    assert len(vad_calls[0]) == 16_000 and np.array_equal(vad_calls[0], model_class.warmed[0])

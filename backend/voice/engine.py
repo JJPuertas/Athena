@@ -46,19 +46,23 @@ class WhisperEngine(Engine):
         os.environ["HF_HUB_OFFLINE"] = "1"
         from faster_whisper import WhisperModel
 
-        dll_directory = None
+        noise = (np.random.default_rng(0).standard_normal(SAMPLE_RATE) * 0.01).astype(np.float32)
+        dll_directory = reason = None
         try:
             if cuda_dir is not None:
                 dll_directory = os.add_dll_directory(str(cuda_dir))
                 os.environ["PATH"] = str(cuda_dir) + os.pathsep + os.environ.get("PATH", "")
             model = WhisperModel(str(model_dir), device="cuda", compute_type="float16", local_files_only=True)
-            _warm_up(model)
-            return cls(model, "cuda", dll_directory)
+            _warm_up(model, noise)
+            engine = cls(model, "cuda", dll_directory)
         except Exception as exc:
             model = None  # free the GPU before loading on the processor
             reason = repr(exc)
-        model = WhisperModel(str(model_dir), device="cpu", compute_type="int8", local_files_only=True)
-        return cls(model, "cpu", dll_directory, fallback_reason=reason)
+        if reason is not None:
+            model = WhisperModel(str(model_dir), device="cpu", compute_type="int8", local_files_only=True)
+            engine = cls(model, "cpu", dll_directory, fallback_reason=reason)
+        engine.speech(noise)  # start Silero now, so the first refresh does not wait for it
+        return engine
 
     def transcribe(self, audio: np.ndarray, prompt: str | None, *, fast: bool = False) -> str:
         options = dict(
@@ -80,9 +84,8 @@ class WhisperEngine(Engine):
         return [(int(t["start"]), int(t["end"])) for t in get_speech_timestamps(audio, options)]
 
 
-def _warm_up(model) -> None:
-    """Run one second of noise, consuming the segments, so CUDA fails here and not mid-dictation."""
-    noise = (np.random.default_rng(0).standard_normal(SAMPLE_RATE) * 0.01).astype(np.float32)
+def _warm_up(model, noise: np.ndarray) -> None:
+    """Transcribe the noise, consuming the segments, so CUDA fails here and not mid-dictation."""
     segments, _ = model.transcribe(noise, language="es", vad_filter=False)
     for _ in segments:
         pass
