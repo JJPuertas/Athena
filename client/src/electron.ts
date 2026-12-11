@@ -261,6 +261,7 @@ type WorkspaceApi = {
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
   spawnEmbeddedTerminals: (workspace: string, options: EmbeddedTerminalSpawnOptions[]) => Promise<EmbeddedTerminalSession[]>;
   writeEmbeddedTerminal: (id: string, data: string) => Promise<EmbeddedTerminalSession>;
+  submitDictation: (id: string, text: string) => Promise<void>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
   // Resolves with the updated session, which embedded-terminal:session also carries; rejects for a kind without the mode.
   setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
@@ -404,6 +405,9 @@ const browserFallback: WorkspaceApi = {
     return sessions;
   },
   async writeEmbeddedTerminal() { return this.spawnEmbeddedTerminal("/preview"); },
+  async submitDictation() {
+    throw new Error("Dictation needs the desktop app.");
+  },
   async renameEmbeddedTerminal(id: string, title: string) {
     return { ...(await this.spawnEmbeddedTerminal("/preview")), id, title };
   },

@@ -65,6 +65,7 @@ import {
   voiceDirectory,
   type VoiceComponentsStatus,
 } from "./voice-install.js";
+import { isRedactedIpcChannel } from "./ipc-redaction.js";
 import { resolveVoiceLaunch, VoiceWorkerHost, type VoiceEvent } from "./voice-worker.js";
 import {
   acknowledgeEmbeddedTerminalOutput,
@@ -83,6 +84,7 @@ import {
   spawnEmbeddedTerminal,
   subscribeEmbeddedTerminalOutput,
   unsubscribeEmbeddedTerminalOutput,
+  submitDictation,
   writeEmbeddedTerminal,
   type EmbeddedTerminalKind,
   type EmbeddedTerminalRestoreResult,
@@ -510,6 +512,8 @@ export function registerIpcHandlers(appRoot: string): void {
   );
   handle("embeddedTerminal:write", (_event, id: string, data: string): Promise<EmbeddedTerminalSession> =>
     writeEmbeddedTerminal(id, data));
+  handle("embeddedTerminal:submitDictation", (_event, id: string, text: string): Promise<void> =>
+    submitDictation(id, text));
   handle("embeddedTerminal:rename", (_event, id: string, title: string): EmbeddedTerminalSession =>
     renameEmbeddedTerminal(id, title));
   handle("embeddedTerminal:setOrchestrator", (_event, id: string, enabled: boolean): Promise<EmbeddedTerminalSession> =>
@@ -579,7 +583,7 @@ const IPC_BREADCRUMB_CAPACITY = 64;
 const IPC_BREADCRUMB_FLUSH_DELAY_MS = 5_000;
 // Terminal input is user keystrokes (possibly secrets); record only its size.
 // What the user types, pastes or copies never reaches the breadcrumb file.
-const IPC_REDACTED_STRING_CHANNELS = new Set(["embeddedTerminal:write", "clipboard:writeText", "shell:resolvePaths", "shell:revealPath"]);
+// Dictated text goes the same way (embeddedTerminal:submitDictation); the list lives in ipc-redaction.ts.
 // Per-keystroke, per-resize, list and polling channels. Everything else is
 // written through synchronously before its handler runs.
 const IPC_HOT_CHANNELS = new Set([
@@ -612,7 +616,7 @@ function recordIpcBreadcrumb(channel: string, args: unknown[]): IpcBreadcrumb {
     at: Date.now(),
     channel,
     phase: "start",
-    args: summarizeIpcArgs(args, IPC_REDACTED_STRING_CHANNELS.has(channel)),
+    args: summarizeIpcArgs(args, isRedactedIpcChannel(channel)),
     error: null,
   };
   if (ipcBreadcrumbs.length < IPC_BREADCRUMB_CAPACITY) {

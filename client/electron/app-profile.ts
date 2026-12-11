@@ -46,9 +46,12 @@ export function applyAppProfile(
   homeDir: string = os.homedir(),
 ): AppProfile {
   const names = host.isPackaged ? INSTALLED : FROM_SOURCE;
+  // Live tests run with a profile of their own: a different userData is a different single-instance lock too, so
+  // they never meet the app of the person running them.
+  const testDirectory = env.ATHENA_TEST_PROFILE_DIR;
   const profile: AppProfile = {
-    stateDirectory: path.join(homeDir, names.stateDirectory),
-    userData: path.join(host.getPath("appData"), names.userData),
+    stateDirectory: testDirectory ? path.join(testDirectory, "state") : path.join(homeDir, names.stateDirectory),
+    userData: testDirectory ? path.join(testDirectory, "userData") : path.join(host.getPath("appData"), names.userData),
     fromSource: !host.isPackaged,
   };
   fs.mkdirSync(profile.stateDirectory, { recursive: true });
