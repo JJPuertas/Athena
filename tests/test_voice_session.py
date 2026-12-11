@@ -152,6 +152,16 @@ def test_a_short_chunk_closes_after_12_s_of_speech_and_is_transcribed_once():
     assert [length for length, prompt in calls if prompt == first_twelve] == [int(2.5 * SR), 5 * SR, int(7.5 * SR)]
 
 
+def test_a_step_that_cuts_a_final_leaves_the_provisional_refresh_to_the_next_step():
+    session = DictationSession(FakeEngine())
+    add_all(session, np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 31)]))
+    assert [e["type"] for e in session.step()] == ["final"]  # a refresh was due, but the final goes alone
+    add_all(session, speech_audio(31, 32)[:1600])
+    events = session.step()
+    assert [e["type"] for e in events] == ["provisional"]
+    assert set(events[0]["text"].split()) == {f"s{k}" for k in range(16, 32)}
+
+
 class EmptyFirstFinal(FakeEngine):
     """Hears nothing in the first final window, as if Whisper's VAD filter had emptied it."""
 

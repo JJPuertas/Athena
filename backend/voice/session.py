@@ -6,7 +6,9 @@ PROVISIONAL_EVERY_S of new audio, refreshes the provisional layer: the audio not
 yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
 transcribed fast with the text already written as prompt. Each closed chunk is
 transcribed once; the open chunk is transcribed again on every refresh. Cutting
-a final window empties the provisional layer, so it never repeats final words.
+a final window empties the provisional layer, so it never repeats final words,
+and a step that cuts one leaves the refresh to the next step, so finals and
+finish() never wait behind provisional work.
 The open chunk is transcribed over its last OPEN_CHUNK_MAX_S only, to bound
 the cost of each refresh.
 step() runs the VAD only when a window or a provisional refresh can follow,
@@ -91,8 +93,11 @@ class DictationSession:
         )
         if not due and not window_possible(len(self._pending)):
             return []  # nothing can come out, so the VAD is not run
+        cut_before = len(self.final_windows)
         events, speech = self._cut_windows(self._speech(), final=False)
-        if due:
+        # Finals go first: a step that cuts a window leaves the refresh to the next
+        # step, which also takes the audio that arrived during the final.
+        if due and len(self.final_windows) == cut_before:
             self._since_provisional = 0
             text = self._provisional_text(speech)
             if text != self._shown:
