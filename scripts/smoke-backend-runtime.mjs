@@ -1,3 +1,4 @@
+import { pcmFromWav, voiceInput } from "./voice-smoke.mjs";
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -156,6 +157,10 @@ function spawnVoiceWorker(extraArguments, voiceDirectory) {
   );
   const state = { events: [], waiters: [], exited: null, stderr: "" };
   const notify = () => state.waiters.splice(0).forEach((resolve) => resolve());
+  const write = voiceInput(worker.stdin, (failure) => {
+    state.inputFailure = failure;
+    notify();
+  });
   let pending = "";
   worker.stdout.setEncoding("utf8");
   worker.stdout.on("data", (chunk) => {
@@ -195,6 +200,9 @@ function spawnVoiceWorker(extraArguments, voiceDirectory) {
         } else if (failure) {
           clearTimeout(deadline);
           reject(new Error(`Voice worker reported an error while waiting for ${label}: ${failure.message}`));
+        } else if (state.inputFailure) {
+          clearTimeout(deadline);
+          reject(state.inputFailure);
         } else if (state.exited) {
           clearTimeout(deadline);
           reject(new Error(`Voice worker exited while waiting for ${label}: ${JSON.stringify(state.exited)}`));
@@ -204,7 +212,7 @@ function spawnVoiceWorker(extraArguments, voiceDirectory) {
       };
       check();
     });
-  return { worker, state };
+  return { worker, state, write };
 }
 
 function voiceFrame(kind, data) {
@@ -212,18 +220,6 @@ function voiceFrame(kind, data) {
   header.writeUInt8(kind, 0);
   header.writeUInt32LE(data.length, 1);
   return Buffer.concat([header, data]);
-}
-
-function readPcm16Wav(file) {
-  const bytes = fs.readFileSync(file);
-  let offset = 12;
-  while (offset + 8 <= bytes.length) {
-    const id = bytes.toString("ascii", offset, offset + 4);
-    const size = bytes.readUInt32LE(offset + 4);
-    if (id === "data") return bytes.subarray(offset + 8, offset + 8 + size);
-    offset += 8 + size + (size % 2);
-  }
-  throw new Error("The voice fixture has no data chunk.");
 }
 
 async function smokeVoiceWorker() {
@@ -245,21 +241,21 @@ async function smokeVoiceWorker() {
       console.log("Voice session check skipped: ATHENA_VOICE_MODEL_DIR is not set.");
       return;
     }
-    const pcm = readPcm16Wav(path.join(repositoryRoot, "tests", "fixtures", "voice-es-synthetic.wav"));
+    const pcm = pcmFromWav(fs.readFileSync(path.join(repositoryRoot, "tests", "fixtures", "voice-es-synthetic.wav")));
     const session = spawnVoiceWorker([], voiceDirectory);
     try {
-      const send = (kind, data) => session.worker.stdin.write(voiceFrame(kind, data));
-      send(1, Buffer.from(JSON.stringify({ cmd: "start", session: "smoke", corrections: [] })));
+      const send = (kind, data) => session.write(voiceFrame(kind, data));
+      await send(1, Buffer.from(JSON.stringify({ cmd: "start", session: "smoke", corrections: [] })));
       const ready = await session.state.waitFor(
         "status ready",
         (event) => event.event === "status" && event.state === "ready",
         180_000,
       );
       for (let offset = 0; offset < pcm.length; offset += 3200) {
-        send(2, pcm.subarray(offset, offset + 3200));
+        await send(2, pcm.subarray(offset, offset + 3200));
       }
       const finishedAt = Date.now();
-      send(1, Buffer.from(JSON.stringify({ cmd: "finish", session: "smoke" })));
+      await send(1, Buffer.from(JSON.stringify({ cmd: "finish", session: "smoke" })));
       await session.state.waitFor("finished", (event) => event.event === "finished", 60_000);
       const elapsed = Date.now() - finishedAt;
       const finals = session.state.events.filter((event) => event.event === "final").map((event) => event.text);
@@ -269,7 +265,7 @@ async function smokeVoiceWorker() {
         throw new Error("Bundled voice worker produced no final text containing \"commit\".");
       }
       console.log(`Bundled voice session passed (device ${ready.device}, finish to finished ${elapsed} ms).`);
-      send(1, Buffer.from(JSON.stringify({ cmd: "shutdown" })));
+      await send(1, Buffer.from(JSON.stringify({ cmd: "shutdown" })));
     } finally {
       await stopChild(session.worker);
     }

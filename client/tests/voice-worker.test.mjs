@@ -462,3 +462,27 @@ test("stop waits for close after escalation and refuses another worker meanwhile
   children[0].die(null);
   await stopping;
 });
+
+test("the runtime smoke accepts only complete mono 16 kHz PCM16 fixtures", async () => {
+  const { pcmFromWav } = await import("../../scripts/voice-smoke.mjs");
+  const wav = fs.readFileSync(new URL("../../tests/fixtures/voice-es-synthetic.wav", import.meta.url));
+  assert.ok(pcmFromWav(wav).length > 3200);
+  const fmt = wav.indexOf("fmt ") + 8;
+  for (const [offset, value] of [[0, 3], [2, 2], [4, 8000], [14, 8]]) {
+    const bad = Buffer.from(wav);
+    bad.writeUInt16LE(value, fmt + offset);
+    assert.throws(() => pcmFromWav(bad), /PCM16/);
+  }
+  assert.throws(() => pcmFromWav(wav.subarray(0, -2)), /truncated/);
+});
+
+test("the runtime smoke reports a closed input pipe and stops writing", async () => {
+  const { voiceInput } = await import("../../scripts/voice-smoke.mjs");
+  const pipe = new Writable({ write(_frame, _encoding, done) { done(new Error("broken")); } });
+  let failed = false;
+  const send = voiceInput(pipe, () => { failed = true; });
+  await assert.rejects(send(Buffer.of(1)), /input/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(failed, true);
+  await assert.rejects(send(Buffer.of(2)), /input/);
+});
