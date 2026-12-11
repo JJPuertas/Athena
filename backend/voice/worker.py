@@ -20,12 +20,11 @@ import queue
 import struct
 import sys
 import threading
-import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
-os.environ["HF_HUB_OFFLINE"] = "1"  # before anything imports faster-whisper
+from backend.voice.stdin_pipe import open_stdin
 
 MAX_FRAME_BYTES = 1_048_576
 FRAME_COMMAND = 1
@@ -36,67 +35,6 @@ MAX_PENDING_SECONDS = 60.0
 EXIT_BAD_FRAME = 2
 
 _HEADER = struct.Struct("<BI")
-
-
-class WindowsPipe:
-    """Reads a pipe on stdin without leaving a blocking read pending on its handle.
-
-    On Windows a blocking read on the handle stalls other work that touches it,
-    such as loading numpy or ctranslate2 in the main thread. Polling with
-    PeekNamedPipe and reading only what is there avoids that.
-    """
-
-    POLL_S = 0.005
-
-    def __init__(self, fd: int) -> None:
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._ctypes, self._wintypes = ctypes, wintypes
-        self._handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-        kernel32.PeekNamedPipe.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
-                                           wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD]
-        kernel32.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
-                                      wintypes.LPDWORD, wintypes.LPVOID]
-        self._kernel32 = kernel32
-
-    @classmethod
-    def open(cls, fd: int):
-        """A WindowsPipe when fd is a pipe on Windows, otherwise None."""
-        if sys.platform != "win32":
-            return None
-        try:
-            import ctypes
-            import msvcrt
-
-            kernel32 = ctypes.WinDLL("kernel32")
-            kernel32.GetFileType.argtypes = [ctypes.c_void_p]
-            if kernel32.GetFileType(msvcrt.get_osfhandle(fd)) != 3:  # FILE_TYPE_PIPE
-                return None
-            return cls(fd)
-        except (OSError, ImportError):
-            return None
-
-    def read(self, size: int) -> bytes:
-        """Up to size bytes: fewer only at the end of the pipe."""
-        ctypes, wintypes = self._ctypes, self._wintypes
-        out = bytearray()
-        while len(out) < size:
-            available = wintypes.DWORD()
-            if not self._kernel32.PeekNamedPipe(self._handle, None, 0, None, ctypes.byref(available), None):
-                break  # the writer closed the pipe
-            if not available.value:
-                time.sleep(self.POLL_S)
-                continue
-            want = min(available.value, size - len(out))
-            buffer = ctypes.create_string_buffer(want)
-            got = wintypes.DWORD()
-            if not self._kernel32.ReadFile(self._handle, buffer, want, ctypes.byref(got), None) or not got.value:
-                break
-            out += buffer.raw[: got.value]
-        return bytes(out)
 
 
 class BadFrame(Exception):
@@ -176,10 +114,10 @@ class Inbox:
         return item
 
     def control_waiting(self) -> bool:
+        """True when something other than audio is waiting: the loop uses it as should_yield."""
         with self._lock:
             return self._controls > 0
 
-    @property
     def audio_seconds_waiting(self) -> float:
         with self._lock:
             return self._audio_bytes / BYTES_PER_SECOND
@@ -265,8 +203,14 @@ class Worker:
         self.session_id = session_id
 
     def _add_audio(self, data: bytes) -> None:
-        if self.session is not None and self._guard(lambda: self.session.add_audio(data) or True):
-            self._too_far_behind()
+        if self.session is None:
+            return  # no session is active: the audio of a finished, cancelled or failed one is dropped
+        try:
+            self.session.add_audio(data)
+        except Exception as exc:
+            self._fail(exc)
+            return
+        self._stop_if_too_far_behind()
 
     def _step(self) -> None:
         self._emit_all(self._guard(lambda: self.session.step(should_yield=self.inbox.control_waiting)))
@@ -277,24 +221,24 @@ class Worker:
         if events is not None:
             self._drop()
 
-    def _too_far_behind(self) -> bool:
-        waiting = self._guard(lambda: self.session.pending_seconds)
-        if waiting is None:
-            return True
-        if waiting + self.inbox.audio_seconds_waiting > MAX_PENDING_SECONDS:
+    def _stop_if_too_far_behind(self) -> None:
+        # The audio the session holds that no final window has taken, plus what the reader still has queued.
+        if self.session.pending_seconds + self.inbox.audio_seconds_waiting() > MAX_PENDING_SECONDS:
             self.emit({"event": "error", "session": self.session_id, "message": "Dictation fell behind and stopped."})
             self._drop()
-            return True
-        return False
 
     def _guard(self, operation: Callable[[], object]):
         """Run a session operation; on a failure report its type only, drop the session and return None."""
         try:
             return operation()
-        except Exception as exc:  # never put dictated text in the message
-            self.emit({"event": "error", "session": self.session_id, "message": f"Dictation stopped: {type(exc).__name__}"})
-            self._drop()
+        except Exception as exc:
+            self._fail(exc)
             return None
+
+    def _fail(self, exc: Exception) -> None:
+        # Only the exception type goes out: a message could carry dictated text.
+        self.emit({"event": "error", "session": self.session_id, "message": f"Dictation stopped: {type(exc).__name__}"})
+        self._drop()
 
     def _emit_all(self, events: list[dict] | None) -> None:
         session_id = self.session_id
@@ -312,6 +256,7 @@ def make_loader(voice_dir: Path | None) -> Callable[[], object]:
             from backend.voice.fake import FakeEngine
 
             return FakeEngine()
+        os.environ["HF_HUB_OFFLINE"] = "1"  # before faster-whisper is imported
         from backend.voice.engine import WhisperEngine
 
         model_dir = os.environ.get("ATHENA_VOICE_MODEL_DIR") or (voice_dir / "model" if voice_dir else None)
@@ -340,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--voice-dir", type=Path, default=None)
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args(argv)
+    os.environ["HF_HUB_OFFLINE"] = "1"  # before faster-whisper is imported
 
     protocol = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)
@@ -358,7 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     inbox = Inbox()
-    threading.Thread(target=read_into, args=(inbox, WindowsPipe.open(0) or sys.stdin.buffer), daemon=True).start()
+    threading.Thread(target=read_into, args=(inbox, open_stdin()), daemon=True).start()
     code = Worker(inbox, emit, make_loader(args.voice_dir)).run()
     # The reader may still be blocked on stdin; leaving through the interpreter could hang or crash on it.
     protocol.flush()
