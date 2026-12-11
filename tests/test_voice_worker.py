@@ -11,8 +11,10 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
+from backend.voice.engine import WhisperEngine
 from backend.voice.fake import FakeEngine
-from backend.voice.worker import Inbox, Worker
+from backend.voice.session import DictationSession
+from backend.voice.worker import Inbox, Worker, make_loader
 
 ROOT = Path(__file__).resolve().parents[1]
 SR = 16_000
@@ -40,12 +42,22 @@ class Process:
             argv, cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
         self.lines = queue.Queue()
-        threading.Thread(target=self._pump, daemon=True).start()
+        self.raw = []  # every event line read so far, as bytes
+        self._pump_thread = threading.Thread(target=self._pump, daemon=True)
+        self._pump_thread.start()
 
     def _pump(self):
         for line in self.proc.stdout:
             self.lines.put(line)
         self.lines.put(None)
+
+    def dispose(self):
+        """Kill the process and close every pipe, whatever the test did."""
+        self.proc.kill()
+        self.proc.wait()
+        self._pump_thread.join(timeout=TIMEOUT)
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            pipe.close()
 
     def send(self, data):
         self.proc.stdin.write(data)
@@ -54,6 +66,7 @@ class Process:
     def event(self):
         line = self.lines.get(timeout=TIMEOUT)
         assert line is not None, "the worker closed stdout"
+        self.raw.append(line)
         return json.loads(line.decode("utf-8"))
 
     def events_until(self, last):
@@ -80,8 +93,7 @@ def worker():
     try:
         yield process
     finally:
-        process.proc.kill()
-        process.proc.wait()
+        process.dispose()
 
 
 def start(name, corrections=()):
@@ -121,13 +133,18 @@ def test_the_input_ending_inside_a_frame_is_a_bad_frame(worker):
     assert worker.proc.wait(timeout=TIMEOUT) == 2
 
 
-def test_end_of_file_cancels_the_session_and_exits_cleanly(worker):
+def test_end_of_file_cancels_the_active_session_and_exits_cleanly(worker):
     worker.send(start("a") + frame(2, pcm(3)))
     assert worker.event()["state"] == "loading" and worker.event()["state"] == "ready"
-    worker.send(command(cmd="cancel", session="a"))
-    assert worker.close() == 0
-    # A cancel says nothing and discards the audio: no final, no finished, no error.
+    assert worker.close() == 0  # stdin closes with the session still active
+    # The end of the input cancels it: no final, no finished, no error.
     assert {e["event"] for e in worker.rest()} <= {"provisional"}
+
+
+def test_cancel_says_nothing_and_discards_the_audio(worker):
+    worker.send(start("a") + frame(2, pcm(3)) + command(cmd="cancel", session="a") + command(cmd="finish", session="a"))
+    assert worker.close() == 0
+    assert {e["event"] for e in worker.rest()} <= {"status", "provisional"}
 
 
 def test_shutdown_exits_cleanly_without_closing_stdin(worker):
@@ -138,17 +155,20 @@ def test_shutdown_exits_cleanly_without_closing_stdin(worker):
 
 def test_events_are_utf8_lines_even_when_non_ascii(worker):
     worker.send(start("a", [("s0", "año")]) + frame(2, pcm(2)) + command(cmd="finish", session="a"))
-    worker.events_until({"event": "status", "state": "ready", "device": "fake"})
-    raw = worker.lines.get(timeout=TIMEOUT)
-    assert "año".encode("utf-8") in raw
+    events = worker.events_until({"event": "finished", "session": "a"})
+    final = next(line for line, event in zip(worker.raw, events) if event["event"] == "final")
+    assert "año".encode("utf-8") in final  # UTF-8 on the wire, not an escape
+    assert json.loads(final)["text"] == "año"
 
 
 def test_a_library_printing_to_stdout_cannot_corrupt_the_protocol():
     code = (
+        "import os\n"
         "from backend.voice import fake, worker\n"
         "said = fake.FakeEngine.transcribe\n"
         "def noisy(self, *a, **k):\n"
         "    print('NOISE FROM A LIBRARY')\n"
+        "    os.write(1, b'NOISE FROM A C LIBRARY\\n')\n"  # straight to fd 1, as native code does
         "    return said(self, *a, **k)\n"
         "fake.FakeEngine.transcribe = noisy\n"
         "raise SystemExit(worker.main([]))\n"
@@ -158,9 +178,21 @@ def test_a_library_printing_to_stdout_cannot_corrupt_the_protocol():
         process.send(start("a") + frame(2, pcm(2)) + command(cmd="finish", session="a"))
         events = process.events_until({"event": "finished", "session": "a"})  # every line parsed as JSON
         assert any(e["event"] == "final" for e in events)
+        assert b"NOISE" not in b"".join(process.raw)
     finally:
-        process.proc.kill()
-        process.proc.wait()
+        process.dispose()
+
+
+def test_self_check_reports_faster_whisper_and_the_vad():
+    pytest.importorskip("faster_whisper")
+    process = Process(args=("--self-check",))
+    try:
+        event = process.event()
+        assert event["event"] == "selfcheck" and event["ok"] is True and event["vad_asset"] is True
+        assert event["faster_whisper"]
+        assert process.proc.wait(timeout=TIMEOUT) == 0
+    finally:
+        process.dispose()
 
 
 # The loop itself, driven with a prepared inbox and no process.
@@ -304,10 +336,13 @@ def test_dictation_that_falls_more_than_a_minute_behind_stops():
     assert events[2:] == [{"event": "error", "session": "a", "message": "Dictation fell behind and stopped."}]
 
 
-def test_audio_queued_during_a_long_load_counts_towards_the_minute():
+def test_audio_still_queued_counts_towards_the_minute(monkeypatch):
     run = Run()
+    added = []
+    add_audio = DictationSession.add_audio
+    monkeypatch.setattr(DictationSession, "add_audio", lambda self, data: (added.append(len(data)), add_audio(self, data))[1])
 
-    def load():
+    def load():  # 61 s arrive while the model loads, behind the start and one second of audio
         for _ in range(61):
             run.audio(1)
         run.inbox.put_control("eof")
@@ -315,8 +350,54 @@ def test_audio_queued_during_a_long_load_counts_towards_the_minute():
 
     run.worker.load_engine = load
     run.command(cmd="start", session="a")
+    run.audio(1)
     assert run.worker.run() == 0
     assert run.events[2:] == [{"event": "error", "session": "a", "message": "Dictation fell behind and stopped."}]
+    assert added == [len(pcm(1))]  # one second in the session: only the queued 61 s can have tripped it
+
+
+class LoaderEnvironment:
+    """make_loader reads the environment: start from a clean one and record what reaches the engine."""
+
+    def __init__(self, monkeypatch):
+        for name in ("ATHENA_VOICE_FAKE_ENGINE", "ATHENA_VOICE_MODEL_DIR", "ATHENA_VOICE_CUDA_DIR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HF_HUB_OFFLINE", "0")  # restored afterwards; the loader must set it to 1
+        self.monkeypatch, self.loads = monkeypatch, []
+        monkeypatch.setattr(WhisperEngine, "load", classmethod(lambda cls, model, cuda: self.loads.append((model, cuda)) or "engine"))
+
+
+def test_the_loader_takes_the_model_and_cuda_folders_from_the_voice_folder(tmp_path, monkeypatch):
+    env = LoaderEnvironment(monkeypatch)
+    assert make_loader(tmp_path)() == "engine"
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
+    (tmp_path / "cuda").mkdir()  # the CUDA folder is used only when it exists
+    make_loader(tmp_path)()
+    assert env.loads == [(tmp_path / "model", None), (tmp_path / "model", tmp_path / "cuda")]
+
+
+def test_the_loader_prefers_the_environment_folders(tmp_path, monkeypatch):
+    env = LoaderEnvironment(monkeypatch)
+    cuda = tmp_path / "somewhere-else"
+    cuda.mkdir()
+    monkeypatch.setenv("ATHENA_VOICE_MODEL_DIR", str(tmp_path / "other-model"))
+    monkeypatch.setenv("ATHENA_VOICE_CUDA_DIR", str(cuda))
+    make_loader(tmp_path / "voice")()
+    monkeypatch.setenv("ATHENA_VOICE_CUDA_DIR", str(tmp_path / "missing"))
+    make_loader(None)()  # no voice folder is needed when the model folder is given
+    assert env.loads == [(tmp_path / "other-model", cuda), (tmp_path / "other-model", None)]
+
+
+def test_the_loader_says_so_when_no_voice_folder_is_set(monkeypatch):
+    LoaderEnvironment(monkeypatch)
+    with pytest.raises(FileNotFoundError, match="voice folder is not set"):
+        make_loader(None)()
+
+
+def test_the_fake_engine_is_used_when_asked_for(monkeypatch):
+    LoaderEnvironment(monkeypatch)
+    monkeypatch.setenv("ATHENA_VOICE_FAKE_ENGINE", "1")
+    assert make_loader(None)().device == "fake"
 
 
 def test_a_minute_of_audio_is_not_too_much():
