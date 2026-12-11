@@ -30,11 +30,12 @@ VAD_SPEECH_PAD_MS = 200
 
 
 class WhisperEngine(Engine):
-    def __init__(self, model, device: str, dll_directory=None) -> None:
+    def __init__(self, model, device: str, dll_directory=None, fallback_reason: str | None = None) -> None:
         self._model = model
         self.device = device
         self.provisional_enabled = device == "cuda"
         self._dll_directory = dll_directory  # keeps cuBLAS on the DLL search path
+        self.fallback_reason = fallback_reason  # repr() of the CUDA failure, if any
 
     @classmethod
     def load(cls, model_dir: Path, cuda_dir: Path | None) -> WhisperEngine:
@@ -53,10 +54,11 @@ class WhisperEngine(Engine):
             model = WhisperModel(str(model_dir), device="cuda", compute_type="float16", local_files_only=True)
             _warm_up(model)
             return cls(model, "cuda", dll_directory)
-        except Exception:
+        except Exception as exc:
             model = None  # free the GPU before loading on the processor
+            reason = repr(exc)
         model = WhisperModel(str(model_dir), device="cpu", compute_type="int8", local_files_only=True)
-        return cls(model, "cpu", dll_directory)
+        return cls(model, "cpu", dll_directory, fallback_reason=reason)
 
     def transcribe(self, audio: np.ndarray, prompt: str | None, *, fast: bool = False) -> str:
         options = dict(

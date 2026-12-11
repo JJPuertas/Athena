@@ -1,4 +1,6 @@
 import os
+import sys
+import types
 import wave
 from pathlib import Path
 
@@ -6,9 +8,9 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from backend.voice.engine import WhisperEngine
+from backend.voice.engine import MODEL_FILES, WhisperEngine
 
-pytestmark = pytest.mark.skipif(not os.environ.get("ATHENA_VOICE_MODEL_DIR"), reason="needs the Whisper model")
+needs_model = pytest.mark.skipif(not os.environ.get("ATHENA_VOICE_MODEL_DIR"), reason="needs the Whisper model")
 
 FIXTURE = Path(__file__).parent / "fixtures" / "voice-es-synthetic.wav"
 
@@ -24,6 +26,7 @@ def read_wav(path):
         return np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float32) / 32768
 
 
+@needs_model
 def test_transcribes_spanish_with_english_terms():
     engine = WhisperEngine.load(Path(os.environ["ATHENA_VOICE_MODEL_DIR"]), cuda_from_env())
     text = engine.transcribe(read_wav(FIXTURE), None).lower()
@@ -31,12 +34,14 @@ def test_transcribes_spanish_with_english_terms():
         assert term in text
 
 
+@needs_model
 def test_silence_has_no_speech_and_no_text():
     engine = WhisperEngine.load(Path(os.environ["ATHENA_VOICE_MODEL_DIR"]), cuda_from_env())
     silence = np.zeros(30 * 16_000, dtype=np.float32)
     assert engine.speech(silence) == [] and engine.transcribe(silence, None) == ""
 
 
+@needs_model
 def test_provisional_calls_are_one_greedy_pass_and_finals_keep_the_measured_options():
     engine = WhisperEngine.load(Path(os.environ["ATHENA_VOICE_MODEL_DIR"]), cuda_from_env())
     seen, transcribe = [], engine._model.transcribe
@@ -59,3 +64,49 @@ def test_provisional_calls_are_one_greedy_pass_and_finals_keep_the_measured_opti
 def test_missing_model_file_is_reported(tmp_path):
     with pytest.raises(FileNotFoundError):
         WhisperEngine.load(tmp_path, None)
+
+
+class StubModel:
+    """Stands in for faster_whisper.WhisperModel; CUDA fails when fail_cuda is set."""
+
+    fail_cuda = True
+    warmed = []
+
+    def __init__(self, path, *, device, compute_type, local_files_only):
+        if device == "cuda" and self.fail_cuda:
+            raise RuntimeError("no CUDA device")
+        self.device, self.compute_type = device, compute_type
+
+    def transcribe(self, audio, **options):
+        self.warmed.append(audio)
+        return iter(()), None
+
+
+def stub_faster_whisper(monkeypatch, fail_cuda):
+    """Install a fake faster_whisper module; return the audio the VAD stub receives."""
+    vad_calls = []
+    vad = types.ModuleType("faster_whisper.vad")
+    vad.VadOptions = lambda **options: options
+    vad.get_speech_timestamps = lambda audio, options: vad_calls.append(audio) or []
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel, module.vad = type("Model", (StubModel,), {"fail_cuda": fail_cuda, "warmed": []}), vad
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", vad)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")  # restored after the test
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    return module.WhisperModel, vad_calls
+
+
+def model_folder(tmp_path):
+    for name in MODEL_FILES:
+        (tmp_path / name).write_bytes(b"")
+    return tmp_path
+
+
+def test_a_cuda_failure_falls_back_to_the_processor_and_keeps_the_reason(monkeypatch, tmp_path):
+    stub_faster_whisper(monkeypatch, fail_cuda=True)
+    engine = WhisperEngine.load(model_folder(tmp_path), None)
+    assert engine.device == "cpu" and engine.provisional_enabled is False
+    assert engine._model.compute_type == "int8"
+    assert engine.fallback_reason == "RuntimeError('no CUDA device')"
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
