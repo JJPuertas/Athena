@@ -175,3 +175,44 @@ test("a failed paste sends no Enter", async () => {
     assert.deepEqual(written, ["PASTE"]);
   }
 });
+
+for (const stage of ["paste", "enter"]) {
+  test(`fresh PTY output holds the ${stage} inside the scan throttle`, async () => {
+    let now = 0;
+    const tracker = new TerminalAttentionTracker(undefined, { now: () => now, setTimer: () => 1 });
+    tracker.register("pane", { agent: true });
+    const question = () => {
+      tracker.observe("pane", "Working... Trust   this ");
+      now += 1;
+      tracker.observe("pane", "   folder?");
+    };
+    if (stage === "paste") question();
+    const written = [];
+    const result = await runDictationWrites([{ data: "body", delayAfterMs: 1 }, { data: "\r" }], {
+      asking: () => tracker.holdsDictation("pane"),
+      write: (data) => { written.push(data); tracker.noteInput("pane", data); },
+      delay: async () => question(),
+    });
+    assert.equal(result, `held-before-${stage}`);
+    assert.deepEqual(written, stage === "paste" ? [] : ["body"]);
+  });
+}
+
+test("an action notification cannot dismiss an unanswered question for dictation", () => {
+  const events = [];
+  const tracker = new TerminalAttentionTracker((event) => events.push(event));
+  tracker.observe("pane", "Trust this folder?");
+  tracker.observe("pane", "\x1b]9;Permission required\x07");
+  assert.equal(tracker.holdsDictation("pane"), true);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].reason, "notification");
+  tracker.noteInput("pane", "user input");
+  assert.equal(tracker.holdsDictation("pane"), false);
+});
+
+test("dictation accepts only the three supported agent kinds", () => {
+  for (const kind of ["shell", "opencode", "grok", "hermes"]) {
+    assert.deepEqual(planDictationSubmit({ kind, status: "running", awaitsUser: false, text: "sample", platform: "win32" }),
+      { ok: false, reason: "not-running" });
+  }
+});

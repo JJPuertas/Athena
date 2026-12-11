@@ -1056,13 +1056,13 @@ export async function submitDictation(id: string, text: string): Promise<void> {
   const plan = planDictationSubmit({
     kind: entry.session.kind,
     status: entry.session.status,
-    awaitsUser: terminalAttention.awaitsUser(id) !== null,
+    awaitsUser: terminalAttention.holdsDictation(id),
     text,
     platform: process.platform,
   });
   if (!plan.ok) throw new Error(dictationSubmitError(plan.reason, title));
   const outcome = await runDictationWrites(plan.writes, {
-    asking: () => terminalAttention.awaitsUser(id) !== null,
+    asking: () => terminalAttention.holdsDictation(id),
     write: async (data) => {
       // A pane that exited or was replaced during the delay gets nothing, and leaves no state behind.
       if (terminals.get(id) !== entry || entry.session.status !== "running") throw new Error("gone");

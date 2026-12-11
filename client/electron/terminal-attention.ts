@@ -440,6 +440,18 @@ export class TerminalAttentionTracker {
     return state?.pendingPrompt?.reason ?? state?.promptReason ?? null;
   }
 
+  /** Before either dictation write inspect even the tail waiting for the throttled UI scan.
+   * Leave the UI's timers and confirmation policy untouched. An action notification can take
+   * the place of a pending prompt in the UI, but cannot count as an answer to it. */
+  holdsDictation(id: string): boolean {
+    const state = this.states.get(id);
+    if (!state) return false;
+    if (this.awaitsUser(id) || state.reported.has("action")) return true;
+    if (!state.unscanned) return false;
+    const text = (state.carry + state.unscanned).replace(/\s+/g, " ");
+    return matchAttentionPrompt(text, state.carry.length) !== null;
+  }
+
   /** Records output; reports through onAttention when a signal is confirmed. */
   observe(id: string, data: string): void {
     if (!data) return;

@@ -17,7 +17,9 @@ export function planDictationSubmit(input: {
   text: string;
   platform: string;
 }): DictationSubmitPlan {
-  if (input.status !== "running") return { ok: false, reason: "not-running" };
+  if (input.status !== "running" || !["claude", "codex", "gemini"].includes(input.kind)) {
+    return { ok: false, reason: "not-running" };
+  }
   if (!input.text.trim()) return { ok: false, reason: "empty" };
   // The Enter that ends a prompt is an answer when the agent is asking something.
   if (input.awaitsUser) return { ok: false, reason: "asking" };
