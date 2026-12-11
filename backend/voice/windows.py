@@ -8,7 +8,9 @@ buffer is MAX_WINDOW_S + PAUSE_S + SPEECH_PAD_S past the window start, so the
 stream gives the windows the whole recording would. Past that point a silence
 also closes the window, since no later segment could fit in it. After a forced
 cut the next window starts at the cut itself, not at the next speech, as in
-the measured algorithm. All positions are sample offsets relative to the
+the measured algorithm. At finish (final=True), a last window of up to
+FINAL_WINDOW_MAX_S goes in one piece instead of a forced cut, since Whisper
+takes 30 s in one pass. All positions are sample offsets relative to the
 buffer passed in.
 """
 
@@ -25,6 +27,7 @@ MAX_WINDOW_S = 28.0
 PAUSE_S = 0.6
 QUIET_FRAME_S = 0.1
 SPEECH_PAD_S = 0.2  # the VAD's speech_pad_ms: a confirmed segment ends this far after the speech
+FINAL_WINDOW_MAX_S = 29.5  # at finish, speech up to this long is one window, not a forced cut
 
 _ENERGY_FRAME = 1600
 _ENERGY_STEP = 160
@@ -90,6 +93,8 @@ def next_window(
             return None
         if included_end is not None:
             return Window(start, included_end, False)
+        if final and seg_end - start <= int(FINAL_WINDOW_MAX_S * SAMPLE_RATE):
+            return Window(start, seg_end, False)
         return Window(start, _quietest_cut(audio, start), True)
     # Every segment is closed and fits. Once the buffer is this long, any later
     # segment would end past the limit, so the window is already certain.

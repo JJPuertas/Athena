@@ -63,7 +63,16 @@ def test_the_quietest_point_uses_the_measured_float32_energy():
     # Flat loud audio with one sample 1 LSB quieter: float64 would cut there, the measured float32 energy cannot tell.
     audio = np.full(at(29), 30000 / 32768, dtype=np.float32)
     audio[at(25)] = 29999 / 32768
-    assert next_window(audio, [(0, at(29))], final=True) == Window(0, at(20) + 800, True)
+    assert next_window(audio, [(0, at(29))], final=False) == Window(0, at(20) + 800, True)
+
+
+def test_at_finish_up_to_29_5_s_of_speech_is_one_window():
+    audio = np.full(at(31), 0.1, dtype=np.float32)
+    assert next_window(audio[:at(29)], [(0, at(29))], final=True) == Window(0, at(29), False)
+    assert next_window(audio[:at(29.5)], [(0, at(29.5))], final=True) == Window(0, at(29.5), False)
+    longer = next_window(audio, [(0, at(31))], final=True)
+    assert longer.forced and at(20) < longer.end <= at(28)
+    assert next_window(audio[:at(29)], [(0, at(29))], final=False).forced  # streaming does not change
 
 
 def test_a_buffer_that_continues_a_forced_cut_starts_its_window_at_the_cut():

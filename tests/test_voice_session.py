@@ -141,6 +141,16 @@ def test_an_ordinary_word_after_a_forced_cut_is_lowercased_even_if_a_correction_
     assert finals(events) == ["La casa", "la casa", "la casa."]
 
 
+def test_finish_sends_28_5_s_of_continuous_speech_as_one_final():
+    engine = FakeEngine()
+    session = DictationSession(engine)
+    add_all(session, speech_audio(0, 29)[:int(28.5 * SR)])
+    assert finals(session.step()) == []  # too short to decide while streaming
+    events = session.finish()
+    assert [c for c in engine.calls if not c[2]] == [(int(28.5 * SR), None, False)]
+    assert session.final_windows == [(0, int(28.5 * SR))] and len(finals(events)) == 1
+
+
 def test_a_short_chunk_closes_at_a_refresh_once_it_reaches_8_s_and_no_word_is_hidden():
     engine = FakeEngine()
     session = DictationSession(engine)
