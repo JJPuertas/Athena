@@ -68,6 +68,7 @@ class DictationSession:
         self._pending = np.zeros(0, dtype=np.float32)
         self._offset = 0  # absolute sample of _pending[0]
         self._previous_forced = False
+        self._at_cut = False  # _pending starts at a forced cut, where the next window starts
         self._written = ""  # tail of the final text, for prompts
         self._since_provisional = 0  # samples added since the last provisional refresh
         self._chunk_from = 0  # where the next provisional chunk starts in _pending
@@ -114,7 +115,7 @@ class DictationSession:
         self, speech: list[tuple[int, int]], *, final: bool
     ) -> tuple[list[dict], list[tuple[int, int]]]:
         events: list[dict] = []
-        while (window := next_window(self._pending, speech, final=final)) is not None:
+        while (window := next_window(self._pending, speech, final=final, continues_cut=self._at_cut)) is not None:
             text = self._final_text(window)
             if text:
                 events.append({"type": "final", "text": text})
@@ -123,12 +124,14 @@ class DictationSession:
                 self._shown = ""  # the client empties its provisional text on a final
             self._pending = self._pending[window.end:]
             self._offset += int(window.end)
+            self._at_cut = window.forced
             speech = self._speech()
             self._chunk_from = 0
             self._closed = []
         # Drop the silence no window can need, so a microphone left on stays cheap.
-        drop = leading_silence(len(self._pending), speech)
+        drop = leading_silence(len(self._pending), speech, continues_cut=self._at_cut)
         if drop:
+            self._at_cut = False  # no later segment can join the window at the cut
             self._pending = self._pending[drop:]
             self._offset += drop
             self._chunk_from = max(0, self._chunk_from - drop)

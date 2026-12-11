@@ -59,6 +59,30 @@ def test_long_speech_is_cut_at_the_quietest_point():
     assert w.forced and w.start == 0 and abs(w.end - (at(23) + 800)) <= 160
 
 
+def test_the_quietest_point_uses_the_measured_float32_energy():
+    # Flat loud audio with one sample 1 LSB quieter: float64 would cut there, the measured float32 energy cannot tell.
+    audio = np.full(at(29), 30000 / 32768, dtype=np.float32)
+    audio[at(25)] = 29999 / 32768
+    assert next_window(audio, [(0, at(29))], final=True) == Window(0, at(20) + 800, True)
+
+
+def test_a_buffer_that_continues_a_forced_cut_starts_its_window_at_the_cut():
+    audio = np.full(at(12), 0.1, dtype=np.float32)
+    audio[:at(0.4)] = 0.0  # the cut fell in a pause too short to split the speech
+    speech = [(at(0.4), at(12))]
+    assert next_window(audio, speech, final=True) == Window(at(0.4), at(12), False)
+    assert next_window(audio, speech, final=True, continues_cut=True) == Window(0, at(12), False)
+
+
+def test_a_forced_cut_after_a_forced_cut_is_measured_from_the_cut():
+    audio = np.full(at(30), 0.1, dtype=np.float32)
+    audio[:at(0.4)] = 0.0
+    audio[at(20.2): at(20.2) + 1600] = 0.01  # quietest frame, but only 19.8 s after the speech starts
+    audio[at(22): at(22) + 1600] = 0.02
+    assert next_window(audio, [(at(0.4), at(30))], final=True) == Window(at(0.4), at(22) + 800, True)
+    assert next_window(audio, [(at(0.4), at(30))], final=True, continues_cut=True) == Window(0, at(20.2) + 800, True)
+
+
 def test_final_takes_the_rest_up_to_the_last_speech():
     audio = np.zeros(at(12), dtype=np.float32)
     assert next_window(audio, [(at(2), at(5)), (at(6), at(9))], final=True) == Window(at(2), at(9), False)
@@ -115,3 +139,9 @@ def test_leading_silence_keeps_0_8_s_before_the_first_speech():
     assert leading_silence(at(10), [(at(5), at(7))]) == at(5) - at(0.8)
     assert leading_silence(at(0.5), []) == 0
     assert leading_silence(at(10), [(at(0.3), at(2))]) == 0
+
+
+def test_after_a_forced_cut_nothing_is_dropped_while_a_later_segment_could_join_the_window():
+    assert leading_silence(at(10), [(at(5), at(7))], continues_cut=True) == 0
+    assert leading_silence(at(28.8), [], continues_cut=True) == 0
+    assert leading_silence(at(28.8) + 1, [], continues_cut=True) == at(28.8) + 1 - at(0.8)

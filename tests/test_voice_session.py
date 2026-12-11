@@ -240,6 +240,17 @@ def test_streamed_windows_are_the_historical_ones(scenario, provisional):
 
 
 @pytest.mark.parametrize("provisional", [True, False])
+def test_the_window_after_a_forced_cut_starts_at_the_cut_even_in_a_short_pause(provisional):
+    audio = speech_audio(0, 60)
+    audio[int(22.0 * SR):int(22.4 * SR)] = 0  # the first window's quietest point, too short to split the speech
+    engine = FakeEngine(); engine.provisional_enabled = provisional
+    session = DictationSession(engine); run(session, audio)
+    expected = [(0, int(22.05 * SR)), (int(22.05 * SR), int(42.1 * SR)), (int(42.1 * SR), 60 * SR)]
+    assert historical(decoded(audio)) == expected
+    assert session.final_windows == expected
+
+
+@pytest.mark.parametrize("provisional", [True, False])
 def test_ten_minutes_of_silence_keep_the_buffer_and_the_vad_small(provisional):
     engine = CountingVad(); engine.provisional_enabled = provisional
     session = DictationSession(engine)
