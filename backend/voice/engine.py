@@ -5,9 +5,11 @@ on the GPU in float16. CUDA needs cuBLAS, found through cuda_dir. If loading or
 the warm-up fails, the engine falls back to the processor in int8 and turns the
 provisional layer off, since the processor is too slow for it.
 
-Final text: beam 5 without a prompt. Provisional text: beam 1 with the text
-already written as prompt. Both run in Spanish with Whisper's own VAD filter and
-without conditioning on previous text, and never with hotwords.
+Final text: beam 5 without a prompt, with Whisper's default temperatures, as
+measured. Provisional text: one greedy pass (beam 1, temperature 0, no
+fallback) with the text already written as prompt. Both run in Spanish with
+Whisper's own VAD filter and without conditioning on previous text, and never
+with hotwords.
 """
 
 from __future__ import annotations
@@ -57,14 +59,16 @@ class WhisperEngine(Engine):
         return cls(model, "cpu", dll_directory)
 
     def transcribe(self, audio: np.ndarray, prompt: str | None, *, fast: bool = False) -> str:
-        segments, _ = self._model.transcribe(
-            audio,
+        options = dict(
             language="es",
             beam_size=1 if fast else 5,
             vad_filter=True,
             condition_on_previous_text=False,
             initial_prompt=prompt or None,
         )
+        if fast:
+            options["temperature"] = 0.0  # one greedy pass: never fall back to sampling
+        segments, _ = self._model.transcribe(audio, **options)
         return " ".join(segment.text.strip() for segment in segments).strip()
 
     def speech(self, audio: np.ndarray) -> list[tuple[int, int]]:
