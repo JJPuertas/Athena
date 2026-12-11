@@ -3,7 +3,7 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from backend.voice.fake import FakeEngine
-from backend.voice.session import DictationSession
+from backend.voice.session import PROVISIONAL_EVERY_S, DictationSession
 
 SR = 16_000
 
@@ -143,12 +143,13 @@ def test_an_ordinary_word_after_a_forced_cut_is_lowercased_even_if_a_correction_
 
 def test_a_short_chunk_closes_after_12_s_of_speech_and_is_transcribed_once():
     engine = FakeEngine()
-    run(DictationSession(engine), np.concatenate([silence(0.5), speech_audio(0, 16)]))  # speech from 0.5 s
+    run(DictationSession(engine), np.concatenate([silence(0.5), speech_audio(0, 20)]))  # speech from 0.5 s
     calls = fast_calls(engine)
-    assert calls.count((12 * SR, "")) == 1  # the closed chunk, 0.5-12.5 s
+    # Refreshes every 2.5 s. Before 15 s the open chunk starts at 0.5 s and only its last 8 s are
+    # transcribed; at 15 s the 0.5-12.5 s chunk closes, once, and the open chunk starts at 12.5 s.
+    assert [length for length, prompt in calls if prompt == ""] == [2 * SR, int(4.5 * SR), 7 * SR, 8 * SR, 8 * SR, 12 * SR]
     first_twelve = " ".join(f"s{k}" for k in range(12))
-    # The open chunk starts at 12.5 s: refreshes at 13.5, 15.0 and 16.5 s transcribe 1.0, 2.5 and 4.0 s.
-    assert [length for length, prompt in calls if prompt == first_twelve] == [SR, int(2.5 * SR), 4 * SR]
+    assert [length for length, prompt in calls if prompt == first_twelve] == [int(2.5 * SR), 5 * SR, int(7.5 * SR)]
 
 
 class CountingVad(FakeEngine):
@@ -259,8 +260,9 @@ def test_ten_minutes_of_silence_keep_the_buffer_and_the_vad_small(provisional):
         assert session.step() == []
     assert session.finish() == [{"type": "finished"}] and engine.calls == []
     kept = int(0.6 * SR) + int(0.2 * SR)  # PAUSE_S + the VAD padding before a possible onset
-    if provisional:  # one VAD per refresh (plus finish), over what was kept plus 1.5 s of new audio
-        assert engine.speech_calls <= 401 and max(engine.speech_lengths) <= kept + int(1.5 * SR)
+    if provisional:  # one VAD per refresh (plus finish), over what was kept plus one refresh of new audio
+        refresh = int(PROVISIONAL_EVERY_S * SR)
+        assert engine.speech_calls <= 6000 * 1600 // refresh + 1 and max(engine.speech_lengths) <= kept + refresh
     else:  # one VAD each time the buffer could hold a window, about every 28 s
         assert engine.speech_calls <= 25 and max(engine.speech_lengths) <= 28 * SR + int(0.6 * SR) + 1600
 

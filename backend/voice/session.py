@@ -7,6 +7,8 @@ yet final, cut into short chunks at each pause or at SHORT_CHUNK_MAX_S and
 transcribed fast with the text already written as prompt. Each closed chunk is
 transcribed once; the open chunk is transcribed again on every refresh. Cutting
 a final window empties the provisional layer, so it never repeats final words.
+The open chunk is transcribed over its last OPEN_CHUNK_MAX_S only, to bound
+the cost of each refresh.
 step() runs the VAD only when a window or a provisional refresh can follow,
 and after each VAD drops the silence before the first speech (keeping
 PAUSE_S + SPEECH_PAD_S), so the buffer stays small while nobody speaks.
@@ -34,8 +36,9 @@ from backend.voice.windows import (
     window_possible,
 )
 
-PROVISIONAL_EVERY_S = 1.5
+PROVISIONAL_EVERY_S = 2.5
 SHORT_CHUNK_MAX_S = 12.0
+OPEN_CHUNK_MAX_S = 8.0  # the open chunk is transcribed over its last 8 s only
 PROMPT_CHARS = 200
 
 
@@ -152,6 +155,7 @@ class DictationSession:
         open_from = self._close_chunks(speech)
         texts = list(self._closed)
         if open_from is not None:
+            open_from = max(open_from, len(self._pending) - int(OPEN_CHUNK_MAX_S * SAMPLE_RATE))
             texts.append(self._transcribe_fast(self._pending[open_from:]))
         return _join(*texts)
 
