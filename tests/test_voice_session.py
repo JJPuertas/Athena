@@ -163,14 +163,38 @@ def test_a_short_chunk_closes_at_a_refresh_once_it_reaches_8_s_and_no_word_is_hi
     assert len(shown) == 11 and all(words == heard for words, heard in shown)  # no word hidden
 
 
-def test_a_step_that_cuts_a_final_leaves_the_provisional_refresh_to_the_next_step():
-    session = DictationSession(FakeEngine())
-    add_all(session, np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 31)]))
-    assert [e["type"] for e in session.step()] == ["final"]  # a refresh was due, but the final goes alone
-    add_all(session, speech_audio(31, 32)[:1600])
-    events = session.step()
+CUT_AUDIO = lambda: np.concatenate([speech_audio(0, 15), silence(1), speech_audio(16, 40)])
+
+
+def step_until_a_final(session, audio, should_yield=None):
+    """Feed 100 ms blocks with a step after each; return the first step's events with a final, and the samples fed."""
+    data = to_pcm(audio)
+    for i in range(0, len(data), 3200):
+        session.add_audio(data[i:i + 3200])
+        events = session.step(should_yield=should_yield)
+        if finals(events):
+            return events, (i + 3200) // 2
+    raise AssertionError("no final while streaming")
+
+
+def leftover_words(session, audio, fed):
+    return set(FakeEngine().transcribe(decoded(audio)[session.final_windows[-1][1]:fed], None).split())
+
+
+def test_a_step_that_cuts_a_final_refreshes_the_provisional_text_in_the_same_step():
+    session, audio = DictationSession(FakeEngine()), CUT_AUDIO()
+    events, fed = step_until_a_final(session, audio)  # the window (0, 15 s) is cut at 28.9 s, between refreshes
+    assert [e["type"] for e in events] == ["final", "provisional"]
+    assert set(events[1]["text"].split()) == leftover_words(session, audio, fed)
+
+
+def test_a_cut_step_that_must_yield_sends_the_finals_alone_and_the_next_step_refreshes():
+    session, audio = DictationSession(FakeEngine()), CUT_AUDIO()
+    events, fed = step_until_a_final(session, audio, should_yield=lambda: True)
+    assert [e["type"] for e in events] == ["final"]
+    events = session.step()  # no new audio, and the refresh timer has not run out
     assert [e["type"] for e in events] == ["provisional"]
-    assert set(events[0]["text"].split()) == {f"s{k}" for k in range(16, 32)}
+    assert set(events[0]["text"].split()) == leftover_words(session, audio, fed)
 
 
 class EmptyFirstFinal(FakeEngine):

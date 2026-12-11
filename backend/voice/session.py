@@ -8,9 +8,12 @@ written as prompt. A chunk closes at a pause, or at a refresh once it is
 SHORT_CHUNK_MAX_S long, over all the audio absorbed so far. Each closed chunk
 is transcribed once and the open chunk again on every refresh, so steady
 speech costs one fast call per refresh and no word ever drops out. Cutting
-a final window empties the provisional layer, so it never repeats final words,
-and a step that cuts one leaves the refresh to the next step, so finals and
-finish() never wait behind provisional work.
+a final window empties the provisional layer, so it never repeats final words.
+A step that cuts windows computes their finals first and then refreshes the
+provisional layer in the same step, whatever the refresh timer says, so the
+grey text never goes blank after a final. If should_yield() returns True at
+that point (a finish is waiting), the step returns the finals alone and the
+next step refreshes, even with no new audio.
 step() runs the VAD only when a window or a provisional refresh can follow,
 and after each VAD drops the silence before the first speech (keeping
 PAUSE_S + SPEECH_PAD_S), so the buffer stays small while nobody speaks.
@@ -23,7 +26,7 @@ Events: {"type": "provisional", "text"} carries the whole provisional tail,
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 import numpy as np
@@ -75,6 +78,7 @@ class DictationSession:
         self._at_cut = False  # _pending starts at a forced cut, where the next window starts
         self._written = ""  # tail of the final text, for prompts
         self._since_provisional = 0  # samples added since the last provisional refresh
+        self._refresh_owed = False  # a cut step yielded: the next step refreshes
         self._chunk_from = 0  # where the next provisional chunk starts in _pending
         self._closed: list[str] = []  # texts of the closed provisional chunks
         self._shown = ""  # provisional text the client is showing
@@ -85,18 +89,23 @@ class DictationSession:
             self._incoming.append(samples)
             self._since_provisional += len(samples)
 
-    def step(self) -> list[dict]:
+    def step(self, should_yield: Callable[[], bool] | None = None) -> list[dict]:
         self._absorb()
         due = self.engine.provisional_enabled and (
-            self._since_provisional >= int(PROVISIONAL_EVERY_S * SAMPLE_RATE)
+            self._refresh_owed or self._since_provisional >= int(PROVISIONAL_EVERY_S * SAMPLE_RATE)
         )
         if not due and not window_possible(len(self._pending)):
             return []  # nothing can come out, so the VAD is not run
         cut_before = len(self.final_windows)
         events, speech = self._cut_windows(self._speech(), final=False)
-        # Finals go first: a step that cuts a window leaves the refresh to the next
-        # step, which also takes the audio that arrived during the final.
-        if due and len(self.final_windows) == cut_before:
+        if self.engine.provisional_enabled and len(self.final_windows) > cut_before:
+            # The client clears the grey text on a final: refresh it now, unless a finish waits.
+            if should_yield is not None and should_yield():
+                self._refresh_owed = True
+                return events
+            due = True
+        if due:
+            self._refresh_owed = False
             self._since_provisional = 0
             text = self._provisional_text(speech)
             if text != self._shown:
