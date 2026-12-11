@@ -405,6 +405,49 @@ time, and **Forget** drops them. The same dialog reports panes that could not
 start or whose conversation no longer exists. A pane whose folder disappears
 while it runs, and that ends because of it, stays saved too.
 
+## Voice Dictation
+
+Voice dictation is available on Windows only. Click the crossed-out
+microphone in a Claude, Codex or Gemini pane to dictate in Spanish. The mic
+always starts muted. On first use, Athena asks before downloading the speech
+model and NVIDIA libraries (about 3.6 GB to download, 3.9 GB on disk). You can
+resume an interrupted download. Once it's complete, click the mic again to
+start. Whisper large-v3 runs locally. Audio stays on the computer.
+Without a compatible NVIDIA GPU, transcription runs more slowly on the CPU and
+there is no live preview.
+
+The box below the terminal shows the words being heard in grey and the
+editable draft in normal text. Click the mic to stop and keep the last words.
+Press **Enter** or click **Send** to send the draft to the agent. Athena waits
+for the last words before sending. **Shift+Enter** adds a line. **Esc** in the
+box mutes the mic and hides the box, keeping the draft. A dot marks a hidden
+draft. Use **Clear** to discard it after stopping. If the agent is waiting for
+an answer, Athena holds the send and keeps the draft. Check the terminal
+before retrying in case the text has already been pasted.
+
+In chat view, the preview appears above the message box and the final words
+join the message you are editing. Only one pane listens at a time. Hiding it
+or switching projects stops capture. Drafts are held in memory for the open
+pane. **Settings → Dictation** lets you choose a microphone, add ordered
+whole-word corrections, and check or remove downloaded components. The device
+choice and corrections stay in local storage.
+
+### Developing and testing dictation
+
+Install `backend/requirements-voice.txt` in the Windows Python environment used
+for speech. Set `CONTEXT_WORKSPACE_VOICE_PYTHON` to that interpreter if it
+differs from the backend's. To reuse local files, set both
+`ATHENA_VOICE_MODEL_DIR` (the large-v3 model folder) and
+`ATHENA_VOICE_CUDA_DIR` (the folder containing the cuBLAS DLLs). Leave both
+unset to test the normal download.
+
+For isolated live tests, point `ATHENA_TEST_PROFILE_DIR` at an empty temporary
+directory for state and Electron user data. `ATHENA_FAKE_AUDIO_WAV` selects a
+local WAV as the microphone. The app still handles the microphone permission.
+Unset it before testing a physical device. Run `verificar.sh` with the
+Python, model and CUDA overrides above unset. Run the real-model checks
+separately with the voice environment.
+
 ## Hermes Memory
 
 The backend uses `HermesManager` and `HermesMemoryStore` to find Hermes status and read/write memory.
