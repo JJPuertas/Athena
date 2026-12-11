@@ -11,9 +11,9 @@ speech costs one fast call per refresh and no word ever drops out. Cutting
 a final window empties the provisional layer, so it never repeats final words.
 A step that cuts windows computes their finals first and then refreshes the
 provisional layer in the same step, whatever the refresh timer says, so the
-grey text never goes blank after a final. If should_yield() returns True at
-that point (a finish is waiting), the step returns the finals alone and the
-next step refreshes, even with no new audio.
+grey text follows a quick final. If a finish is waiting or a slow final
+already used half a refresh interval, return the finals alone. The next
+step refreshes with the newest audio, even when no new audio came in.
 step() runs the VAD only when a window or a provisional refresh can follow,
 and after each VAD drops the silence before the first speech (keeping
 PAUSE_S + SPEECH_PAD_S), so the buffer stays small while nobody speaks.
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from time import monotonic
 from typing import Protocol
 
 import numpy as np
@@ -108,9 +109,14 @@ class DictationSession:
         if not due and not window_possible(len(self._pending)):
             return []  # nothing can come out, so the VAD is not run
         cut_before = len(self.final_windows)
+        started = monotonic()
         events, speech = self._cut_windows(self._speech(), final=False)
         if self.engine.provisional_enabled and len(self.final_windows) > cut_before:
-            # The client clears the grey text on a final: refresh it now, unless a finish waits.
+            # A slow final has left fresh audio in the input queue. Drain it before spending
+            # another inference on a stale preview. A pending finish still takes priority.
+            if monotonic() - started >= PROVISIONAL_EVERY_S / 2:
+                self._refresh_owed = True
+                return events
             due = True
         if due:
             text = self._provisional_text(speech, should_yield)

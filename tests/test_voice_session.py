@@ -406,3 +406,24 @@ def test_a_refresh_yields_before_each_fast_call_and_resumes_without_repeating(be
     assert len(engine.calls) == before
     assert session.step() == [{"type": "provisional", "text": "s0 s1 s2"}]
     assert len(engine.calls) == 2
+
+
+def test_a_slow_final_refreshes_with_the_audio_that_arrived_during_inference(monkeypatch):
+    import backend.voice.session as sessions
+
+    now = [0.0]
+
+    class SlowFinal(FakeEngine):
+        def transcribe(self, audio, prompt, *, fast=False):
+            if not fast:
+                now[0] += PROVISIONAL_EVERY_S
+            return super().transcribe(audio, prompt, fast=fast)
+
+    monkeypatch.setattr(sessions, "monotonic", lambda: now[0], raising=False)
+    session, audio = DictationSession(SlowFinal()), CUT_AUDIO()
+    events, fed = step_until_a_final(session, audio, should_yield=lambda: False)
+    assert [event["type"] for event in events] == ["final"]
+    session.add_audio(to_pcm(audio[fed:]))
+    refreshed = session.step()
+    assert [event["type"] for event in refreshed] == ["provisional"]
+    assert set(refreshed[0]["text"].split()) == leftover_words(session, audio, len(audio))
