@@ -697,4 +697,3 @@ function serializeIpcBreadcrumbs(reason: string): string {
     calls: ordered.map((entry) => ({ ...entry, at: new Date(entry.at).toISOString() })),
   });
 }
-
