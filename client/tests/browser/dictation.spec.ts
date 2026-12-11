@@ -722,6 +722,102 @@ test("closing a listening pane cancels its dictation", async ({ page }) => {
   expect(await audioOf(page, session)).toBe(stopped);
 });
 
+const LONG = "Esta es una frase bastante larga para que el texto dictado ocupe varias líneas dentro de la caja.";
+const heightOf = async (page: Page, selector: ReturnType<Page["locator"]>) => (await selector.boundingBox())!.height;
+
+test("the tray holds still while dictating, so the terminal never reflows (Ruling 48)", async ({ page }) => {
+  await openAgents(page, ["Claude Code"]);
+  const tray = trayOf(page, "Claude Builder");
+  const draft = draftOf(page, "Claude Builder");
+  const terminal = paneNamed(page, "Claude Builder").locator(".embeddedTerminalMount");
+  const line = tray.locator(".dictationProvisional");
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  await expect(statusOf(page, "Claude Builder")).toContainText("Listening");
+  const before = { tray: await heightOf(page, tray), terminal: await heightOf(page, terminal), draft: await heightOf(page, draft) };
+  for (let turn = 1; turn <= 14; turn += 1) {
+    await emit(page, provisional(session, `${LONG} `.repeat(turn % 3 + 1).trim()));
+    await emit(page, final(session, `${turn}. ${LONG}`));
+  }
+  await expect(draft).toHaveValue(new RegExp(`^1\\. .*14\\. ${LONG}$`));
+  expect({ tray: await heightOf(page, tray), terminal: await heightOf(page, terminal), draft: await heightOf(page, draft) }).toEqual(before);
+  // The box scrolls to the newest words instead of growing.
+  expect(await draft.evaluate((element) => element.scrollTop + element.clientHeight >= element.scrollHeight - 2)).toBe(true);
+  // A long provisional keeps its two lines and gives up its start.
+  await emit(page, provisional(session, `${LONG} `.repeat(6).trim()));
+  await expect(line).toHaveText(/^…/);
+  await expect(line).toHaveText(/dentro de la caja\.$/);
+  expect(await heightOf(page, tray)).toBe(before.tray);
+  expect(await heightOf(page, terminal)).toBe(before.terminal);
+
+  // Stopped, the box may grow again, up to six lines.
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await expect.poll(() => heightOf(page, draft)).toBeGreaterThan(before.draft);
+  const lines = await draft.evaluate((element) => (element.clientHeight - 12) / parseFloat(getComputedStyle(element).lineHeight));
+  expect(Math.round(lines)).toBe(6);
+});
+
+test("a crowded grid keeps the tray within half its pane, footer in view (Ruling 48)", async ({ page }) => {
+  await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell"]);
+  const pane = paneNamed(page, "Claude Builder");
+  const tray = trayOf(page, "Claude Builder");
+  const send = tray.getByRole("button", { name: /^Send/ });
+  const paneBox = (await pane.boundingBox())!;
+  expect(paneBox.height).toBeLessThan(260);
+  const fits = async () => {
+    const trayBox = (await tray.boundingBox())!;
+    const sendBox = (await send.boundingBox())!;
+    expect(trayBox.height).toBeLessThanOrEqual(paneBox.height / 2 + 1);
+    expect(sendBox.y).toBeGreaterThanOrEqual(trayBox.y);
+    expect(sendBox.y + sendBox.height).toBeLessThanOrEqual(trayBox.y + trayBox.height);
+    expect(sendBox.y + sendBox.height).toBeLessThanOrEqual(paneBox.y + paneBox.height);
+    // Nothing covers it: no neighbouring pane slides over this pane's foot.
+    expect(await send.evaluate((button) => {
+      const box = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    })).toBe(true);
+  };
+  const session = await startDictation(page, "Claude Builder");
+  await emit(page, ready);
+  for (let turn = 1; turn <= 4; turn += 1) await emit(page, final(session, `${turn}. ${LONG}`));
+  await emit(page, provisional(session, `${LONG} ${LONG}`));
+  await expect(statusOf(page, "Claude Builder")).toContainText("Listening");
+  await expect(send).toBeVisible();
+  await fits();
+  await micOf(page, "Claude Builder").click();
+  await emit(page, finished(session));
+  await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+  await fits();
+  await setVoice(page, { failSubmit: "Claude Builder is asking you something in its pane. Answer it first; your text stays here." });
+  await draftOf(page, "Claude Builder").press("Enter");
+  await expect(tray.getByRole("alert")).toBeVisible();
+  await fits();
+});
+
+test("screenshots: a crowded grid with dictation in classic and daylight", async ({ page }) => {
+  for (const theme of ["classic", "daylight"]) {
+    await page.evaluate((value) => localStorage.setItem("context-workspace:uiTheme", value), theme);
+    await reloadWithVoice(page, { installed: true });
+    await openAgents(page, ["Claude Code", "Codex", "Gemini", "OpenCode", "Grok", "Hermes", "Shell", "Shell"]);
+    await page.evaluate(() => document.fonts.ready);
+    const session = await startDictation(page, "Claude Builder");
+    await emit(page, ready);
+    for (let turn = 1; turn <= 3; turn += 1) await emit(page, final(session, `${turn}. ${LONG}`));
+    await emit(page, provisional(session, `${LONG} ${LONG}`));
+    await page.waitForTimeout(600);
+    await page.mouse.move(640, 790);
+    await page.screenshot({ path: `${SHOTS}/crowded-${theme}.png`, animations: "disabled" });
+    await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/crowded-pane-${theme}.png`, animations: "disabled" });
+    await micOf(page, "Claude Builder").click();
+    await emit(page, finished(session));
+    await expect(statusOf(page, "Claude Builder")).toHaveText("Dictation · muted");
+    await page.mouse.move(640, 790);
+    await paneNamed(page, "Claude Builder").screenshot({ path: `${SHOTS}/crowded-muted-pane-${theme}.png`, animations: "disabled" });
+  }
+});
+
 // Screenshots to look at, not compared: saved outside the repository.
 test("screenshots: dictation tray in classic and daylight", async ({ page }) => {
   for (const theme of ["classic", "daylight"]) {

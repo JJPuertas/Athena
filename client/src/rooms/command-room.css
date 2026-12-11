@@ -153,7 +153,9 @@
   padding: 4px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-auto-rows: minmax(0, 1fr);
+  /* A row is never shorter than a pane may be (MIN_TERMINAL_PANE_HEIGHT, .slotPane): a crowded stage scrolls instead
+     of letting each pane's foot, and the dictation tray's Send, slide under the pane below. */
+  grid-auto-rows: minmax(205px, 1fr);
   align-content: stretch;
   gap: 4px;
   overflow: auto;
@@ -415,20 +417,37 @@
 }
 
 /* The tray: fixed at the foot of the pane, under the terminal, which shrinks while it is open and is never
-   covered. Header, notices, the text, the grey words still being heard, then the hint and the two actions. */
+   covered. Header, notices, the text, the grey words still being heard, then the hint and the two actions.
+   Ruling 48: at most half the pane (the max-height comes from the pane's height). Header and footer always show;
+   the body gives way, the text box first. */
 .dictationTray {
   flex: 0 0 auto;
+  min-height: 0;
   padding: 7px 9px 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  overflow: hidden;
   border-top: 1px solid var(--border);
   background: var(--surface-1);
   color: var(--text-2);
   font-size: var(--fs-sm);
 }
 .dictationTray[data-status="listening"] { border-top-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+/* A short pane: tighter spacing, the status in the footer and one line for the grey words. */
+.dictationTray[data-compact="true"] { padding: 5px 8px 8px; gap: 4px; }
+/* The notices (download, error, ready) give way to the cap after the text box, scrolling inside. */
+.dictationNotices {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  overflow-y: auto;
+}
+.dictationNotices > * { flex: 0 0 auto; }
 .dictationHeader {
+  flex: 0 0 auto;
   min-height: 20px;
   display: flex;
   align-items: center;
@@ -565,12 +584,12 @@
   animation: athenaFadeIn var(--dur-2) ease;
 }
 .dictationReady > svg { flex: 0 0 auto; color: var(--accent); }
-/* Three lines to start with, growing with the text up to six, then it scrolls. */
+/* Sized by the tray (DictationTray.tsx): three to six lines with its text, the height it had while the pane
+   dictates (Ruling 48). Under the half-pane cap it gives way down to one line, and scrolls. */
 .dictationDraft {
+  flex: 0 1000 auto;
   width: 100%;
-  min-height: calc(3lh + 14px);
-  max-height: calc(6lh + 14px);
-  field-sizing: content;
+  min-height: calc(1lh + 14px);
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -585,27 +604,35 @@
 }
 .dictationDraft:focus { border-color: var(--accent-line); box-shadow: var(--focus-ring); }
 .dictationDraft[readonly] { color: var(--text-muted); }
-/* What is being heard, grey and italic, until the final text replaces it. A line is kept for it while the pane
-   listens, so the terminal above does not resize at every update; past two lines the newest words show. The UI
-   font has no italic face, so this one line may slant it. */
+/* What is being heard, grey and italic, until the final text replaces it. Two lines are kept for it while the pane
+   dictates (one in a short pane), so nothing moves when it changes (Ruling 48); longer text gives up its start
+   (DictationTray.tsx). The UI font has no italic face, so this one line may slant it. */
 .dictationProvisional {
-  min-height: 1lh;
-  max-height: 2lh;
+  flex: 0 0 auto;
+  height: 2lh;
   margin: -1px 2px 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
   overflow: hidden;
   color: var(--text-muted);
   font-size: var(--fs-sm);
   font-style: italic;
   font-synthesis: style;
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
+.dictationTray[data-compact="true"] .dictationProvisional { height: 1lh; }
 .dictationFooter {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: var(--space-3);
+}
+.dictationFooterStatus {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  overflow: hidden;
 }
 .dictationHint {
   flex: 1 1 auto;
