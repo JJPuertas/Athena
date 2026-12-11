@@ -21,7 +21,7 @@ type Props = {
 
 /** The strip shows while the pane does anything with dictation, or has something to say about it. */
 export function dictationStripShown(pane: PaneDictation | undefined): pane is PaneDictation {
-  return Boolean(pane && (pane.status !== "muted" || pane.error || pane.voiceReady));
+  return Boolean(pane && (pane.status !== "muted" || pane.sending || pane.error || pane.voiceReady));
 }
 
 // The chat view's strip, above the composer: the chat view has no tray, so this is where the pane says what

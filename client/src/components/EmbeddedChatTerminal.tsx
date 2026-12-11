@@ -89,6 +89,9 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   // Dictation in the chat view: the pane's text moves into the composer, and the strip says what it is doing.
   const paneDictation = useDictationPane(session.id);
   const { mute, setDraft, hideTray, clear } = useDictationActions();
+  // A Send requested in the terminal view owns the entire draft, including finals still to come.
+  // If that delivery fails, the whole draft can then move into this composer for review.
+  const terminalDelivery = Boolean(paneDictation?.sendAfterFinish || paneDictation?.pendingSend || paneDictation?.sending);
   const dictating = isListening(paneDictation) || paneDictation?.status === "finishing";
   const paneDictationRef = useRef(paneDictation);
   // The pane state whose text already moved into the composer, so a state is never moved twice.
@@ -198,7 +201,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
     const pane = paneDictation;
     if (!pane || movedDictationRef.current === pane) return;
     // The tray is sending it (sent from the terminal view), or a guarded submit is out: it waits.
-    if (pane.sending || pane.pendingSend || chatDeliveries.get(session.id)?.writing) return;
+    if (terminalDelivery || chatDeliveries.get(session.id)?.writing) return;
     movedDictationRef.current = pane;
     if (pane.draft !== "") {
       const heard = pane.draft;
@@ -481,7 +484,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
   // the text sent and recorded, or kept in the composer with the reason shown.
   async function submitPrompt(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (session.status !== "running" || chatDeliveries.has(session.id)) return;
+    if (session.status !== "running" || terminalDelivery || chatDeliveries.has(session.id)) return;
     const waitsForDictation = dictatedChatDrafts.has(session.id) || dictating;
     if (!waitsForDictation && !prompt.trim()) return;
     const delivery: ChatDelivery = { writing: false, complete: completeSend };
@@ -660,7 +663,7 @@ function EmbeddedChatTerminalView({ session, onOpenTerminal }: Props) {
           disabled={session.status !== "running" || sending}
           rows={1}
         />
-        <button type="submit" disabled={session.status !== "running" || sending || (prompt.trim().length === 0 && !dictating)} title="Send message" aria-label="Send message">
+        <button type="submit" disabled={session.status !== "running" || terminalDelivery || sending || (prompt.trim().length === 0 && !dictating)} title="Send message" aria-label="Send message">
           <Send size={14} />
         </button>
         <small className="chatComposerHint">Enter to send · Shift+Enter for a new line</small>

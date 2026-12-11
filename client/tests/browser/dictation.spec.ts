@@ -1583,3 +1583,28 @@ test("settings follow a download that finishes while the section is open", async
   await expect(row).toContainText("Installed · 3.9 GB", { timeout: 2000 });
   await expect(row.getByRole("button", { name: "Remove" })).toBeVisible();
 });
+
+for (const held of [false, true]) {
+  test("a terminal send waiting for the last words reaches chat intact " + (held ? "when held" : "when sent"), async ({ page }) => {
+    await openAgents(page, ["Claude Code"]);
+    const title = "Claude Builder";
+    const id = await paneIdOf(page, title);
+    const session = await startDictation(page, title);
+    await emit(page, ready);
+    await emit(page, final(session, "Before"));
+    if (held) await setVoice(page, { failSubmit: "Please check this pane." });
+    await draftOf(page, title).press("Enter");
+    await expect.poll(async () => (await voice(page)).finished).toContain(session);
+    await page.getByRole("button", { name: "Chat view", exact: true }).click();
+    const composer = composerOf(page, title);
+    await expect(composer).toBeVisible();
+    await expect.soft(chatSendOf(page, title)).toBeDisabled({ timeout: 800 });
+    await emit(page, final(session, "after"));
+    await emit(page, finished(session));
+    const expected = "Before after";
+    await expect.poll(async () => (await voice(page)).submitted, { timeout: 2000 }).toEqual([{ id, text: expected }]);
+    await expect(composer).toHaveValue(held ? expected : "");
+    if (held) await expect(stripOf(page, title).getByRole("alert")).toHaveText("Please check this pane.");
+    expect(await writtenTo(page, id)).not.toContain("Before");
+  });
+}
