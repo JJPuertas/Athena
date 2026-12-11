@@ -8,7 +8,7 @@ export type DictationSubmitPlan =
   | { ok: true; writes: TerminalInputWrite[] }
   | { ok: false; reason: "asking" | "not-running" | "empty" };
 
-export type DictationWritesResult = "sent" | "held-before-paste" | "held-before-enter";
+export type DictationWritesResult = "sent" | "held-before-paste" | "held-before-enter" | "failed";
 
 export function planDictationSubmit(input: {
   kind: EmbeddedTerminalKind;
@@ -30,12 +30,18 @@ export function planDictationSubmit(input: {
  */
 export async function runDictationWrites(
   writes: TerminalInputWrite[],
-  deps: { asking(): boolean; write(data: string): void; delay(ms: number): Promise<void> },
+  deps: { asking(): boolean; write(data: string): void | Promise<void>; delay(ms: number): Promise<void> },
 ): Promise<DictationWritesResult> {
   for (let index = 0; index < writes.length; index += 1) {
     if (deps.asking()) return index === 0 ? "held-before-paste" : "held-before-enter";
     const write = writes[index];
-    deps.write(write.data);
+    // The wait before the next write starts only once this one has really been written, and a write that fails
+    // (the pane is gone, the pty refused it) stops the rest: an Enter must never follow a paste that did not land.
+    try {
+      await deps.write(write.data);
+    } catch {
+      return "failed";
+    }
     if (write.delayAfterMs) await deps.delay(write.delayAfterMs);
   }
   return "sent";
@@ -43,7 +49,7 @@ export async function runDictationWrites(
 
 /** The text shown to the user for a refusal. Never includes what was dictated. */
 export function dictationSubmitError(
-  reason: "asking" | "not-running" | "empty" | "held-before-paste" | "held-before-enter",
+  reason: "asking" | "not-running" | "empty" | "held-before-paste" | "held-before-enter" | "failed",
   title: string,
 ): string {
   switch (reason) {
@@ -53,6 +59,7 @@ export function dictationSubmitError(
     case "held-before-enter":
       return `${title} started asking something before the text was sent. The text may already be in its input box; check it before answering.`;
     case "not-running":
+    case "failed":
       return `${title} is not running.`;
     case "empty":
       return "Nothing to send.";

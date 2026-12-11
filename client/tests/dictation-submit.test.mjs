@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { TerminalAttentionTracker, TERMINAL_ATTENTION_TIMINGS } from "../dist-electron/terminal-attention.js";
 import { planDictationSubmit, runDictationWrites, dictationSubmitError } from "../dist-electron/dictation-submit.js";
 import { terminalInputWritesForKind } from "../dist-electron/input-sequencing.js";
-import { isRedactedIpcChannel } from "../dist-electron/ipc-redaction.js";
+import { isRedactedIpcChannel, summarizeIpcArgs } from "../dist-electron/ipc-redaction.js";
 
 const noDelay = async () => {};
 
@@ -84,10 +85,93 @@ test("error messages never carry the dictated text", () => {
   );
   assert.equal(dictationSubmitError("not-running", "Codex"), "Codex is not running.");
   assert.equal(dictationSubmitError("empty", "Codex"), "Nothing to send.");
+  assert.equal(dictationSubmitError("held-before-paste", "Codex"), dictationSubmitError("asking", "Codex"));
 });
 
 test("submitDictation text never reaches the breadcrumb file", () => {
   assert.equal(isRedactedIpcChannel("embeddedTerminal:submitDictation"), true);
   assert.equal(isRedactedIpcChannel("embeddedTerminal:write"), true);
   assert.equal(isRedactedIpcChannel("voice:status"), false);
+});
+
+test("the breadcrumb summary of a dictation call holds its size and not its words", () => {
+  const dictated = "my secret dictated words";
+  const summary = JSON.stringify(summarizeIpcArgs(["term-1", dictated], isRedactedIpcChannel("embeddedTerminal:submitDictation")));
+  assert.ok(!summary.includes("secret") && !summary.includes("dictated"));
+  assert.ok(summary.includes(String(dictated.length)));
+});
+
+test("the paste's own input note does not hide a prompt that appears during the delay", async () => {
+  let now = 0;
+  const timers = new Map();
+  let handle = 0;
+  const tracker = new TerminalAttentionTracker(undefined, {
+    now: () => now,
+    setTimer: (callback, ms) => {
+      timers.set(++handle, { callback, dueAt: now + ms });
+      return handle;
+    },
+    clearTimer: (h) => timers.delete(h),
+  });
+  const advance = (ms) => {
+    const target = now + ms;
+    for (;;) {
+      let next = null;
+      for (const [h, t] of timers) if (t.dueAt <= target && (!next || t.dueAt < next[1].dueAt)) next = [h, t];
+      if (!next) break;
+      timers.delete(next[0]);
+      now = next[1].dueAt;
+      next[1].callback();
+    }
+    now = target;
+  };
+  tracker.register("t", { agent: true });
+  const written = [];
+  const result = await runDictationWrites([{ data: "PASTE", delayAfterMs: 4500 }, { data: "\r" }], {
+    asking: () => tracker.awaitsUser("t") !== null,
+    write: (d) => {
+      tracker.noteInput("t", d);
+      written.push(d);
+    },
+    delay: async () => {
+      tracker.observe("t", "\x1b[5;2HDo you trust the contents of this project?\x1b[7;2H> Yes, I trust this folder\x1b[8;2H  No, exit");
+      advance(TERMINAL_ATTENTION_TIMINGS.scanThrottleMs + 10);
+    },
+  });
+  assert.equal(result, "held-before-enter");
+  assert.deepEqual(written, ["PASTE"]);
+});
+
+test("the Enter's delay starts only after the paste write has resolved", async () => {
+  const events = [];
+  const result = await runDictationWrites([{ data: "PASTE", delayAfterMs: 9 }, { data: "\r" }], {
+    asking: () => false,
+    write: async (d) => {
+      events.push(`start ${d === "\r" ? "enter" : "paste"}`);
+      await new Promise((resolve) => setImmediate(resolve));
+      events.push(`done ${d === "\r" ? "enter" : "paste"}`);
+    },
+    delay: async () => {
+      events.push("delay");
+    },
+  });
+  assert.equal(result, "sent");
+  assert.deepEqual(events, ["start paste", "done paste", "delay", "start enter", "done enter"]);
+});
+
+test("a failed paste sends no Enter", async () => {
+  const written = [];
+  for (const fail of [(d) => Promise.reject(new Error(`boom ${d}`)), (d) => { throw new Error(`boom ${d}`); }]) {
+    written.length = 0;
+    const result = await runDictationWrites([{ data: "PASTE", delayAfterMs: 5 }, { data: "\r" }], {
+      asking: () => false,
+      write: (d) => {
+        written.push(d);
+        return fail(d);
+      },
+      delay: noDelay,
+    });
+    assert.equal(result, "failed");
+    assert.deepEqual(written, ["PASTE"]);
+  }
 });

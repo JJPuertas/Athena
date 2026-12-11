@@ -1035,11 +1035,16 @@ function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 
 export async function writeEmbeddedTerminal(id: string, data: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminal(id);
+  notePaneInput(entry, id, data);
+  await ptyHost.write(id, data);
+  return { ...entry.session };
+}
+
+// What every input written to a pane records, typed or dictated.
+function notePaneInput(entry: ManagedTerminal, id: string, data: string): void {
   recordTerminalInputActivity(id);
   terminalAttention.noteInput(id, data);
   noteGeminiSubmit(entry, data);
-  await ptyHost.write(id, data);
-  return { ...entry.session };
 }
 
 // Sends dictated text to an agent pane as its own prompt. It goes straight to the pty: no agent message, no control
@@ -1056,23 +1061,16 @@ export async function submitDictation(id: string, text: string): Promise<void> {
     platform: process.platform,
   });
   if (!plan.ok) throw new Error(dictationSubmitError(plan.reason, title));
-  const sent: Promise<unknown>[] = [];
-  let writeFailed = false;
   const outcome = await runDictationWrites(plan.writes, {
     asking: () => terminalAttention.awaitsUser(id) !== null,
-    write: (data) => {
-      recordTerminalInputActivity(id);
-      terminalAttention.noteInput(id, data);
-      noteGeminiSubmit(entry, data);
-      sent.push(ptyHost.write(id, data).catch(() => {
-        writeFailed = true;
-      }));
+    write: async (data) => {
+      // A pane that exited or was replaced during the delay gets nothing, and leaves no state behind.
+      if (terminals.get(id) !== entry || entry.session.status !== "running") throw new Error("gone");
+      notePaneInput(entry, id, data);
+      await ptyHost.write(id, data);
     },
     delay,
   });
-  await Promise.all(sent);
-  // The pty's own error is dropped on purpose: it could echo what was written.
-  if (writeFailed) throw new Error(dictationSubmitError("not-running", title));
   if (outcome !== "sent") throw new Error(dictationSubmitError(outcome, title));
 }
 
