@@ -83,6 +83,11 @@ class DictationSession:
         self._closed: list[str] = []  # texts of the closed provisional chunks
         self._shown = ""  # provisional text the client is showing
 
+    @property
+    def pending_seconds(self) -> float:
+        """Seconds of audio held that no final window has taken yet, absorbed or not."""
+        return (len(self._pending) + sum(len(block) for block in self._incoming)) / SAMPLE_RATE
+
     def add_audio(self, pcm16: bytes) -> None:
         samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
         if len(samples):

@@ -371,3 +371,19 @@ def test_speech_after_a_long_silence_gets_its_absolute_window(provisional):
     events = run(session, np.concatenate([silence(300), speech_audio(0, 5)]))
     assert session.final_windows == [(300 * SR, 305 * SR)]
     assert finals(events) == ["s0 s1 s2 s3 s4"]
+
+
+def test_pending_seconds_counts_the_audio_not_yet_in_a_final_window():
+    session = DictationSession(FakeEngine())
+    assert session.pending_seconds == 0
+    pcm = to_pcm(speech_audio(0, 5))
+    session.add_audio(pcm)
+    assert session.pending_seconds == 5  # not absorbed yet
+    session.step()
+    assert session.pending_seconds == 5  # absorbed, still no final window
+    session.add_audio(to_pcm(speech_audio(5, 29)))
+    session.step()
+    assert len(session.final_windows) == 1
+    assert session.pending_seconds == 29 - session.final_windows[0][1] / SR
+    session.finish()
+    assert session.pending_seconds == 0
