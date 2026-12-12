@@ -39,7 +39,8 @@ def main() -> int:
                 ROOT,
             )
     if not args.python_only:
-        failures += run_step("Client regression tests", ["npm", "run", "test:regression"], CLIENT_DIR)
+        npm = "npm.cmd" if sys.platform == "win32" else "npm"
+        failures += run_step("Client regression tests", [npm, "run", "test:regression"], CLIENT_DIR)
     return 1 if failures else 0
 
 
