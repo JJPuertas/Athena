@@ -1,3 +1,4 @@
+import type { PaneHeader } from "../electron/terminal-titles";
 import type { OrchestratorAction, OrchestratorSnapshot } from "../electron/orchestrator-view-types";
 import type { BackendStatus, ElectronControlStatus } from "./api";
 import type { TerminalAttentionEvent } from "./workspace-attention";
@@ -11,6 +12,10 @@ export type WorkspacePath = {
 };
 
 export type EmbeddedTerminalSession = {
+  // Live presentation only. A restored pane starts idle unless launched with a new task.
+  working?: boolean;
+  orchestratorWorker?: boolean;
+  header?: PaneHeader;
   id: string;
   title: string;
   kind: EmbeddedTerminalKind;

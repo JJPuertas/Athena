@@ -50,3 +50,30 @@ export function clearTerminalActivity(terminalId: string): void {
 export function resetTerminalActivityForTests(): void {
   activity.clear();
 }
+
+/** Recognize a submitted task without retaining any prompt text. A bracketed paste
+ * can span PTY writes and contain line breaks before the actual submit key. */
+export class PromptSubmission {
+  private size = 0;
+  private pasting = false;
+  private answering = false;
+
+  accept(data: string, answering: boolean): boolean {
+    let submitted = false;
+    this.answering ||= answering;
+    for (const [part] of data.matchAll(/\x1b\[[0-?]*[ -/]*[@-~]|[^\x00-\x1f\x7f]+|[\x00-\x1f\x7f]/g)) {
+      if (part === "\x1b[200~") this.pasting = true;
+      else if (part === "\x1b[201~") this.pasting = false;
+      else if (!this.pasting && (part === "\r" || part === "\x1b[13u")) {
+        submitted ||= this.size > 0 && !this.answering;
+        this.size = 0;
+        this.answering = false;
+      } else if (part === "\x03" || part === "\x15") {
+        this.size = 0;
+        this.answering = false;
+      } else if (part === "\x7f" || part === "\b") this.size = Math.max(0, this.size - 1);
+      else if (part[0] >= " " && (this.size || part.trim())) this.size += part.length;
+    }
+    return submitted;
+  }
+}

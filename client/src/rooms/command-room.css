@@ -219,6 +219,8 @@
 /* ── PANE CHROME ──────────────────────────────────────────────────────────── */
 .terminalChrome {
   flex: 0 0 auto;
+  container: paneChrome / inline-size;
+  position: relative;
   height: 38px;
   padding: 0 5px 0 9px;
   display: flex;
@@ -276,16 +278,17 @@
   height: 7px;
   flex: 0 0 auto;
   border-radius: var(--radius-pill);
-  background: var(--text-faint);
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 16%, transparent);
 }
-.paneStatusDot.running {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px var(--ok-soft);
-}
-.paneStatusDot.exited { background: var(--warn); }
-.paneStatusDot.failed { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+/* Keep the signal colors recognizable even in monochrome themes. */
+.paneStatusDot.available { color: #22c55e; }
+.paneStatusDot.waiting { color: #facc15; }
+.paneStatusDot.working { color: #ef4444; }
+.paneStatusDot.disconnected { color: #94a3b8; box-shadow: none; }
 .paneMeta {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
   min-width: 0;
   overflow: hidden;
   color: var(--text-muted);
@@ -367,7 +370,14 @@
   cursor: progress;
   transition: background-color var(--dur-1) ease, opacity var(--dur-2) ease 150ms;
 }
-@container commandRoom (max-width: 620px) {
+@container paneChrome (max-width: 470px) {
+  .paneMeta { font-size: var(--fs-2xs); }
+}
+@container paneChrome (305px < width <= 430px) {
+  .paneTitle:has(~ .paneTime), .paneStatusDot:has(~ .paneTime), .paneInstanceBadge:has(~ .paneTime) { margin-bottom: 12px; }
+  .paneTime { position: absolute; left: 36px; bottom: 4px; line-height: 1; }
+}
+@container paneChrome (max-width: 305px) {
   .paneMeta { display: none; }
 }
 

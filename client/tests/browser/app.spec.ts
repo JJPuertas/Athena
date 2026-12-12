@@ -143,6 +143,85 @@ test("an agent closing a workspace over the API: the active one leads to the pro
   await expect(row(page, "client-portal")).toHaveCount(1);
 });
 
+test("pane headings show the first task and the last finished turn without changing terminal controls", async ({ page }) => {
+  await launchPanes(page, ["Codex"]);
+  const id = await paneId(page, "Codex Builder");
+  const chrome = page.locator(".terminalChrome");
+  const title = chrome.locator(".paneTitle");
+  const meta = chrome.locator(".paneMeta");
+  const controls = await chrome.locator("button").count();
+  const update = (header: object) => page.evaluate(({ id, header }) => {
+    (window as any).appTest.emitSession(id, { header, providerSessionId: "native-id", sessionLabel: "native-id" });
+  }, { id, header });
+  await expect(meta).toHaveText("New");
+  const task = "Actualizar la barra de ATHENA";
+  await update({ title: task });
+  await expect(title).toHaveText(task);
+  await expect(meta).toHaveText("New");
+  const time = await page.evaluate(() => new Date(2026, 11, 5, 9, 7).getTime());
+  await update({ title: task, completedAt: time });
+  await expect(meta).toHaveText("09:07 · 05/12/2026");
+  await update({ title: task, completedAt: time + 60_000 });
+  await expect(meta).toHaveText("09:08 · 05/12/2026");
+  await expect(title).toHaveAttribute("title", task);
+  await expect(chrome.locator("button")).toHaveCount(controls);
+  await expect(chrome.getByRole("button", { name: "Rename " + task })).toBeVisible();
+  await expect(chrome.locator(".paneStatusDot")).toBeVisible();
+  await expect(chrome.getByText("native-id")).toHaveCount(0);
+  await expect(meta).toBeVisible();
+  for (const width of [650, 380]) {
+    await chrome.evaluate((el, width) => { el.style.width = width + "px"; }, width);
+    await expect(meta).toBeVisible();
+    expect(await meta.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(await chrome.evaluate(el => el.querySelector(".paneActions")!.getBoundingClientRect().right <= el.getBoundingClientRect().right)).toBe(true);
+  }
+  await chrome.getByRole("button", { name: "Rename " + task }).click();
+  const field = page.getByRole("dialog").getByRole("textbox");
+  await expect(field).toHaveValue(task);
+  await field.fill("Proyecto privado");
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(title).toHaveText("Proyecto privado");
+  await expect(meta).toHaveText("09:08 · 05/12/2026");
+});
+
+test("the existing status light changes on work, coordinator toggles, worker turns and disconnect", async ({ page }) => {
+  await launchPanes(page, ["Codex"]);
+  const id = await paneId(page, "Codex Builder");
+  const dot = page.locator(".terminalChrome .paneStatusDot");
+  const change = (patch: object) => page.evaluate(({ id, patch }) => (window as any).appTest.emitSession(id, patch), { id, patch });
+  const check = async (label: string, rgb: string) => {
+    await expect(dot).toHaveCount(1);
+    await expect(dot).toHaveAccessibleName(label);
+    await expect(dot).toHaveAttribute("title", label);
+    await expect(dot).toHaveCSS("background-color", rgb);
+    await expect(dot).toHaveCSS("width", "7px");
+    await expect(dot).toHaveCSS("height", "7px");
+  };
+  const green = () => check("Available", "rgb(34, 197, 94)");
+  const yellow = () => check("Waiting for a task", "rgb(250, 204, 21)");
+  const red = () => check("Working", "rgb(239, 68, 68)");
+  await green();
+  await change({ working: true });
+  await red();
+  await orchestratorSwitch(page, "Codex Builder").click();
+  await expect(orchestratorSwitch(page, "Codex Builder")).toHaveAttribute("aria-checked", "true");
+  await red();
+  await change({ working: false });
+  await yellow();
+  await orchestratorSwitch(page, "Codex Builder").click();
+  await green();
+  await change({ orchestratorWorker: true });
+  await yellow();
+  await change({ working: true });
+  await red();
+  await change({ working: false });
+  await yellow();
+  await change({ status: "failed", error: "offline", working: true });
+  await check("Failed: offline", "rgb(148, 163, 184)");
+  await change({ status: "exited", exitCode: 0 });
+  await check("Exited with code 0", "rgb(148, 163, 184)");
+});
+
 // Orchestrator mode, over the simulated main process of the harness (appTest.orchestrator).
 const paneNamed = (page: Page, title: string) => page.locator(`[data-pane-id][aria-label="${title} terminal pane"]`);
 const orchestratorSwitch = (page: Page, title: string) => paneNamed(page, title).getByRole("switch");

@@ -48,6 +48,7 @@ import {
   hasChatView,
   matchesSessionQuery,
   paneInstanceNumbers,
+  paneIndicator,
   paneStatusLabel,
   providerLabel,
   readDeletedAgentSessions,
@@ -673,6 +674,8 @@ export function CommandRoom({
       {activeView === "terminals" ? (
         <div className={stageClassName}>
           {visibleSessions.map((session) => {
+            const paneTitle = session.header?.title ?? session.title;
+            const meta = terminalPaneMeta(session);
             const displayed = !activeMaximizedPaneId || activeMaximizedPaneId === session.id;
             const collapsed = collapsedPaneIds.has(session.id);
             const maximized = activeMaximizedPaneId === session.id;
@@ -707,7 +710,7 @@ export function CommandRoom({
                   orchestrator ? "orchestratorPane" : "",
                 ].filter(Boolean).join(" ")}
                 aria-hidden={!displayed}
-                aria-label={`${session.title} terminal pane`}
+                aria-label={`${paneTitle} terminal pane`}
                 onPointerDownCapture={() => setActiveTerminalPaneForWorkspace(workspaceOrderKey, session.id)}
                 style={paneStyle}
               >
@@ -719,13 +722,13 @@ export function CommandRoom({
                   }}
                 >
                   <AgentGlyph kind={session.kind} size="small" />
-                  <strong className="paneTitle" title={session.title}>{session.title}</strong>
+                  <strong className="paneTitle" title={paneTitle}>{paneTitle}</strong>
                   {orchestrator && <OrchestratorMark />}
                   {instance && instance.total > 1 && (
                     <span className="paneInstanceBadge" title={`${session.kind}#${instance.number}`}>#{instance.number}</span>
                   )}
-                  <span className={`paneStatusDot ${session.status}`} role="img" aria-label={statusLabel} title={statusLabel} />
-                  <em className="paneMeta">{terminalPaneMeta(session)}</em>
+                  <span className={`paneStatusDot ${paneIndicator(session)}`} role="img" aria-label={statusLabel} title={statusLabel} />
+                  <em className={session.header?.completedAt ? "paneMeta paneTime" : "paneMeta"} title={meta}>{meta}</em>
                   <div className="paneActions">
                     {/* <button>s, like their neighbours: the title bar's drag and double-click skip buttons. The mic
                         goes wherever the Orchestrator switch can, just left of it. */}
@@ -750,7 +753,7 @@ export function CommandRoom({
                         onClick={() => void toggleOrchestrator(session)}
                         title="Modo Orquestador"
                         aria-description={orchestrator ? "Turning off stops tracking. Pause dispatch on the board to keep collecting replies." : orchestratorPermissions}
-                        aria-label={`Modo Orquestador (${session.title})`}
+                        aria-label={`Modo Orquestador (${paneTitle})`}
                       >
                         <span className="orchestratorSwitchTrack" aria-hidden="true">
                           <span className="orchestratorSwitchThumb" />
@@ -762,7 +765,7 @@ export function CommandRoom({
                       className="iconButton"
                       onClick={() => onRenameEmbeddedSession(session)}
                       title="Rename"
-                      aria-label={`Rename ${session.title}`}
+                      aria-label={`Rename ${paneTitle}`}
                     >
                       <Pencil size={13} />
                     </button>
@@ -771,7 +774,7 @@ export function CommandRoom({
                       className="iconButton"
                       onClick={() => togglePaneCollapsed(session.id)}
                       title={collapsed ? "Restore" : "Minimize"}
-                      aria-label={collapsed ? `Restore ${session.title}` : `Minimize ${session.title}`}
+                      aria-label={collapsed ? `Restore ${paneTitle}` : `Minimize ${paneTitle}`}
                     >
                       {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
                     </button>
@@ -780,7 +783,7 @@ export function CommandRoom({
                       className="iconButton"
                       onClick={() => togglePaneMaximized(session.id)}
                       title={maximized ? "Restore size" : "Maximize (or double-click the title bar)"}
-                      aria-label={maximized ? `Restore ${session.title}` : `Maximize ${session.title}`}
+                      aria-label={maximized ? `Restore ${paneTitle}` : `Maximize ${paneTitle}`}
                     >
                       {maximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
                     </button>
@@ -791,7 +794,7 @@ export function CommandRoom({
                       title={armed
                         ? "Click again to close the pane and stop its process"
                         : session.status === "running" ? "Close (stops the process)" : "Close"}
-                      aria-label={armed ? `Confirm closing ${session.title}` : `Close ${session.title}`}
+                      aria-label={armed ? `Confirm closing ${paneTitle}` : `Close ${paneTitle}`}
                     >
                       <X size={13} />
                       {armed && <span>Close?</span>}
@@ -822,7 +825,7 @@ export function CommandRoom({
                   <div
                     className="terminalPaneResizeHandle"
                     role="separator"
-                    aria-label={`Resize ${session.title}`}
+                    aria-label={`Resize ${paneTitle}`}
                     aria-orientation="horizontal"
                     onPointerDown={(event) => startPaneResize(event, session.id)}
                   />

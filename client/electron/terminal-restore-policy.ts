@@ -5,9 +5,11 @@ import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import { isOrchestratorId } from "./orchestrator.js";
 import { matchesLaunchAttempt, validBinding, type WorkerBinding } from "./orchestrator-workers.js";
 import { isAgentEffort, isOrchestratorRepliesPath, type AgentEffort } from "./terminal-launch.js";
+import type { PaneHeader } from "./terminal-titles.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
 export type RestorableTerminal = {
+  header?: PaneHeader;
   id: string;
   workspace: string;
   kind: EmbeddedTerminalKind;
@@ -53,10 +55,16 @@ export function restorableTerminalFromJson(value: unknown): RestorableTerminal |
     && (item.providerSessionId == null || typeof item.providerSessionId === "string")
     && (item.resumeSessionId == null || typeof item.resumeSessionId === "string");
   if (!valid) return null;
-  if (!Object.hasOwn(item, "orchestrator") && !Object.hasOwn(item, "launchSettings")) return item as RestorableTerminal;
-  const { orchestrator, launchSettings, ...entry } = item as RestorableTerminal;
+  if (!Object.hasOwn(item, "header") && !Object.hasOwn(item, "orchestrator") && !Object.hasOwn(item, "launchSettings")) return item as RestorableTerminal;
+  const { header, orchestrator, launchSettings, ...entry } = item as RestorableTerminal;
+  // A malformed caption must never prevent an otherwise valid pane from reopening.
+  const validHeader = header && typeof header === "object" && !Array.isArray(header)
+    && (header.title === undefined || typeof header.title === "string")
+    && (header.renamed === undefined || typeof header.renamed === "boolean")
+    && (header.completedAt === undefined || (typeof header.completedAt === "number" && header.completedAt > 0 && Number.isFinite(new Date(header.completedAt).getTime())));
   return {
     ...entry,
+    ...(validHeader ? { header } : {}),
     ...(isOrchestratorRestoreState(orchestrator) ? { orchestrator: { id: orchestrator.id, enabled: orchestrator.enabled } } : {}),
     ...(isLaunchSettings(launchSettings) ? {
       launchSettings: {

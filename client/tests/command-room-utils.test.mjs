@@ -7,6 +7,7 @@ import {
   matchesSessionQuery,
   paneInstanceNumbers,
   paneStatusLabel,
+  paneIndicator,
   providerLabel,
   terminalGridTitles,
   workspaceFolderName,
@@ -112,7 +113,10 @@ test("panes are numbered per kind and workspace, oldest first", () => {
 });
 
 test("pane status labels explain how a pane ended", () => {
-  assert.equal(paneStatusLabel(pane()), "Running");
+  assert.equal(paneStatusLabel(pane({ kind: "shell" })), "Running");
+  assert.equal(paneStatusLabel(pane()), "Available");
+  assert.equal(paneStatusLabel(pane({ orchestrator: true })), "Waiting for a task");
+  assert.equal(paneStatusLabel(pane({ working: true })), "Working");
   assert.equal(paneStatusLabel(pane({ status: "exited", exitCode: 0 })), "Exited with code 0");
   assert.equal(paneStatusLabel(pane({ status: "exited", exitCode: null })), "Exited");
   assert.equal(paneStatusLabel(pane({ status: "failed", error: "spawn ENOENT" })), "Failed: spawn ENOENT");
@@ -122,4 +126,18 @@ test("workspace folder names come from the last path segment", () => {
   assert.equal(workspaceFolderName("C:\\Users\\me\\athena\\"), "athena");
   assert.equal(workspaceFolderName("/home/me/projects/site"), "site");
   assert.equal(workspaceFolderName("/"), "/");
+});
+
+test("the dot reflects a turn rather than process uptime, with offline and busy taking precedence", () => {
+  for (const kind of ["codex", "claude", "gemini", "grok", "opencode", "hermes"]) {
+    for (const role of [{}, { orchestrator: true }, { orchestratorWorker: true }, { orchestrator: true, orchestratorWorker: true }]) {
+      const session = pane({ kind, ...role });
+      const idle = role.orchestrator || role.orchestratorWorker ? "waiting" : "available";
+      assert.equal(paneIndicator(session), idle);
+      assert.equal(paneIndicator({ ...session, working: true }), "working");
+      assert.equal(paneIndicator({ ...session, working: false }), idle);
+      assert.equal(paneIndicator({ ...session, working: true, status: "failed" }), "disconnected");
+      assert.equal(paneIndicator({ ...session, working: true, status: "exited" }), "disconnected");
+    }
+  }
 });

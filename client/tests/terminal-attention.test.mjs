@@ -144,12 +144,12 @@ function fakeClock() {
   };
 }
 
-function trackerFor({ agent = true, armed = false } = {}) {
+function trackerFor({ agent = true, armed = false, onSettledTurn } = {}) {
   const clock = fakeClock();
   const reports = [];
   const tracker = new TerminalAttentionTracker(
     (event) => reports.push({ ...event, at: clock.now() }),
-    { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer },
+    { onSettledTurn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer },
   );
   tracker.register("t", { agent, armed });
   return { clock, reports, tracker };
@@ -390,4 +390,20 @@ test("a finished turn, a notification or an unknown terminal await nobody", () =
   tracker.observe("t", "\x1b]9;Claude needs your permission\x07");
   assert.equal(tracker.awaitsUser("t"), null, "a notification names no prompt on screen");
   assert.equal(tracker.awaitsUser("missing"), null);
+});
+
+test("a bell and a settled task update the dot while producing a single alert", () => {
+  const turns = [];
+  const { clock, reports, tracker } = trackerFor({ armed: true, onSettledTurn: id => turns.push(id) });
+  work(clock, tracker, 3_000);
+  tracker.observe("t", "\x07");
+  assert.deepEqual(turns, []);
+  clock.advance(turnSettleMs + 500);
+  assert.deepEqual(turns, ["t"]);
+  assert.deepEqual(reports.map(item => item.reason), ["bell"]);
+  tracker.noteInput("t", "next\r");
+  work(clock, tracker, 3_000);
+  tracker.observe("t", CLAUDE_PROMPT);
+  clock.advance(promptConfirmMs + turnSettleMs + 500);
+  assert.deepEqual(turns, ["t"]);
 });
