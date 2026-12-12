@@ -13,6 +13,12 @@ import backend.agent_sessions as agent_sessions
 from backend.agent_sessions import format_agent_sessions_summary, list_native_agent_sessions, read_agent_session_transcript
 
 
+def test_resume_argument_preserves_shell_metacharacters() -> None:
+    value = r'shared folder\$draft`"end"'
+    expected = r'"shared folder\`$draft```"end`""' if os.name == "nt" else r'"shared folder\\\$draft\`\"end\""'
+    assert agent_sessions._quote_shell_arg(value) == expected
+
+
 def test_lists_codex_sessions_for_workspace(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workspace = tmp_path / "project"
@@ -456,7 +462,9 @@ def test_recent_jsonl_selection_avoids_rglob_and_keeps_newest(tmp_path: Path, mo
     for index in range(5):
         file_path = root / f"session-{index}.jsonl"
         file_path.write_text("{}", encoding="utf-8")
-        os.utime(file_path, ns=(index + 1, index + 1))
+        # NTFS rounds sub-100 ns differences to the same timestamp.
+        stamp = 1_700_000_000 + index
+        os.utime(file_path, (stamp, stamp))
         if index >= 3:
             expected.append(file_path)
 

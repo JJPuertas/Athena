@@ -1,9 +1,9 @@
-"""Athena must never create state inside a user's project directory.
+"""Backend routes must leave project directories untouched.
 
 Recall caches, session handoffs, immersive context bundles, and legacy run
 artifacts used to write `<project>/.context-workspace/`. Those features were
 removed; these checks keep any backend route from reintroducing project-local
-state. (App-level state under `~/.context-workspace/` is unrelated and fine.)
+state. The desktop client's opt-in Orchestrator mailbox is separate.
 """
 
 from __future__ import annotations

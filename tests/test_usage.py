@@ -171,7 +171,8 @@ def test_claude_identity_reports_expired_and_missing_logins(tmp_path: Path) -> N
     write_claude_home(tmp_path / "old", account_uuid="acct-a", email="a@example.com", expires_at_ms=int((time.time() - 60) * 1000))
     (tmp_path / "gone").mkdir()
     (tmp_path / "gone" / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-g"}}), encoding="utf-8")
-    adapter = ClaudeUsageAdapter(home_dir=tmp_path, env={"CONTEXT_WORKSPACE_USAGE_CLAUDE_HOMES": f"{tmp_path / 'old'}:{tmp_path / 'gone'}"})
+    homes_path = os.pathsep.join(str(tmp_path / name) for name in ("old", "gone"))
+    adapter = ClaudeUsageAdapter(home_dir=tmp_path, env={"CONTEXT_WORKSPACE_USAGE_CLAUDE_HOMES": homes_path})
 
     homes = {home.label: home for home in adapter.discover_homes()}
 
@@ -909,6 +910,32 @@ def test_probe_result_is_discarded_when_the_account_changes_mid_probe() -> None:
     record = only(service.snapshot(schedule=False))
     assert record["account"]["email"] == "acct-b@example.com"
     assert all(window["used_percent"] != 55.0 for window in record["windows"])
+
+
+def test_login_change_does_not_start_a_second_probe_for_the_same_home() -> None:
+    adapter, clock = FakeAdapter(), FakeClock()
+    adapter.add("default", "acct-a")
+    adapter.gate = threading.Event()
+    service = make_service(adapter, clock)
+    try:
+        before = only(service.snapshot())
+        adapter.homes["default"] = "acct-b"
+        # Rediscover the new account before the first probe can finish and set its hold.
+        during = only(service.snapshot(schedule=False))
+        assert during["key"] != before["key"]
+        assert during["refreshing"]
+        assert during["windows"] == []
+        service.snapshot()
+        service.refresh(wait_seconds=0)
+    finally:
+        adapter.gate.set()
+    after = only(settle(service))
+    assert after["account"]["email"] == "acct-b@example.com"
+    assert after["windows"] == []
+    assert adapter.probes == ["default"]
+    clock.advance(60)
+    assert only(settle_after_schedule(service))["status"] == "ok"
+    assert adapter.probes == ["default", "default"]
 
 
 def test_a_discarded_probe_holds_the_home_instead_of_reprobing_every_poll() -> None:

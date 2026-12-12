@@ -1,14 +1,12 @@
 # Context Workspace MCP Server
 
-This MCP server exposes Context Workspace as a Hermes tool surface. It talks to
-the existing FastAPI backend over localhost and discovers Electron's dynamic
-backend port from:
+This MCP server connects Hermes to the local ATHENA Fork backend. The installed fork uses the discovery file below. Development builds use the same filename under `~/.context-workspace-dev/`.
 
 ```text
-~/.context-workspace/backend.json
+~/.athena-fork/backend.json
 ```
 
-Set `CONTEXT_WORKSPACE_BACKEND_URL` to override discovery.
+When running a development build, point `CONTEXT_WORKSPACE_BACKEND_STATE` and `CONTEXT_WORKSPACE_ELECTRON_CONTROL_STATE` to its own `backend.json` and `electron-control.json`. Set `CONTEXT_WORKSPACE_BACKEND_URL` to override backend discovery.
 
 When the MCP server runs inside WSL and discovers an Electron backend URL such
 as `http://127.0.0.1:<port>` from the Windows `backend.json`, it automatically
@@ -29,7 +27,7 @@ Visible embedded terminal launches use the Electron control server, discovered
 from:
 
 ```text
-~/.context-workspace/electron-control.json
+~/.athena-fork/electron-control.json
 ```
 
 Set `CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL` to override discovery. The desktop
@@ -42,7 +40,7 @@ mcp_servers:
   context_workspace:
     command: "/home/you/.hermes/hermes-agent/venv/bin/python3"
     args:
-      - "/home/you/projects/context-workspace/mcp_server/server.py"
+      - "/home/you/projects/Athena/mcp_server/server.py"
     timeout: 120
     connect_timeout: 30
 ```
@@ -125,4 +123,4 @@ Athena will close the workspace and stop its live embedded terminals.
 The FastAPI backend has no agent-spawn route; every agent launch goes through
 the Electron control server. If `context_workspace_spawn_agent` reports that
 the Electron control server is unavailable, start or restart the Athena desktop
-app and check `~/.context-workspace/electron-control.json`.
+app and check `~/.athena-fork/electron-control.json`.

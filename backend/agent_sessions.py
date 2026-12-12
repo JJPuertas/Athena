@@ -1789,6 +1789,9 @@ def _clean_session_title(value: str | None) -> str:
 
 
 def _quote_shell_arg(value: str) -> str:
+    if os.name == "nt":
+        # PowerShell uses the backtick as its escape character. Keep path separators literal.
+        return '"' + re.sub(r'[`$"\u201c-\u201f]', lambda match: "`" + match[0], value) + '"'
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`") + '"'
 
 

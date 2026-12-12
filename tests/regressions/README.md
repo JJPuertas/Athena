@@ -1,3 +1,3 @@
 # Backend regression tests
 
-Permanent tests in this directory protect backend resource bounds, cleanup, session-discovery behavior, and the guarantee that Athena never writes state into user project directories. Each fixed production failure must have an executable test here.
+These tests keep backend routes from creating state inside project folders and protect the removal of legacy routes. The optional [Orchestrator mailbox](../../client/ORCHESTRATOR.md) belongs to the desktop client and is created when a coordinator enables it.

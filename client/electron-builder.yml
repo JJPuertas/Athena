@@ -17,6 +17,8 @@ directories:
 files:
   - dist/**
   - dist-electron/**
+  # Older local builds can leave this retired installer in the TypeScript output.
+  - "!dist-electron/agent-skills.js"
   - build/icon-512.png
   - build/icon.png
   - package.json
