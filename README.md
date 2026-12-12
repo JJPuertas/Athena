@@ -81,6 +81,7 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 
 - Launch embedded shell, Hermes, Codex, OpenCode, Claude, Grok, and Gemini panes. Gemini runs Google's Antigravity CLI (`agy`) with the model it is set to use.
 - Launch four-pane grids for parallel work; drag panes to reorder, resize, minimize, or maximize them (double-click a pane's title bar to maximize it).
+- Drag across text in a terminal pane, including Codex, to select part of a line or several lines. On Windows, press **Ctrl+C** or right-click and choose **Copy**, then press **Ctrl+V** to paste. With nothing selected, **Ctrl+C** still sends an interrupt to the program.
 - Closing a running pane asks for a second click, so an agent is never killed by a stray click.
 - Panes always fill the window edge to edge, under the workspace tabs and a slim toolbar.
 - The Sessions tab lists native Codex, OpenCode, Claude Code, Gemini, and Hermes sessions for the active workspace, with search, provider filters, and Resume, Rename, Focus, and Hide actions.

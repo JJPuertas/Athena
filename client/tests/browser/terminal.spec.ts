@@ -362,6 +362,93 @@ test("dragging selects text even in a program that captures the mouse, which sti
   expect((await io(page)).clipboard).toBe("across this sentence");
 });
 
+// Codex paints its own screen and asks for mouse motion even with no buttons down.
+async function openCodexScreen(page: Page, text: string) {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await page.getByRole("button", { name: "New", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Codex/ }).click();
+  const pane = page.locator('[data-pane-id][aria-label="Codex Builder terminal pane"]');
+  await expect(pane.locator(".xterm-rows")).toBeVisible();
+  const id = (await pane.getAttribute("data-pane-id"))!;
+  await emit(page, id, "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[H" + text);
+  return id;
+}
+
+test("Codex keeps a multi-line drag through pointer motion, copy and paste", async ({ page }) => {
+  await openCodexScreen(page, "before alpha bravo   \r\nmiddle row   \r\ncharlie delta after");
+  await expect.poll(() => screenText(page)).toContain("charlie delta");
+  const start = await locate(page, "pha bravo");
+  const end = await locate(page, "charlie del");
+  await page.mouse.move(start.x + 1, start.y + start.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(end.x + end.width - 1, end.y + end.height / 2, { steps: 8 });
+  await page.mouse.up();
+  // A small motion after releasing the button used to turn Ctrl+C into an interrupt.
+  await page.mouse.move(start.x + 20, start.y + start.height / 2, { steps: 3 });
+  await page.keyboard.press("Control+c");
+  const copied = "pha bravo\nmiddle row\ncharlie del";
+  await expect.poll(async () => (await io(page)).clipboard.replace(/\r\n/g, "\n")).toBe(copied);
+  expect((await io(page)).written.join("")).not.toContain("\x03");
+  await setIo(page, { written: [] });
+  await page.keyboard.press("Control+v");
+  await expect.poll(async () => (await io(page)).written.join("")).toBe("\x1b[200~pha bravo\rmiddle row\rcharlie del\x1b[201~");
+});
+
+test("Codex lets the context menu copy a backwards selection", async ({ page }) => {
+  await openCodexScreen(page, "left pick this text right");
+  await expect.poll(() => screenText(page)).toContain("pick this text");
+  const box = await locate(page, "pick this text");
+  const y = box.y + box.height / 2;
+  await page.mouse.move(box.x + box.width - 1, y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 1, y, { steps: 6 });
+  await page.mouse.up();
+  await setIo(page, { menuChoice: "copy" });
+  await page.mouse.click(box.x + 15, y, { button: "right" });
+  await expect.poll(async () => (await io(page)).clipboard).toBe("pick this text");
+  expect((await io(page)).menus.at(-1)).toMatchObject({ hasSelection: true });
+});
+
+test("Codex can select a word and keep it when the same mouse mode is requested again", async ({ page }) => {
+  const id = await openCodexScreen(page, "left middle right");
+  await expect.poll(() => screenText(page)).toContain("left middle right");
+  const box = await locate(page, "middle");
+  await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+  await emit(page, id, "\x1b[?1003h\r\nready");
+  await expect.poll(() => screenText(page)).toContain("ready");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard).toBe("middle");
+});
+
+test("a fast Codex drag can end outside the pane on its first move", async ({ page }) => {
+  await openCodexScreen(page, "prefix rest of line\r\nnext line");
+  await expect.poll(() => screenText(page)).toContain("next line");
+  const start = await locate(page, "rest of line");
+  const next = await locate(page, "next line");
+  const pane = await page.locator(".terminalPane").boundingBox();
+  await page.mouse.move(start.x + 1, start.y + start.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pane!.x - 5, next.y + next.height / 2);
+  await page.mouse.up();
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard.trimEnd()).toBe("rest of line");
+});
+
+test("a drag across a Codex link copies text without following the link", async ({ page }) => {
+  const address = "https://example.com/guide";
+  await openCodexScreen(page, embedded(address, "read the full guide here"));
+  await expect.poll(() => screenText(page)).toContain("the full guide");
+  const start = await locate(page, "the full guide");
+  await page.mouse.move(start.x + 1, start.y + start.height / 2);
+  await expect(page.locator(".embeddedTerminalHost")).toHaveAttribute("title", address);
+  await selectWithMouse(page, "the full guide");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await io(page)).clipboard).toBe("the full guide");
+  expect((await opened(page)).web).toEqual([]);
+  await clickText(page, "the full guide");
+  await expect.poll(async () => (await opened(page)).web).toEqual([address]);
+});
+
 test("text copied from a program that pads its rows comes without the padding", async ({ page }) => {
   const id = await openShell(page);
   // Gemini and Codex paint every row to the pane's edge with spaces.
