@@ -10,7 +10,7 @@
   <a href="https://github.com/luckeyfaraday/Athena">
     <img alt="Upstream Athena" src="https://img.shields.io/badge/upstream-Athena-0f1c16?logo=github" />
   </a>
-  <img alt="ATHENA Fork development" src="https://img.shields.io/badge/fork-develop-d9c48a" />
+  <img alt="ATHENA Fork 1.2.0" src="https://img.shields.io/badge/fork-1.2.0-d9c48a" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-2e5a46" />
   <img alt="Frontend" src="https://img.shields.io/badge/frontend-Electron%20%2B%20React-68c4ff?logo=electron" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi" />
@@ -35,7 +35,7 @@ ATHENA Fork is a local desktop workspace for running AI coding agents side by si
 
 This fork builds on [Athena 0.5.2](https://github.com/luckeyfaraday/Athena/tree/v0.5.2). It has a separate desktop profile and uses manual updates. The fork can run alongside the original app.
 
-## Unreleased changes
+## What's new in 1.2.0
 
 - **Faster scrolling in Codex.** A regular wheel notch sends three scroll steps in Codex panes. Small trackpad movements stay precise. Hold **Ctrl** while scrolling to adjust the font size.
 - **Copy and paste in Codex.** Drag across one or more lines, release the mouse and move the pointer. The selection stays in place. On Windows, use **Ctrl+C** or choose **Copy** from the context menu, then press **Ctrl+V** to paste. With no selection, **Ctrl+C** still interrupts the running command.
