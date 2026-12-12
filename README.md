@@ -10,7 +10,7 @@
   <a href="https://github.com/luckeyfaraday/Athena">
     <img alt="Upstream Athena" src="https://img.shields.io/badge/upstream-Athena-0f1c16?logo=github" />
   </a>
-  <img alt="ATHENA Fork 1.2.0" src="https://img.shields.io/badge/fork-1.2.0-d9c48a" />
+  <img alt="ATHENA Fork 1.3.0" src="https://img.shields.io/badge/fork-1.3.0-d9c48a" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-2e5a46" />
   <img alt="Frontend" src="https://img.shields.io/badge/frontend-Electron%20%2B%20React-68c4ff?logo=electron" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi" />
@@ -35,11 +35,13 @@ ATHENA Fork is a local desktop workspace for running AI coding agents side by si
 
 This fork builds on [Athena 0.5.2](https://github.com/luckeyfaraday/Athena/tree/v0.5.2). It has a separate desktop profile and uses manual updates. The fork can run alongside the original app.
 
-## What's new in 1.2.0
+## What's new in 1.3.0
 
-- **Faster scrolling in Codex.** A regular wheel notch sends three scroll steps in Codex panes. Small trackpad movements stay precise. Hold **Ctrl** while scrolling to adjust the font size.
-- **Copy and paste in Codex.** Drag across one or more lines, release the mouse and move the pointer. The selection stays in place. On Windows, use **Ctrl+C** or choose **Copy** from the context menu, then press **Ctrl+V** to paste. With no selection, **Ctrl+C** still interrupts the running command.
-- **[Orchestrator board](client/ORCHESTRATOR.md).** Follow each worker's current attempt, open questions without answering them, pause dispatch and review evidence before accepting a result. Late stops preserve newer work. An oversized task or reply holds the affected work while independent workers continue.
+- **Agent panels.** See the first task, the last completed turn and the current activity at a glance. Custom names take priority. Gemini keeps the visible reply when you maximize or restore its pane.
+- **Session recovery.** Keep saved panels beyond the previous limit of 40, restore agents when switching projects quickly and preserve the last valid profile if a write fails.
+- **[Orchestrator](client/ORCHESTRATOR.md).** Queue workers when memory is low, keep legacy replies separate and publish tasks atomically on Windows. Recheck stops and replies before sending work and refresh evidence before a handover.
+- **Chat, voice and agent control.** Refresh rewritten conversation histories, handle more Windows project paths, recognize existing voice installations and report which agents launched if a batch fails.
+- **Windows releases.** After the checks pass on the release commit, GitHub Actions verifies the installer and prepares a draft with its SHA-256 checksum.
 
 <p align="center">
   <img src="athenafocusmode.png" alt="Athena Command Room showing live agent panes in focus mode" />
