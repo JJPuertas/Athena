@@ -362,17 +362,89 @@ test("dragging selects text even in a program that captures the mouse, which sti
   expect((await io(page)).clipboard).toBe("across this sentence");
 });
 
-// Codex paints its own screen and asks for mouse motion even with no buttons down.
-async function openCodexScreen(page: Page, text: string) {
-  await page.getByRole("button", { name: "Open client-portal" }).click();
+async function newCodexPane(page: Page) {
   await page.getByRole("button", { name: "New", exact: true }).click();
   await page.getByRole("menuitem", { name: /^Codex/ }).click();
   const pane = page.locator('[data-pane-id][aria-label="Codex Builder terminal pane"]');
   await expect(pane.locator(".xterm-rows")).toBeVisible();
-  const id = (await pane.getAttribute("data-pane-id"))!;
+  return (await pane.getAttribute("data-pane-id"))!;
+}
+
+// Codex paints its own screen and asks for mouse motion even with no buttons down.
+async function openCodexScreen(page: Page, text: string) {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  const id = await newCodexPane(page);
   await emit(page, id, "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[H" + text);
   return id;
 }
+
+// Read the actual SGR mouse reports delivered to the agent, ignoring hover reports.
+const wheelWrites = async (page: Page) =>
+  (await io(page)).written.filter((data) => /\x1b\[<6[45];/.test(data));
+
+test("Codex sends three wheel steps per notch in one write, in either direction", async ({ page }) => {
+  const id = await openCodexScreen(page, "wheel ready");
+  await expect.poll(() => screenText(page)).toContain("wheel ready");
+  await page.locator(".terminalPane .xterm-screen").hover();
+  await page.mouse.wheel(0, -100);
+  await expect.poll(() => wheelWrites(page)).toHaveLength(1);
+  await page.mouse.wheel(0, 100);
+  await expect.poll(() => wheelWrites(page)).toHaveLength(2);
+  const [up, down] = await wheelWrites(page);
+  expect(up).toMatch(/^(\x1b\[<64;\d+;\d+M)\1\1$/);
+  expect(down).toBe(up.replaceAll("<64;", "<65;"));
+
+  // Even an identical string pasted without brackets is input, not a wheel event.
+  await emit(page, id, "\x1b[?2004lready to paste");
+  await expect.poll(() => screenText(page)).toContain("ready to paste");
+  const text = "\x1b[<64;10;5M";
+  await setIo(page, { written: [], clipboard: text });
+  await page.keyboard.press("Control+v");
+  await expect.poll(() => wheelWrites(page)).toEqual([text]);
+});
+
+test("Codex keeps fine wheel movement precise and reserves Ctrl+wheel for zoom", async ({ page }) => {
+  await openCodexScreen(page, "fine wheel");
+  await expect.poll(() => screenText(page)).toContain("fine wheel");
+  await page.locator(".terminalPane .xterm-screen").hover();
+  for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -24);
+  await expect.poll(async () => (await wheelWrites(page)).length).toBeGreaterThan(0);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -100);
+  await page.keyboard.up("Control");
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("context-workspace:terminalFontSize"))).toBe("13");
+  for (const data of await wheelWrites(page)) expect(data).toMatch(/^\x1b\[<64;\d+;\d+M$/);
+  expect((await io(page)).written.join("")).not.toMatch(/\x1b\[<8[01];/);
+});
+
+test("a shell running a mouse-aware program keeps its original wheel speed", async ({ page }) => {
+  const id = await openShell(page);
+  await emit(page, id, "\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[Hshell wheel");
+  await expect.poll(() => screenText(page)).toContain("shell wheel");
+  await page.locator(".terminalPane .xterm-screen").hover();
+  await page.mouse.wheel(0, -100);
+  await expect.poll(() => wheelWrites(page)).toHaveLength(1);
+  expect((await wheelWrites(page))[0]).toMatch(/^\x1b\[<64;\d+;\d+M$/);
+});
+
+test("Codex scrolls regular history faster and leaves the shell speed unchanged", async ({ page }) => {
+  async function rowsPerNotch(id: string) {
+    await printConversation(page, id, 300);
+    const top = async () => Number((await screenText(page)).match(/answer line (\d+)/)?.[1]);
+    await page.locator(".terminalPane .xterm-screen").hover();
+    const before = await top();
+    await page.mouse.wheel(0, -100);
+    await expect.poll(top).toBeLessThan(before);
+    return before - await top();
+  }
+  const shellRows = await rowsPerNotch(await openShell(page));
+  await page.getByRole("button", { name: "Close Shell" }).click();
+  await page.getByRole("button", { name: "Confirm closing Shell" }).click();
+  await expect(rows(page)).toHaveCount(0);
+  const codexRows = await rowsPerNotch(await newCodexPane(page));
+  expect(codexRows).toBeGreaterThanOrEqual(shellRows * 2);
+  expect(await wheelWrites(page)).toEqual([]);
+});
 
 test("Codex keeps a multi-line drag through pointer motion, copy and paste", async ({ page }) => {
   await openCodexScreen(page, "before alpha bravo   \r\nmiddle row   \r\ncharlie delta after");
