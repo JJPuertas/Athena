@@ -50,8 +50,8 @@ USAGE_ENDPOINT = "https://api.anthropic.com/api/oauth/usage"
 PROFILE_ENDPOINT = "https://api.anthropic.com/api/oauth/profile"
 REQUEST_TIMEOUT_SECONDS = 10.0
 EXTRA_HOMES_ENV = "CONTEXT_WORKSPACE_USAGE_CLAUDE_HOMES"
-SWITCHER_PROFILES = Path("~/.config/claude-account-switcher/profiles.json")
-ACCOUNTS_ROOT = Path("~/.claude-accounts")
+SWITCHER_PROFILES = Path(".config/claude-account-switcher/profiles.json")
+ACCOUNTS_ROOT = Path(".claude-accounts")
 
 # Flat buckets, in display order. ``seven_day_oauth_apps`` and the codenamed
 # buckets are not what Claude Code's /usage shows, so they are left out.
@@ -103,12 +103,12 @@ class ClaudeUsageAdapter:
         candidates.append((default_dir, "default", "default"))
 
         # Profiles registered with claude-account-switcher (`cas`), by name.
-        profiles = _read_json(_expand(SWITCHER_PROFILES, home_dir))
+        profiles = _read_json(home_dir / SWITCHER_PROFILES)
         for name, profile in (profiles.get("profiles") or {}).items() if isinstance(profiles, dict) else ():
             if isinstance(profile, dict) and isinstance(profile.get("config_dir"), str):
                 candidates.append((Path(profile["config_dir"]).expanduser(), str(name), "switcher"))
 
-        accounts_root = _expand(ACCOUNTS_ROOT, home_dir)
+        accounts_root = home_dir / ACCOUNTS_ROOT
         if accounts_root.is_dir():
             for child in sorted(accounts_root.iterdir()):
                 if child.is_dir():
@@ -396,11 +396,6 @@ def _retry_after_seconds(value: str | None) -> float | None:
             return None
         return max(0.0, parsed.timestamp() - time.time())
     return seconds if seconds >= 0 else None
-
-
-def _expand(path: Path, home_dir: Path) -> Path:
-    text = str(path)
-    return home_dir / text[2:] if text.startswith("~/") else path
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):

@@ -57,6 +57,10 @@ class _Account:
     display_name: str | None
     organization: str | None
 
+    @property
+    def home_key(self) -> tuple[str, Path]:
+        return self.adapter.provider, self.home.path
+
 
 @dataclass
 class _Entry:
@@ -94,6 +98,8 @@ class UsageService:
         self._lock = threading.RLock()
         self._entries: dict[str, _Entry] = {}
         self._inflight: dict[str, Future[None]] = {}
+        # A login can change the account key while its home is still being probed.
+        self._busy_homes: set[tuple[str, Path]] = set()
         self._discovered: tuple[float, list[_Account]] | None = None
         # Last identity that parsed, per home, to ride out a file caught mid-rewrite.
         self._last_identity: dict[tuple[str, Path], AccountIdentity] = {}
@@ -270,6 +276,7 @@ class UsageService:
                     return None  # the provider asked us to wait; a button press does not change that
             future = self._executor.submit(self._probe, account)
             self._inflight[account.key] = future
+            self._busy_homes.add(account.home_key)
             return future
 
     def _probe(self, account: _Account) -> None:
@@ -289,11 +296,12 @@ class UsageService:
         now = self._clock()
         with self._lock:
             self._inflight.pop(account.key, None)
+            self._busy_homes.discard(account.home_key)
             if account_changed:
                 self._discovered = None
                 # Hold the home briefly so a login that keeps flipping cannot
                 # turn every poll into a probe.
-                self._home_holds[(account.adapter.provider, account.home.path)] = now + EARLY_REREAD_MIN_SECONDS
+                self._home_holds[account.home_key] = now + EARLY_REREAD_MIN_SECONDS
                 return
             if self._discovered is not None and account.key not in {item.key for item in self._discovered[1]}:
                 return  # the account was signed out everywhere while probing
@@ -373,7 +381,7 @@ class UsageService:
             and entry.error_kind is None
             and now - entry.fetched_at <= self._stale_after
         )
-        refreshing = account.key in self._inflight
+        refreshing = account.key in self._inflight or account.home_key in self._busy_homes
         hint = account.adapter.signed_out_hint(account.home)
         state = identity.credential_state
 
@@ -436,7 +444,7 @@ class UsageService:
 
 
     def _held(self, account: _Account, now: float) -> bool:
-        return self._home_holds.get((account.adapter.provider, account.home.path), 0.0) > now
+        return account.home_key in self._busy_homes or self._home_holds.get(account.home_key, 0.0) > now
 
     def _next_refresh(self, entry: _Entry | None, windows: list[UsageWindow], now: float) -> float | None:
         if entry is None or entry.blocked_fingerprint is not None:
