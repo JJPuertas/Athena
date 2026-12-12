@@ -79,6 +79,7 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 
 ### Command Room
 
+- Use [Orchestrator mode](client/ORCHESTRATOR.md) on a Codex, Claude or Gemini pane to delegate tasks, inspect questions, pause dispatch and review evidence in the project board.
 - Launch embedded shell, Hermes, Codex, OpenCode, Claude, Grok, and Gemini panes. Gemini runs Google's Antigravity CLI (`agy`) with the model it is set to use.
 - Launch four-pane grids for parallel work; drag panes to reorder, resize, minimize, or maximize them (double-click a pane's title bar to maximize it).
 - Closing a running pane asks for a second click, so an agent is never killed by a stray click.

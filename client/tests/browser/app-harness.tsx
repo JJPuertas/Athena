@@ -72,6 +72,17 @@ desktop.setEmbeddedTerminalOrchestrator = async (id, enabled) => {
   return updated;
 };
 
+// Orchestrator board browser tests can bridge these three calls to the real
+// engine running in Playwright's temporary Node workspace.
+type View = NonNullable<Awaited<ReturnType<typeof desktop.orchestratorSnapshot>>>;
+const boardListeners = new Set<(view: View) => void>();
+desktop.onOrchestratorSnapshot = listener => {
+  boardListeners.add(listener);
+  return () => boardListeners.delete(listener);
+};
+desktop.orchestratorSnapshot = id => (window as any).readBoard?.(id) ?? Promise.resolve(null);
+desktop.orchestratorAction = command => (window as any).boardCommand(command);
+
 // The output side of that main process. It keeps everything a pane printed, but a view that attaches is
 // replayed only the last `retainedChars` of it, as the real one does (embedded-terminal.ts). Whatever the
 // user types, pastes or the terminal answers lands in `written`.
@@ -318,6 +329,7 @@ desktop.setPreference = (key, value) => {
     for (const listener of closeListeners) listener({ workspace: { nativePath, wslPath: null, displayPath: nativePath } });
   },
   orchestrator,
+  emitBoard(view: View) { for (const listener of boardListeners) listener(view); },
   restore,
   // The main process changed a pane on its own (embedded-terminal:session).
   emitSession(id: string, changes: Partial<Session>) {

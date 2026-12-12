@@ -225,7 +225,9 @@ process.on("message", (message: PtyHostInbound) => {
       return;
     }
     if (message.type === "resize") {
-      requireTerminal(message.id).resize(Math.max(20, Math.floor(message.cols)), Math.max(6, Math.floor(message.rows)));
+      // Layout updates can outlive a worker between kill and its exit event.
+      // A stale resize is advisory. Writes still require a live terminal.
+      terminals.get(message.id)?.resize(Math.max(20, Math.floor(message.cols)), Math.max(6, Math.floor(message.rows)));
       response(message.requestId, true, null);
       return;
     }

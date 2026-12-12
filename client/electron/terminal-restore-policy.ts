@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 import { isOrchestratorId } from "./orchestrator.js";
+import { matchesLaunchAttempt, validBinding, type WorkerBinding } from "./orchestrator-workers.js";
 import { isAgentEffort, isOrchestratorRepliesPath, type AgentEffort } from "./terminal-launch.js";
 import { querySqliteBatch, type SqliteValue } from "./sqlite.js";
 
@@ -25,7 +26,13 @@ export type RestorableTerminal = {
 
 export type OrchestratorRestoreState = { id: string; enabled: boolean };
 // repliesPath: a Claude orchestrator worker's replies folder (terminal-launch's isOrchestratorRepliesPath).
-export type LaunchSettings = { model: string | null; effort: AgentEffort; repliesPath?: string };
+export type LaunchSettings = {
+  model: string | null;
+  effort: AgentEffort;
+  repliesPath?: string;
+  binding?: WorkerBinding;
+  restoredFrom?: string;
+};
 
 const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex", "opencode", "claude", "grok", "gemini"]);
 
@@ -56,6 +63,10 @@ export function restorableTerminalFromJson(value: unknown): RestorableTerminal |
         model: launchSettings.model,
         effort: launchSettings.effort,
         ...(isOrchestratorRepliesPath(launchSettings.repliesPath) ? { repliesPath: launchSettings.repliesPath } : {}),
+        ...(isOrchestratorRepliesPath(launchSettings.repliesPath) && validBinding(launchSettings.binding, item.kind!)
+          ? { binding: { role: launchSettings.binding.role, attempt: launchSettings.binding.attempt } } : {}),
+        ...(isOrchestratorRepliesPath(launchSettings.repliesPath) && typeof launchSettings.restoredFrom === "string"
+          ? { restoredFrom: launchSettings.restoredFrom } : {}),
       },
     } : {}),
   };
@@ -153,7 +164,7 @@ export function hasMissingSavedRestoreIdentity(
   entry: RestorableTerminal,
   resolvedResumeSessionId: string | null,
 ): boolean {
-  return Boolean(savedResumeSessionId(entry) && !resolvedResumeSessionId);
+  return Boolean((savedResumeSessionId(entry) || entry.launchSettings?.repliesPath) && !resolvedResumeSessionId);
 }
 
 export type RestoreSessionLookups = {
@@ -161,13 +172,14 @@ export type RestoreSessionLookups = {
   sessionExists?: (sessionId: string) => Promise<boolean>;
   /** The provider session created for the entry, by creation time, never one in `exclude`. */
   discoverSessionId?: (exclude: ReadonlySet<string>) => Promise<string | null>;
+  discoverWorkerSessionId?: (exclude: ReadonlySet<string>) => Promise<string | null>;
 };
 
 // Entries saved before session-id discovery existed for Codex and OpenCode
 // carry no id; theirs is recovered by creation time. Gemini discovers its id
 // while the pane runs, from evidence the pane started the conversation, so a
-// Gemini entry still without one at shutdown had no such conversation: it
-// restarts fresh rather than adopt whatever was created in its folder since.
+// manual Gemini entry without one at shutdown restarts fresh. A worker
+// instead keeps its reservation unless the launch attempt uniquely matches.
 const RESTORE_DISCOVERY_KINDS: ReadonlySet<EmbeddedTerminalKind> = new Set(["codex", "opencode"]);
 
 /**
@@ -183,14 +195,20 @@ export async function restoreResumeSessionId(
   lookups: RestoreSessionLookups,
 ): Promise<string | null> {
   const saved = savedResumeSessionId(entry);
+  const worker = !!entry.launchSettings?.repliesPath;
+  if (worker && saved && (liveSessionIds.has(saved) ||
+      planEntries.some(other => other.id !== entry.id && savedResumeSessionId(other) === saved))) return null;
   if (saved) return !lookups.sessionExists || await lookups.sessionExists(saved) ? saved : null;
-  if (!RESTORE_DISCOVERY_KINDS.has(entry.kind) || !lookups.discoverSessionId) return null;
+  const discover = worker ? lookups.discoverWorkerSessionId : lookups.discoverSessionId;
+  const geminiWorker = worker && entry.kind === "gemini" && entry.launchSettings?.binding;
+  if ((!RESTORE_DISCOVERY_KINDS.has(entry.kind) && !geminiWorker) || !discover) return null;
   const exclude = new Set(liveSessionIds);
   for (const other of planEntries) {
     const otherId = other.id === entry.id ? null : savedResumeSessionId(other);
     if (otherId) exclude.add(otherId);
   }
-  return lookups.discoverSessionId(exclude);
+  const found = await discover(exclude);
+  return found && !exclude.has(found) ? found : null;
 }
 
 /**
@@ -249,6 +267,7 @@ export async function codexSessionIdForWorkspace(
   workspace: string,
   spawnedAtMs: number,
   excludeSessionIds?: ReadonlySet<string>,
+  workerAttempt?: string,
 ): Promise<string | null> {
   const sinceMs = spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
   const files = await codexDiscoveryFiles(sessionsDir, sinceMs, Date.now());
@@ -260,12 +279,30 @@ export async function codexSessionIdForWorkspace(
       if (createdMs < sinceMs) continue;
       const metadata = await cachedCodexSessionIdentity(filePath, stat);
       if (!metadata.sessionId || !metadata.cwd || !samePath(metadata.cwd, workspace)) continue;
+      if (workerAttempt && !await hasLaunchAttempt(filePath, workerAttempt)) continue;
       candidates.push({ id: metadata.sessionId, createdMs });
     } catch {
       // Codex session discovery is best-effort; a failed file should not block restore.
     }
   }
+  if (workerAttempt && candidates.length !== 1) return null;
   return selectDiscoveredSessionId(candidates, spawnedAtMs, excludeSessionIds);
+}
+
+// Two Codex panes in the same folder can start in the same millisecond. Only
+// the launch message is evidence. A copied transcript or tool output isn't.
+async function hasLaunchAttempt(filePath: string, attempt: string): Promise<boolean> {
+  const { lines } = await readLeadingLines(filePath, {
+    maxBytes: 512_000, maxLines: 240, separator: "\n", dropEmpty: true,
+    enough: chunk => chunk.some(line => line.includes('"user_message"')),
+  });
+  for (const line of lines) {
+    const item = parseJsonObject(line);
+    const payload = objectProperty(item, "payload");
+    if (item?.type !== "event_msg" || payload?.type !== "user_message") continue;
+    return typeof payload.message === "string" && matchesLaunchAttempt(payload.message, attempt);
+  }
+  return false;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;

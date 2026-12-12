@@ -5,6 +5,8 @@ import { matchShortcut, matchesShortcut, shortcutDefinitions, shortcutKeys, shor
 import {
   clampTerminalFontSize,
   getTerminalAppearance,
+  handleTerminalAppearanceRequests,
+  requestTerminalAppearance,
   maxTerminalFontSize,
   minTerminalFontSize,
   parseTerminalFont,
@@ -77,6 +79,23 @@ test("terminal text preferences parse and clamp", () => {
   assert.equal(clampTerminalFontSize(12.4), 12);
   assert.match(terminalFontFamily("jetbrains"), /JetBrains Mono Variable/);
   assert.match(terminalFontFamily("system"), /monospace$/);
+});
+
+test("a key immediately after a wheel step uses the requested size before React commits it", () => {
+  const start = getTerminalAppearance();
+  const saved = [];
+  const unbind = handleTerminalAppearanceRequests(next => saved.push(next.fontSize));
+  try {
+    setTerminalAppearance({ ...start, fontSize: 13 });
+    const step = delta => requestTerminalAppearance({ ...start, fontSize: getTerminalAppearance().fontSize + delta });
+    step(1);
+    step(-1);
+    assert.deepEqual(saved, [14, 13]);
+    assert.equal(getTerminalAppearance().fontSize, 13);
+  } finally {
+    unbind();
+    setTerminalAppearance(start);
+  }
 });
 
 test("terminal appearance changes reach subscribers once", () => {

@@ -1,4 +1,5 @@
 import "./command-room.css";
+import { OrchestratorBoard } from "./OrchestratorBoard";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -36,7 +37,7 @@ import { DictationTray } from "../components/DictationTray";
 import { EmbeddedChatTerminal } from "../components/LazyEmbeddedChatTerminal";
 import { EmbeddedTerminal } from "../components/EmbeddedTerminal";
 import { OrchestratorMark } from "../components/OrchestratorMark";
-import { orchestratorModeOn, supportsOrchestratorMode } from "../orchestrator-mode";
+import { orchestratorModeOn, orchestratorPermissions, supportsOrchestratorMode } from "../orchestrator-mode";
 import { isListening, type MuteReason } from "../voice/dictation-state";
 import { useDictationActions, useDictationSelector } from "../voice/DictationProvider";
 import { isMacPlatform, shortcutKeysFor, type ShortcutId } from "../shortcuts";
@@ -663,6 +664,12 @@ export function CommandRoom({
         </div>
       </div>
 
+      {activeView === "terminals" && visibleSessions.some(orchestratorModeOn) && (
+        <OrchestratorBoard key={workspaceOrderKey} panes={visibleSessions} reveal={id => {
+          if (interfaceMode === "chat") setTerminalViewIds(current => new Set(current).add(id));
+          revealTerminalPane(id);
+        }} />
+      )}
       {activeView === "terminals" ? (
         <div className={stageClassName}>
           {visibleSessions.map((session) => {
@@ -742,6 +749,7 @@ export function CommandRoom({
                         disabled={orchestratorPending || session.status !== "running"}
                         onClick={() => void toggleOrchestrator(session)}
                         title="Modo Orquestador"
+                        aria-description={orchestrator ? "Turning off stops tracking. Pause dispatch on the board to keep collecting replies." : orchestratorPermissions}
                         aria-label={`Modo Orquestador (${session.title})`}
                       >
                         <span className="orchestratorSwitchTrack" aria-hidden="true">

@@ -1,3 +1,4 @@
+import type { OrchestratorAction, OrchestratorSnapshot } from "../electron/orchestrator-view-types";
 import type { BackendStatus, ElectronControlStatus } from "./api";
 import type { TerminalAttentionEvent } from "./workspace-attention";
 
@@ -265,6 +266,9 @@ type WorkspaceApi = {
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
   // Resolves with the updated session, which embedded-terminal:session also carries; rejects for a kind without the mode.
   setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
+  orchestratorSnapshot: (id: string) => Promise<OrchestratorSnapshot | null>;
+  orchestratorAction: (command: OrchestratorAction) => Promise<OrchestratorSnapshot>;
+  onOrchestratorSnapshot: (callback: (view: OrchestratorSnapshot) => void) => () => void;
   resizeEmbeddedTerminal: (id: string, cols: number, rows: number) => Promise<EmbeddedTerminalSession>;
   attachEmbeddedTerminalStream: (id: string) => Promise<EmbeddedTerminalStreamSnapshot>;
   ackEmbeddedTerminalData: (id: string, epoch: string, sequence: number) => void;
@@ -414,6 +418,9 @@ const browserFallback: WorkspaceApi = {
   // Unlike a rename, this cannot be faked with a placeholder session: the App applies the session it gets
   // back, and one from another workspace would make the pane disappear. The preview has no agents to hand
   // tasks to anyway, so it says so.
+  async orchestratorSnapshot() { return null; },
+  async orchestratorAction() { throw new Error("Orchestrator mode needs the desktop app."); },
+  onOrchestratorSnapshot() { return () => undefined; },
   async setEmbeddedTerminalOrchestrator() {
     throw new Error("Orchestrator mode needs the desktop app.");
   },
