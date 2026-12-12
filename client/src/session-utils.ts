@@ -1,5 +1,5 @@
 import type { AgentSession, EmbeddedTerminalKind, EmbeddedTerminalSession } from "./electron";
-import { agentSessionKey, appendEmbeddedSessions, embeddedSessionKey, selectedAgentSessionKey } from "./session-rename-keys.ts";
+import { embeddedSessionKey, selectedAgentSessionKey } from "./session-rename-keys.ts";
 import { normalizeWorkspaceKey } from "./workspace-utils.ts";
 
 export { agentSessionKey, appendEmbeddedSessions, embeddedSessionKey, selectedAgentSessionKey } from "./session-rename-keys.ts";

@@ -11,16 +11,24 @@ client/backend-runtime/
 # Local workspace state and generated recall caches can contain private paths,
 # session titles, backend ports, and resume commands.
 .context-workspace/
-**/.context-workspace/
+.context-workspace-dev/
+.athena-fork/
+.athena/
 
 # Generated media/project scratch directories.
 video/
 hyperframes-video/
 reports/
+client/test-results/
+client/playwright-report/
 
 # Local agent config and worktrees.
 .claude/
+.codex/
 .grok/
+.env
+.env.*
+!.env.example
 
 # Personal memory files.
 HUMAN_MEMORY.md*

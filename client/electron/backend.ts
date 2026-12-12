@@ -42,7 +42,7 @@ export function getBackendState(): BackendState {
 
 export async function startBackend(appRoot: string): Promise<BackendState> {
   if (backendProcess && state.baseUrl) {
-    return waitForHealth(state.baseUrl);
+    return waitForHealth();
   }
 
   const port = await findFreePort();
@@ -121,7 +121,7 @@ export async function startBackend(appRoot: string): Promise<BackendState> {
     if (backendProcess === launchedProcess) backendProcess = null;
   });
 
-  return waitForHealth(baseUrl);
+  return waitForHealth();
 }
 
 export async function restartBackend(appRoot: string): Promise<BackendState> {
@@ -229,7 +229,7 @@ function isStartupConnectionError(error: unknown): boolean {
   return /ECONNREFUSED|ECONNRESET|socket hang up/i.test(String(error));
 }
 
-async function waitForHealth(baseUrl: string): Promise<BackendState> {
+async function waitForHealth(): Promise<BackendState> {
   const startedAt = Date.now();
   while (Date.now() - startedAt < 15000) {
     const checked = await checkBackendHealth();
