@@ -85,6 +85,63 @@ test("the conversation is still whole after the pane was minimized, and after an
   expect(await page.evaluate(() => (window as any).appTest.terminalIo.attaches.length)).toBe(1);
 });
 
+test("Gemini keeps the current reply when maximizing and restoring a pane", async ({ page }) => {
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await page.getByRole("button", { name: "New", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Gemini/ }).click();
+  // Three panes make both the width and height change when one is maximized.
+  await page.getByRole("button", { name: "New Shell" }).click();
+  await page.getByRole("button", { name: "New Shell" }).click();
+  const pane = page.locator('[aria-label="Gemini Builder terminal pane"]');
+  const id = (await pane.getAttribute("data-pane-id"))!;
+  const screen = pane.locator(".xterm-rows");
+  const visibleRows = screen.locator(":scope > div");
+  const first = visibleRows.first();
+  await expect(first).toBeVisible();
+  const compact = await visibleRows.count();
+  const toggle = async (maximize: boolean) => {
+    await pane.getByRole("button", { name: (maximize ? "Maximize" : "Restore") + " Gemini Builder" }).click();
+    const count = () => visibleRows.count();
+    if (maximize) await expect.poll(count).toBeGreaterThan(compact);
+    else await expect.poll(count).toBe(compact);
+  };
+  const lines = Array.from({ length: 180 }, (_, i) =>
+    `Answer ${1001 + i} | ` + (i < 10 ? "short" : "This response wraps in the smaller pane. ".repeat(2)));
+  await emit(page, id, lines.join("\r\n") + "\r\nLatest reply\r\n");
+  await expect(screen).toContainText("Latest reply");
+  // A small scroll offset used to snap to zero. A larger one lost its place as text rewrapped.
+  for (const index of [0, 5, 87]) {
+    const reply = `Answer ${1001 + index}`;
+    await page.evaluate(({ id, reply }) => {
+      const term = (window as any).__athenaLiveTerminals.get(id).terminal;
+      const buffer = term.buffer.active;
+      for (let i = 0; i < buffer.length; i++) {
+        if (buffer.getLine(i).translateToString(true).startsWith(reply)) return term.scrollToLine(i);
+      }
+      throw new Error("Missing test reply");
+    }, { id, reply });
+    await expect(first).toContainText(reply);
+    await toggle(true);
+    await expect(first).toContainText(reply);
+    await toggle(false);
+    await expect(first).toContainText(reply);
+  }
+  await pane.getByRole("button", { name: "Scroll to bottom" }).click();
+  await toggle(true);
+  await emit(page, id, "New output\r\n");
+  await expect(screen).toContainText("New output");
+  await toggle(false);
+  await expect(screen).toContainText("New output");
+  // A full-screen program owns its alternate buffer.
+  await emit(page, id, "\x1b[?1049h\x1b[Halternate screen");
+  await expect(screen).toContainText("alternate screen");
+  await toggle(true);
+  await expect(screen).toContainText("alternate screen");
+  await emit(page, id, "\x1b[?1049l");
+  await expect(screen).toContainText("New output");
+  expect((await io(page)).written).toEqual([]);
+});
+
 test("a full-screen program is still on its own screen after the pane comes back", async ({ page }) => {
   await page.evaluate(() => { (window as any).appTest.terminalIo.retainedChars = 600; });
   const id = await openShell(page);

@@ -92,7 +92,7 @@ if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV) {
 export function liveTerminalFor({ id: sessionId, workspace, kind }: Pick<EmbeddedTerminalSession, "id" | "workspace" | "kind">): LiveTerminal {
   let live = liveTerminals.get(sessionId);
   if (!live) {
-    live = createLiveTerminal(sessionId, workspace, kind === "codex");
+    live = createLiveTerminal(sessionId, workspace, kind);
     liveTerminals.set(sessionId, live);
   }
   return live;
@@ -197,7 +197,8 @@ async function existingPaths(workspace: string, candidates: string[]): Promise<A
   return candidates.map((candidate) => pathAnswers.get(`${workspace}\n${candidate}`)?.path ?? null);
 }
 
-function createLiveTerminal(sessionId: string, workspace: string, codex: boolean): LiveTerminal {
+function createLiveTerminal(sessionId: string, workspace: string, kind: EmbeddedTerminalSession["kind"]): LiveTerminal {
+  const codex = kind === "codex";
   const initialAppearance = getTerminalAppearance();
   const terminal = new Terminal({
     // Blinking cursors keep xterm repainting even when output is idle. Keep
@@ -743,7 +744,8 @@ function createLiveTerminal(sessionId: string, workspace: string, codex: boolean
       if (!shownIn || disposed) return;
       if (hasUsableTerminalSize(shownIn)) {
         try {
-          fit.fit();
+          if (kind === "gemini") fitGeminiTerminal(terminal, fit);
+          else fit.fit();
           if (lastResize?.cols !== terminal.cols || lastResize.rows !== terminal.rows) {
             lastResize = { cols: terminal.cols, rows: terminal.rows };
             void desktop.resizeEmbeddedTerminal(sessionId, terminal.cols, terminal.rows).catch(() => undefined);
@@ -944,6 +946,43 @@ function terminalMayTakeFocus(container: HTMLElement): boolean {
 function hasUsableTerminalSize(container: HTMLDivElement): boolean {
   const rect = container.getBoundingClientRect();
   return rect.width >= 160 && rect.height >= 80;
+}
+
+// Growing the pane pulls rows out of scrollback. Track the first logical line
+// through xterm's reflow, since a wrapped continuation can disappear entirely.
+function fitGeminiTerminal(terminal: Terminal, fit: FitAddon): void {
+  const buffer = terminal.buffer.active;
+  if (buffer.type !== "normal") return fit.fit();
+  const { cols, rows } = terminal;
+  const { viewportY, baseY, cursorY } = buffer;
+  if (viewportY === baseY) {
+    fit.fit();
+    if (buffer.viewportY !== buffer.baseY) terminal.scrollToBottom();
+    return;
+  }
+
+  let start = viewportY;
+  while (start > 0 && buffer.getLine(start)?.isWrapped) start--;
+  const anchor = terminal.registerMarker(start - baseY - cursorY);
+  try {
+    fit.fit();
+    if (!anchor || anchor.isDisposed || (terminal.cols === cols && terminal.rows === rows)) return;
+    const offset = Math.floor((viewportY - start) * cols / terminal.cols);
+    const target = Math.min(buffer.baseY, anchor.line + offset);
+    const current = buffer.viewportY;
+    if (current === target || buffer.baseY === 0) return;
+
+    // xterm updates the scrollbar dimensions on the next render. Its scrollToLine
+    // uses a relative delta, so sync the scrollbar and buffer with one local step
+    // before restoring the row. A newer user scroll always takes precedence.
+    window.requestAnimationFrame(() => {
+      if (!terminal.element?.isConnected || terminal.buffer.active !== buffer || buffer.viewportY !== current) return;
+      terminal.scrollLines(viewportY === 0 ? 1 : -1);
+      terminal.scrollToLine(target);
+    });
+  } finally {
+    anchor?.dispose();
+  }
 }
 
 function refreshTerminal(terminal: Terminal): void {
