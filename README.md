@@ -3,14 +3,14 @@
 </p>
 
 <p align="center">
-  <strong>Local command room for AI coding agents.</strong>
+  <strong>ATHENA Fork · Local command room for AI coding agents.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/luckeyfaraday/Athena">
-    <img alt="GitHub repo" src="https://img.shields.io/badge/GitHub-Athena-0f1c16?logo=github" />
+    <img alt="Upstream Athena" src="https://img.shields.io/badge/upstream-Athena-0f1c16?logo=github" />
   </a>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.5.2-d9c48a" />
+  <img alt="ATHENA Fork development" src="https://img.shields.io/badge/fork-develop-d9c48a" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-2e5a46" />
   <img alt="Frontend" src="https://img.shields.io/badge/frontend-Electron%20%2B%20React-68c4ff?logo=electron" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688?logo=fastapi" />
@@ -29,11 +29,16 @@
   <a href="#testing">Testing</a>
 </p>
 
-# Athena
+# ATHENA Fork
 
-Athena is a local desktop workspace for running AI coding agents side by side. It gives developers one Electron app for launching Codex, OpenCode, Claude Code, Grok, Gemini, Hermes, and shell sessions in embedded terminals, resuming native session history, and letting Hermes drive the workspace over MCP.
+ATHENA Fork is a local desktop workspace for running AI coding agents side by side. It gives developers one Electron app for launching Codex, OpenCode, Claude Code, Grok, Gemini, Hermes, and shell sessions in embedded terminals, resuming native session history, and letting Hermes drive the workspace over MCP.
 
-In search terms: Athena is an **AI coding agent workspace**, **multi-agent desktop app**, **embedded terminal control room**, and **Hermes MCP bridge** for local software development.
+This fork builds on [Athena 0.5.2](https://github.com/luckeyfaraday/Athena/tree/v0.5.2). It has a separate desktop profile and uses manual updates. The fork can run alongside the original app.
+
+## Unreleased changes
+
+- **Copy and paste in Codex.** Drag across one or more lines, release the mouse and move the pointer. The selection stays in place. On Windows, use **Ctrl+C** or choose **Copy** from the context menu, then press **Ctrl+V** to paste. With no selection, **Ctrl+C** still interrupts the running command.
+- **[Orchestrator board](client/ORCHESTRATOR.md).** Follow each worker's current attempt, open questions without answering them, pause dispatch and review evidence before accepting a result. Late stops preserve newer work. An oversized task or reply holds the affected work while independent workers continue.
 
 <p align="center">
   <img src="athenafocusmode.png" alt="Athena Command Room showing live agent panes in focus mode" />
@@ -41,18 +46,9 @@ In search terms: Athena is an **AI coding agent workspace**, **multi-agent deskt
 
 ## Demo
 
+The original Athena demo shows the shared workspace. See the [Orchestrator guide](client/ORCHESTRATOR.md) for the controls added in this fork.
+
 https://github.com/user-attachments/assets/70724e3c-f2c4-4e16-8dee-ab00e47a3485
-
-## Product Widgets
-
-| Command Room | Agent Coverage | Desktop Runtime |
-|---|---|---|
-| Embedded PTY panes edge to edge, terminal/chat modes, native session history | Codex, OpenCode, Claude Code, Grok, Gemini, Hermes, shell | Electron app with local FastAPI backend |
-| ![Command Room](https://img.shields.io/badge/Command%20Room-embedded%20PTYs-2e5a46) | ![Agents](https://img.shields.io/badge/Agents-Codex%20%7C%20OpenCode%20%7C%20Claude%20%7C%20Athena%20Code%20%7C%20Hermes-68c4ff) | ![Desktop](https://img.shields.io/badge/Desktop-AppImage%20ready-0f1c16) |
-
-## LLM Summary
-
-Athena is an Electron + React desktop application with a FastAPI backend for running local AI coding agents side by side. It embeds PTY terminals through `node-pty` and `xterm.js`, discovers native Codex, OpenCode, Claude Code, Gemini, and Hermes sessions on disk so they can be resumed, and ships an MCP server that lets Hermes drive the running desktop workspace.
 
 ## What Athena Solves
 
@@ -88,7 +84,7 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 - The Sessions tab lists native Codex, OpenCode, Claude Code, Gemini, and Hermes sessions for the active workspace, with search, provider filters, and Resume, Rename, Focus, and Hide actions.
 - Chat view reads native user and assistant messages for Codex, Claude Code, OpenCode, Grok, and Hermes, with terminal output as a fallback. Replies retain Markdown, code blocks, and short answers. Use the pane's **Terminal** button for approvals, menus, and live tool output, then **Back to chat** to continue with your draft intact. Gemini panes stay in the terminal view.
 
-### Subscription Usage
+### Account Overview
 
 - The title bar has one gauge control per provider (Claude, Codex). Each signed-in account is a ring: the outer ring is the window closest to its cap (its percentage is shown beside it), the inner ring the other open window. An amber dot marks numbers that are stale or rate limited, a red dot an account that cannot be read (for example an expired sign-in); hover for a one-line summary per account. Click for the plan, account, every quota window with its reset countdown, and a manual refresh.
 - Every signed-in account is shown separately, so several accounts can be watched side by side (config homes signed into the same account are merged). See [Subscription Usage](#subscription-usage).
@@ -132,18 +128,19 @@ Themes are sets of design tokens (`client/src/styles/themes.css`), so switching 
 
 - Expose Athena health, Hermes memory, native sessions, transcripts, and terminal spawning through MCP.
 - Let Hermes spawn visible Athena terminals through Electron control.
-- Let Hermes read native Codex/OpenCode/Claude/Hermes session summaries.
+- Let Hermes read native agent session summaries.
 - Keep Hermes as the owner of long-term memory.
 
 ## Repository Layout
 
 ```text
 backend/                 FastAPI backend: Hermes status/ask, memory, native sessions, adapter detection
-backend/adapters/        Agent adapter implementations
+backend/usage/           Provider account discovery and usage monitoring
+backend/voice/           Windows dictation worker and model management
 client/                  Electron + React desktop client
 client/electron/         Electron main-process services and IPC handlers
 client/src/              React UI and browser-side API wrappers
-docs/                    Public implementation and verification notes
+client/ORCHESTRATOR.md   Dispatch, review, recovery and protocol examples
 mcp_server/              MCP bridge so Hermes can control Athena
 scripts/                 Build and verification helpers
 tests/                   Backend, MCP, native session, and adapter tests
@@ -151,7 +148,7 @@ tests/                   Backend, MCP, native session, and adapter tests
 
 ## Requirements
 
-- Node.js 22.12 or newer, and npm
+- Node.js 22 with native TypeScript support (tested with 22.22.0) and npm
 - Python 3.11+ recommended
 - `pip`
 - Optional agent CLIs:
@@ -169,48 +166,34 @@ Athena always runs the machine-wide install of each agent: the same `claude`, `c
 
 ## Quick Start
 
-```bash
-git clone https://github.com/luckeyfaraday/Athena.git
-cd Athena/client
-npm install
-npm run dev
+Clone this fork from the **Code** menu on GitHub. Start in the repository root. To work on the latest changes, switch to `develop` before installing dependencies. For a specific release, stay on its commit.
+
+Development uses its own profile in `~/.context-workspace-dev/`. The installed fork keeps its state in `~/.athena-fork/`. Use a separate test folder for Orchestrator work because each project has its own mailbox.
+
+### Windows PowerShell
+
+```powershell
+python -m venv .venv
+$env:CONTEXT_WORKSPACE_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $env:CONTEXT_WORKSPACE_PYTHON -m pip install -r backend/requirements.txt -r mcp_server/requirements.txt
+Set-Location client
+npm.cmd ci
+npm.cmd run dev
 ```
 
-For the full backend/test environment, use the setup steps below.
-
-## Setup
-
-Install the client dependencies:
-
-```bash
-cd client
-npm install
-```
-
-Install backend dependencies from the repository root:
+### Linux and macOS
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r backend/requirements.txt
+python -m pip install -r backend/requirements.txt -r mcp_server/requirements.txt
+export CONTEXT_WORKSPACE_PYTHON="$PWD/.venv/bin/python"
+cd client
+npm ci
+npm run dev
 ```
 
-For tests, install `pytest` if it is not already available:
-
-```bash
-pip install pytest
-```
-
-If your preferred Python is not `python3`, set:
-
-```bash
-export CONTEXT_WORKSPACE_PYTHON=/absolute/path/to/python
-```
-
-Development builds use this value when spawning the FastAPI backend. Packaged
-desktop releases include a self-contained backend runtime and do not require
-FastAPI, Uvicorn, or Python to be installed on the host. Setting
-`CONTEXT_WORKSPACE_PYTHON` explicitly overrides that bundled runtime.
+Packaged builds include their own backend. Setting `CONTEXT_WORKSPACE_PYTHON` overrides it for that process. Keep this variable local to the development shell.
 
 ## Running The Desktop App
 
@@ -280,10 +263,10 @@ POST /usage/refresh
 
 ## Testing
 
-Run the complete backend suite and the permanent historical-regression gate
-from the repository root:
+Activate the virtual environment from [Quick Start](#quick-start) in the repository root. Use `.\.venv\Scripts\Activate.ps1` in Windows PowerShell or `source .venv/bin/activate` in a POSIX shell. Install client dependencies first. The regression command runs Python and client tests.
 
 ```bash
+python -m pip install -r backend/requirements-build.txt pytest httpx
 python -m pytest
 python scripts/run_regression_checks.py
 ```
@@ -300,18 +283,11 @@ npm run test:regression
 npm run build
 ```
 
-The regression gate fails when either the backend or client regression corpus is
-missing. It permanently covers the resource/freeze incidents behind terminal
-remount and layout, output ACK recovery, bounded execution logs, and session
-scan amplification. Tests use fake CLI agent fixtures, so these checks do not
-launch hosted models or external agent tools.
+The regression command checks both the backend and client test directories. It covers terminal layout, output acknowledgements, bounded logs and session scanning. The tests use simulated agents.
 
-Pull requests run the same suites in `.github/workflows/pr-checks.yml`. Changes
-to terminal streaming, restore, graphics, process launch, session discovery, or
-pane layout must add a regression case for the historical behavior they touch.
+The [GitHub checks](.github/workflows/pr-checks.yml) run on pull requests and pushes to `main`. Add a regression case for changes to terminal streaming, restore, graphics, process launch, session discovery or pane layout.
 
-For the first public release gate, see
-[`docs/release-0.1.0-checklist.md`](docs/release-0.1.0-checklist.md).
+For a release, check the [Orchestrator recovery cases](client/ORCHESTRATOR.md#recovery-and-compatibility) and the [terminal regression tests](client/tests/browser/terminal.spec.ts).
 
 ## How Agent Sessions Work
 
@@ -464,30 +440,11 @@ The response is plain text so CLI agents can consume it easily with tools like `
 
 ## Agent Skills
 
-On every launch, the Athena desktop app installs a bundled **agent skill** named
-`athena-context-workspace` into the local skill directories of the supported
-coding agents:
-
-```text
-~/.codex/skills/athena-context-workspace
-~/.claude/skills/athena-context-workspace
-~/.config/opencode/skills/athena-context-workspace
-```
-
-The skill source lives in `agent-skills/athena-context-workspace/` and is copied
-by `installManagedAgentSkills()` (`client/electron/agent-skills.ts`). Athena
-tracks what it installed in `~/.context-workspace/agent-skills.json`, so updates
-are applied cleanly and directories with your own edits are never overwritten.
-
-This skill teaches Codex, Claude Code, and OpenCode how to behave inside an
-Athena workspace, including how to route **`ask hermes`** requests. There is no
-separate `ask-hermes` skill to install — the Hermes routing rules live inside
-`athena-context-workspace`.
+The bundled [workspace skill](agent-skills/athena-context-workspace/SKILL.md) documents how supported agents can use Athena and route questions to Hermes. ATHENA Fork leaves existing agent skills untouched on startup. Agents can use a copy that is already installed.
 
 ### Asking Hermes
 
-When the user says `ask hermes ...`, the agent routes the question through Athena
-instead of shelling out to the `hermes` binary directly:
+With the workspace skill active, an agent can route `ask hermes ...` through Athena in either of two ways.
 
 1. If the Athena MCP tools are loaded, it calls
    `context_workspace_ask_hermes(workspace, question)`.
@@ -534,24 +491,24 @@ runtime for Codex, Claude, and OpenCode, so those agents do not
 need Python or MCP dependencies installed on the host. The manual setup below
 is only for a separately installed Hermes process that needs to drive Athena.
 
-Install the MCP server dependencies into the Python environment Hermes will use:
+From the repository root, install the MCP server dependencies into the Python environment Hermes will use.
 
 ```bash
-pip install -r ~/context-workspace/mcp_server/requirements.txt
+pip install -r mcp_server/requirements.txt
 ```
 
-Add the bridge to the Hermes config at `~/.hermes/config.yaml`:
+Add the bridge to `~/.hermes/config.yaml`. Replace the example paths with absolute paths for your checkout and profile.
 
 ```yaml
 mcp_servers:
   context_workspace:
     command: "python"
     args:
-      - "/home/you/context-workspace/mcp_server/server.py"
+      - "/home/you/Athena/mcp_server/server.py"
     timeout: 120
     connect_timeout: 30
     env:
-      CONTEXT_WORKSPACE_BACKEND_STATE: "/home/you/.context-workspace/backend.json"
+      CONTEXT_WORKSPACE_BACKEND_STATE: "/home/you/.athena-fork/backend.json"
 ```
 
 If Hermes uses its own virtual environment, set `command` to that interpreter:
@@ -560,13 +517,13 @@ If Hermes uses its own virtual environment, set `command` to that interpreter:
 command: "/home/you/.hermes/hermes-agent/venv/bin/python3"
 ```
 
-The Electron app writes backend discovery state to:
+The installed fork writes its backend discovery file here. For a development build, set both `CONTEXT_WORKSPACE_BACKEND_STATE` and `CONTEXT_WORKSPACE_ELECTRON_CONTROL_STATE` to the corresponding files in `~/.context-workspace-dev/`.
 
 ```text
-~/.context-workspace/backend.json
+~/.athena-fork/backend.json
 ```
 
-(On Windows: `C:\Users\you\.context-workspace\backend.json`.)
+(On Windows: `C:\Users\you\.athena-fork\backend.json`.)
 
 Start the Athena desktop app before starting Hermes so the backend state file exists. If you run the backend directly on a fixed port, you can use `CONTEXT_WORKSPACE_BACKEND_URL` instead:
 
@@ -591,10 +548,10 @@ The bridge exposes tools for health checks, asking Hermes, Hermes memory reads/w
 Visible terminal tools require the Electron app itself, not only the FastAPI backend. Electron writes control discovery state to:
 
 ```text
-~/.context-workspace/electron-control.json
+~/.athena-fork/electron-control.json
 ```
 
-(On Windows: `C:\Users\you\.context-workspace\electron-control.json`.)
+(On Windows: `C:\Users\you\.athena-fork\electron-control.json`.)
 
 Set `CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL` only when you need to override this discovery file.
 
@@ -638,7 +595,7 @@ Use `context_workspace_spawn_agent` for user-requested Codex, OpenCode, or Claud
 
 Use `context_workspace_kill_terminal` to stop one live Athena PTY by terminal id or provider session id. Use `context_workspace_close_workspace` to close a workspace tab and stop its live embedded terminals.
 
-If visible spawning fails with an Electron control error, check `~/.context-workspace/electron-control.json` and restart the Athena desktop app.
+If visible spawning fails with an Electron control error, check `~/.athena-fork/electron-control.json` and restart the Athena desktop app.
 
 Athena owns these app-side tools. Hermes still owns its own config, `session_search`, and long-term memory writes.
 
@@ -654,7 +611,7 @@ Athena owns these app-side tools. Hermes still owns its own config, `session_sea
 ### Backend does not start
 
 Packaged releases use Athena's bundled backend. Check
-`~/.context-workspace/backend.json` for the captured startup error. For local
+`~/.athena-fork/backend.json` for the captured startup error. For local
 development, verify that backend dependencies are installed and Electron is
 using the expected Python:
 
@@ -719,7 +676,7 @@ If the app is launched through `npm run dev`, the embedded shell may inherit npm
 nvm is not compatible with the "npm_config_prefix" environment variable
 ```
 
-This comes from shell startup, not the terminal renderer. A narrow fix is to sanitize `npm_config_prefix` from the PTY environment before spawning embedded terminals.
+ATHENA Fork removes the inherited npm prefix before opening a terminal. If the warning persists, check your shell startup files for an explicit `npm_config_prefix` setting.
 
 ### Port conflicts
 
@@ -727,7 +684,7 @@ Electron asks the OS for a free backend port. Vite uses `127.0.0.1:5173` during 
 
 ## Notes For Contributors
 
-- Never write Athena state into the user's project directory; app state lives in `~/.context-workspace/`.
+- Keep app state in `~/.athena-fork/` for the installed fork and `~/.context-workspace-dev/` for development. Enabling Orchestrator mode creates a project-local mailbox under `.athena/orchestrator/`.
 - Do not overwrite user-owned `AGENTS.md`, `CLAUDE.md`, or tool configuration files without explicit opt-in.
 - Keep Hermes memory as the durable source of shared context.
 - Prefer adapter-specific behavior over assuming every agent CLI handles instructions the same way.
