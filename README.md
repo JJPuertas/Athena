@@ -290,6 +290,22 @@ The [GitHub checks](.github/workflows/pr-checks.yml) run on pull requests and pu
 
 For a release, check the [Orchestrator recovery cases](client/ORCHESTRATOR.md#recovery-and-compatibility) and the [terminal regression tests](client/tests/browser/terminal.spec.ts).
 
+### Preparing a Windows release
+
+Collect changes on `develop`. Start a release branch there once the changes are ready. From the repository root, with the full history and tags available, run the following command with Python 3.11 or newer.
+
+```bash
+python .github/release.py prepare minor
+```
+
+Choose `patch` for fixes, `minor` for compatible features, or `major` for breaking changes. The command updates the client manifest, lockfile, badge and release notes. It drafts the notes from commit subjects since the last version. The first run uses the [shipped 1.2.0 commit](https://github.com/JJPuertas/Athena/commit/c75559caf7c31f7c25f545f9abc9fb3b9ca031ed) as its starting point. Review the bullets above, commit the three files and merge the release through `develop` into `main`.
+
+The initial workflow-only setup runs the tests without releasing 1.2.0 again. After setup, a pull request to `main` checks that the version increased and the files agree. On a push to `main`, [the workflow](.github/workflows/release.yml) waits for that check and the Ubuntu and Windows tests. It builds the Windows x64 installer from the exact commit, verifies all three version strings, creates the public `vX.Y.Z` tag and attaches the unsigned installer and its SHA-256 file to a **draft** on GitHub Releases. A failed check stops the release. A direct push has already updated the branch when those checks run.
+
+Review the draft and check the downloaded installer before publishing. Compare the output of `Get-FileHash -Algorithm SHA256` for the installer with the attached checksum. Publishing and installation both require a separate manual decision. Back up the profile and active sessions before installing.
+
+If delivery was interrupted, rerun the failed job for that commit. It keeps matching uploads and stops on a conflicting tag, changed bytes or a public release. The manual **Release builds** workflow still builds Windows, Linux and macOS packages as downloadable workflow artifacts. It creates no tag or release.
+
 ## How Agent Sessions Work
 
 Athena's primary workflow is embedded, interactive agent sessions. The Electron main process launches terminal panes for shell, Hermes, Codex, OpenCode, Claude, Grok, and Gemini. The React UI renders those panes with `xterm.js`.

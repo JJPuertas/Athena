@@ -1,17 +1,44 @@
 name: Release builds
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  windows-draft:
+    name: Verify the Windows installer and create a draft
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/package
+
+      - name: Verify the installer and the packaged application
+        shell: pwsh
+        run: ./.github/verify-installer.ps1
+
+      # A public workflow artifact would expose the installer before review.
+      - name: Attach the installer and its SHA-256 directly to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ github.event.before }}
+        run: python -I .github/release.py draft "$env:BASE"
+
+  manual:
     name: Build ${{ matrix.label }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -20,80 +47,24 @@ jobs:
           - label: Linux AppImage
             os: ubuntu-latest
             artifact-name: athena-linux-appimage
-            artifact-path: |
-              client/release/*.AppImage
+            artifact-path: client/release/*.AppImage
           - label: Windows installer
             os: windows-latest
             artifact-name: athena-windows-installer
-            artifact-path: |
-              client/release/*.exe
+            artifact-path: client/release/*.exe
           - label: macOS DMG
             os: macos-latest
             artifact-name: athena-macos-dmg
-            artifact-path: |
-              client/release/*.dmg
-
+            artifact-path: client/release/*.dmg
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: client/package-lock.json
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
+      - uses: ./.github/actions/package
 
-      - name: Install backend bundling dependencies
-        run: python -m pip install -r backend/requirements-build.txt
-
-      - name: Install client dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Run client chat tests
-        working-directory: client
-        run: npm run test:chat
-
-      - name: Run client Electron tests
-        working-directory: client
-        run: npm run test:electron
-
-      - name: Build desktop package
-        working-directory: client
-        run: npm run dist -- --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact-name }}
           path: ${{ matrix.artifact-path }}
           if-no-files-found: error
-
-      - name: Attach artifacts to GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          files: ${{ matrix.artifact-path }}
-
-  publish:
-    name: Publish complete release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Publish after all platform packages are uploaded
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release edit "$RELEASE_TAG" --draft=false --latest
