@@ -133,6 +133,35 @@ def test_full_install(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_rechecking_healthy_voice_needs_no_spare_download_space(tmp_path, monkeypatch):
+    files = payloads()
+    with Server(files) as server:
+        manifest = make_manifest(server, files)
+        install.install(tmp_path, lambda _: None, manifest)
+        marker = tmp_path / "installed.json"
+        original = marker.stat().st_mtime_ns
+        server.requests.clear()
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: types.SimpleNamespace(free=0))
+        events, report = collect()
+        install.install(tmp_path, report, manifest)
+        assert not server.requests
+        assert events[-1]["done"] == events[-1]["total"]
+        assert marker.stat().st_mtime_ns == original
+        assert install.status(tmp_path)["installed"]
+
+
+def test_rechecking_voice_refuses_an_incomplete_manifest_even_if_installed(tmp_path):
+    files = payloads()
+    with Server(files) as server:
+        manifest = make_manifest(server, files)
+        install.install(tmp_path, lambda _: None, manifest)
+        incomplete = Manifest(manifest.model[:-1], manifest.cublas_wheel,
+                              manifest.cublas_members, manifest.cublas_digests)
+        with pytest.raises(ValueError, match="Incomplete voice manifest"):
+            install.install(tmp_path, lambda _: None, incomplete)
+        assert install.status(tmp_path)["installed"]
+
+
 def test_resume_sends_exact_range_and_appends(tmp_path):
     files = payloads()
     (tmp_path / "downloads").mkdir()

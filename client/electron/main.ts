@@ -350,7 +350,10 @@ if (singleInstanceLock) {
     if (process.platform === "darwin" && appIcon && app.dock) {
       app.dock.setIcon(appIcon);
     }
-    beginAthenaLaunch({ restoreAttemptPending: hasPendingEmbeddedTerminalRestoreAttempts() });
+    beginAthenaLaunch({
+      restoreAttemptPending: hasPendingEmbeddedTerminalRestoreAttempts(),
+      userData: app.getPath("userData"),
+    });
     // npm's real global prefix, so panes run the machine-wide agent installs (see terminal-env.ts). Until it answers,
     // npm's documented default is used.
     void resolveNpmGlobalPrefix();

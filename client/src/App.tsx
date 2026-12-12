@@ -694,10 +694,24 @@ export function App() {
     if (!restoreRequest) return;
     const requested = restoreRequest.workspace;
     const dismissals = restoreDismissalsRef.current;
+    let obsolete = false;
+    let retry: number | undefined;
     restoreRunningRef.current = true;
     desktop
       .restoreEmbeddedTerminals([requested.nativePath])
       .then((report) => {
+        if (obsolete) {
+          if (!report.inProgress && report.sessions.length) void refreshSessions();
+          return;
+        }
+        // Electron serializes restores. A busy reply did not attempt this project.
+        // Retry only the current request, never a closed or superseded tab.
+        if (report.inProgress) {
+          retry = window.setTimeout(() => {
+            setRestoreRequest(current => current === restoreRequest ? { workspace: requested, nonce: Date.now() } : current);
+          }, 750);
+          return;
+        }
         const nextSessions = applyEmbeddedSessionRenames(report.sessions, sessionRenamesRef.current);
         setEmbeddedSessions((current) => {
           const byId = new Map(current.map((session) => [session.id, session]));
@@ -705,8 +719,6 @@ export function App() {
           const merged = Array.from(byId.values());
           return sameEmbeddedSessions(current, merged) ? current : merged;
         });
-        // Another restore was still running, so this one has no news about the saved agents.
-        if (report.inProgress) return;
         const key = workspaceKey(requested);
         setRestoreProblem((current) => {
           const sameProject = current !== null && workspaceKey(current.workspace) === key;
@@ -721,9 +733,15 @@ export function App() {
         void refreshSessions();
       })
       .finally(() => {
+        if (obsolete || retry !== undefined) return;
         restoreRunningRef.current = false;
         setRestoreRetrying(false);
       });
+    return () => {
+      obsolete = true;
+      if (retry !== undefined) window.clearTimeout(retry);
+      restoreRunningRef.current = false;
+    };
   }, [refreshSessions, restoreRequest]);
 
   // While the dialog waits for a project's folder (a drive that is not plugged in), look for it every few seconds:
@@ -748,6 +766,10 @@ export function App() {
   // Cancel keeps the saved agents for the next time the project is opened: nothing to tell the main process.
   function dismissRestoreProblem() {
     restoreDismissalsRef.current += 1;
+    if (restoreProblem) {
+      const key = workspaceKey(restoreProblem.workspace);
+      setRestoreRequest(current => current && workspaceKey(current.workspace) === key ? null : current);
+    }
     setRestoreProblem(null);
     setRestoreRetrying(false);
   }
@@ -959,6 +981,7 @@ export function App() {
     const key = workspaceKey(tab);
     clearWorkspaceAttention(tab);
     // Also reached from a listener registered once, so it reads the dialog through the updater.
+    setRestoreRequest(current => current && workspaceKey(current.workspace) === key ? null : current);
     setRestoreProblem((current) => (current && workspaceKey(current.workspace) === key ? null : current));
     const workspaceSessionIds = embeddedSessionsRef.current
       .filter((session) => sameWorkspacePath(session.workspace, tab.nativePath))

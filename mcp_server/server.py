@@ -18,6 +18,10 @@ TOOL_FUNCTIONS: dict[str, Callable[..., Any]] = {tool.__name__: tool for tool in
 
 
 def main() -> None:
+    # Windows pipes can default to a legacy code page, but the client exchanges UTF-8.
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     _debug("server starting")
     for line in sys.stdin:
         if not line.strip():

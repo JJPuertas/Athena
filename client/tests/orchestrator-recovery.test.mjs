@@ -316,6 +316,28 @@ test("legacy drafts remain provisional and never count as verification", async t
   assert.ok(!x.row().verifiedAt);
 });
 
+test("a failed backup after a primary write recovers without restarting or relaunching the worker", async t => {
+  const x = await laboratory(t);
+  const backup = x.paths.statePath + ".bak";
+  const spawn = x.host.spawnWorker;
+  x.host.spawnWorker = async (...args) => {
+    const pane = await spawn(...args);
+    // Let the launch intent finish. Interrupt only the subsequent mirror write.
+    fs.unlinkSync(backup);
+    fs.mkdirSync(backup);
+    return pane;
+  };
+  await x.start();
+  assert.ok(board(x).recovery);
+  assert.equal(x.row().state, "dispatched");
+  fs.rmdirSync(backup);
+  await x.tick(3);
+  assert.equal(board(x).recovery, null);
+  assert.equal(fs.readFileSync(backup, "utf8"), fs.readFileSync(x.paths.statePath, "utf8"));
+  assert.equal(x.launches.length, 1);
+  assert.equal(x.to("worker-1").length, 0);
+});
+
 test("truncate state and reopen twice: preserve damaged bytes, keep ownership and never redispatch", async t => {
   const x = await laboratory(t);
   await x.start();
@@ -670,6 +692,16 @@ test("missing references, cycles and unsuccessful dependencies explain refusal",
   assert.match(x.row(b).reason, /cycl/i);
   assert.match(x.row(third).reason, /missing|unknown/i);
   assert.equal(x.row("04-codex-other.md").state, "not-dispatched");
+});
+
+test("a dependency with a different spelling is refused even on a case-insensitive drive", async t => {
+  const x = await laboratory(t);
+  await x.start(work("protocol: 2\n"));
+  const dependent = "02-claude-check.md";
+  await x.start(work("protocol: 2\ndepends-on: " + first.toUpperCase() + "\n"), dependent);
+  assert.equal(x.row(dependent)?.state, "not-dispatched");
+  assert.match(x.row(dependent).reason, /Missing dependency/);
+  assert.equal(x.launches.length, 1);
 });
 
 test("a stop, late reply or engine-generated error cannot unlock synthesis", async t => {

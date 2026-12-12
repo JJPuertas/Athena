@@ -9,6 +9,7 @@ const HEADER_LINE_PATTERN = /^([A-Za-z-]+)\s*:\s*(.*)$/;
 const HEADER_KEYS: ReadonlySet<string> = new Set(["model", "effort", "fresh", "context-from", "depends-on", "protocol", "objective", "edits", "stop"]);
 export const DEFAULT_MODEL = "default";
 export const AMBIGUOUS_STOP = "Ambiguous stop. Publish stop: true alone in a separate numbered file.";
+export const REPLY_CHANGED = "Reply changed. Review a new task.";
 
 export type ParsedTaskFile = {
   file: string;

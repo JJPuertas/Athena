@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -41,6 +42,29 @@ def test_codex_uses_conversation_events_without_duplicates_or_tools(tmp_path: Pa
     assert second["messages"][:2] == first["messages"]
     assert second["messages"][-1]["text"] == "next"
     assert second["revision"] != first["revision"]
+
+
+def test_codex_ignores_invalid_event_type_and_keeps_later_turns(tmp_path: Path) -> None:
+    write_jsonl(tmp_path / ".codex/sessions/rollout-chat.jsonl", [
+        {"type": "event_msg", "payload": {"type": [], "message": "invalid"}},
+        {"type": "event_msg", "payload": {"type": "agent_message", "message": "valid"}},
+    ])
+    assert [m["text"] for m in read_chat_messages("codex", "chat", home_dir=tmp_path)["messages"]] == ["valid"]
+
+
+def test_chat_cache_bounds_both_codex_streams_after_appends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / ".codex/sessions/rollout-chat.jsonl"
+    monkeypatch.setattr(chat, "MAX_TEXT_CHARS", 80)
+    write_jsonl(path, [])
+    for turn in ("a", "b", "c"):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": turn * 60}}) + "\n")
+            handle.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": turn * 60}}) + "\n")
+        snapshot = read_chat_messages("codex", "chat", home_dir=tmp_path)
+    assert [m["text"] for m in snapshot["messages"]] == ["b" * 20, "c" * 60]
+    cached = next(iter(chat._files.values()))
+    for stream in (cached.messages, cached.fallback):
+        assert sum(len(m["text"]) for m in stream) <= 80
 
 
 def test_codex_response_item_only_sessions_are_readable(tmp_path: Path) -> None:
@@ -106,6 +130,16 @@ def test_hermes_reads_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"messages": [{"role": "system", "content": "hidden"}, {"role": "assistant", "content": "answer"}]}))
     assert [m["text"] for m in read_chat_messages("hermes", "chat", home_dir=tmp_path)["messages"]] == ["answer"]
+
+
+def test_hermes_preserves_last_good_chat_when_messages_are_null(tmp_path: Path) -> None:
+    path = tmp_path / ".hermes/sessions/session_chat.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"messages": [{"role": "assistant", "content": "answer"}]}))
+    before = read_chat_messages("hermes", "chat", home_dir=tmp_path)
+    assert before["messages"][0]["text"] == "answer"
+    path.write_text('{"messages": null}')
+    assert read_chat_messages("hermes", "chat", home_dir=tmp_path) == before
 
 
 def test_opencode_groups_text_parts_and_excludes_reasoning(tmp_path: Path) -> None:
@@ -268,6 +302,26 @@ def test_unchanged_files_are_served_from_cache_and_appends_parse_only_new_record
     # A rewritten (not appended) file is re-read from scratch.
     write_jsonl(path, [{"type": "event_msg", "payload": {"type": "agent_message", "message": "rewritten " + "y" * 300}}] * 60)
     assert {m["text"] for m in read_chat_messages("codex", "cache", home_dir=tmp_path)["messages"]} == {"rewritten " + "y" * 300}
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_rewritten_history_with_same_trailing_record_refreshes_old_turns(tmp_path: Path, replace: bool) -> None:
+    path = tmp_path / ".claude/projects/project/chat.jsonl"
+    last = {"message": {"role": "assistant", "content": "unchanged answer" * 10}}
+    write_jsonl(path, [{"message": {"role": "user", "content": "first"}}, last])
+    before = read_chat_messages("claude", "chat", home_dir=tmp_path)
+    mtime = path.stat().st_mtime_ns
+    target = path.with_suffix(".tmp") if replace else path
+    entries = [{"message": {"role": "user", "content": "fixed"}}, last]
+    if replace:
+        entries.append({"message": {"role": "user", "content": "added"}})
+    write_jsonl(target, entries)
+    os.utime(target, ns=(mtime, mtime + 2_000_000_000))
+    if replace:
+        target.replace(path)
+    after = read_chat_messages("claude", "chat", home_dir=tmp_path)
+    assert after["messages"][0]["text"] == "fixed"
+    assert after["revision"] != before["revision"]
 
 
 def test_hermes_root_is_not_resolved_on_every_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

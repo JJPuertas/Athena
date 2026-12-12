@@ -45,7 +45,7 @@ _FLAT_CONTEXT_TASK = re.compile(rf"\s(?:Current task|Task): (.*?)\s+{_CONTEXT_TA
 
 @dataclass
 class _FileState:
-    signature: tuple[int, int]
+    signature: tuple[int, int, int]  # mtime, size, file id
     # Next unparsed byte, and the bytes just before it (append-only JSONL).
     offset: int
     anchor: bytes
@@ -176,7 +176,10 @@ def _parse_jsonl(data: bytes, start: int, provider: str, messages: list[dict[str
             if not isinstance(payload, dict):
                 continue
             if entry.get("type") == "event_msg":
-                role = {"user_message": "user", "agent_message": "assistant"}.get(payload.get("type"))
+                event = payload.get("type")
+                if event not in ("user_message", "agent_message"):
+                    continue
+                role = "user" if event == "user_message" else "assistant"
                 message = _message(key, role, payload.get("message"), timestamp)
             elif entry.get("type") == "response_item" and payload.get("type") == "message":
                 item = _message(key, payload.get("role"), _text(payload.get("content")), timestamp)
@@ -205,7 +208,7 @@ def _read_jsonl(path: Path, provider: str, size: int, previous: _FileState | Non
                 messages, fallback = list(previous.messages), list(previous.fallback)
                 offset = _parse_jsonl(data[ANCHOR_BYTES:], previous.offset, provider, messages, fallback)
                 anchor = data[:offset - previous.offset + ANCHOR_BYTES][-ANCHOR_BYTES:]
-                return _FileState(previous.signature, offset, anchor, messages[-MAX_MESSAGES:], fallback[-MAX_MESSAGES:], previous.snapshot)
+                return _FileState(previous.signature, offset, anchor, _bounded(messages), _bounded(fallback), previous.snapshot)
         start = max(0, size - MAX_READ_BYTES)
         handle.seek(start)
         data = handle.read(size - start)
@@ -215,11 +218,11 @@ def _read_jsonl(path: Path, provider: str, size: int, previous: _FileState | Non
         # Never parse a partial first record from the bounded tail.
         newline = data.find(b"\n")
         if newline < 0:
-            return _FileState((0, 0), start, b"", messages, fallback, {})
+            return _FileState((0, 0, 0), start, b"", messages, fallback, {})
         start += newline + 1
         data = data[newline + 1:]
     offset = _parse_jsonl(data, start, provider, messages, fallback)
-    return _FileState((0, 0), offset, data[:offset - start][-ANCHOR_BYTES:], messages[-MAX_MESSAGES:], fallback[-MAX_MESSAGES:], {})
+    return _FileState((0, 0, 0), offset, data[:offset - start][-ANCHOR_BYTES:], _bounded(messages), _bounded(fallback), {})
 
 
 def _hermes_messages(path: Path, size: int) -> list[dict[str, Any]] | None:
@@ -229,8 +232,10 @@ def _hermes_messages(path: Path, size: int) -> list[dict[str, Any]] | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
         return None  # Caught mid-rewrite; keep what was read last.
+    if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+        return None
     messages = []
-    for index, entry in enumerate(data.get("messages", []) if isinstance(data, dict) else []):
+    for index, entry in enumerate(data["messages"]):
         if isinstance(entry, dict):
             item = _message(f"hermes-{index}", entry.get("role", entry.get("type")), _text(entry.get("content")), entry.get("timestamp"))
             if item:
@@ -248,7 +253,7 @@ def _file_snapshot(provider: str, session_id: str, home: Path, workspace: Path |
         return _not_created()
     try:
         stat = path.stat()
-        signature = (stat.st_mtime_ns, stat.st_size)
+        signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
         with _lock:
             previous = _files.get(str(path))
         # Unchanged file: no read, no parse, no re-hash.
@@ -258,9 +263,13 @@ def _file_snapshot(provider: str, session_id: str, home: Path, workspace: Path |
             messages = _hermes_messages(path, stat.st_size)
             if messages is None:
                 return previous.snapshot if previous else {"messages": [], "revision": ""}
-            state = _FileState(signature, 0, b"", messages, [], _snapshot(messages))
+            # Hermes rewrites the whole file, so only its bounded snapshot is reusable.
+            state = _FileState(signature, 0, b"", [], [], _snapshot(messages))
         else:
-            state = _read_jsonl(path, provider, stat.st_size, previous)
+            # A rewrite can keep the last record intact while changing earlier turns.
+            # Only reuse an append anchor if the same file actually grew.
+            growing = previous and stat.st_size > previous.signature[1] and stat.st_ino == previous.signature[2]
+            state = _read_jsonl(path, provider, stat.st_size, previous if growing else None)
             # Codex records messages twice. Prefer its conversation events when present.
             visible = state.messages or state.fallback
             unchanged = previous is not None and visible == (previous.messages or previous.fallback)

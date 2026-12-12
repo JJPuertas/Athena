@@ -167,6 +167,17 @@ def test_claude_discovers_default_switcher_and_account_homes(tmp_path: Path) -> 
     assert adapter.read_identity(homes[1]).stable_id == "org-1:acct-b"
 
 
+@pytest.mark.parametrize("profiles", [[{"name": "work"}], {"bad": {"config_dir": "invalid\0path"}}])
+def test_invalid_switcher_profiles_do_not_hide_the_default_claude_account(tmp_path: Path, profiles) -> None:
+    write_claude_home(tmp_path / ".claude", account_uuid="acct-a", email="a@example.com",
+                      expires_at_ms=future_ms(), metadata=tmp_path / ".claude.json")
+    switcher = tmp_path / ".config" / "claude-account-switcher"
+    switcher.mkdir(parents=True)
+    (switcher / "profiles.json").write_text(json.dumps({"profiles": profiles}), encoding="utf-8")
+    adapter = ClaudeUsageAdapter(home_dir=tmp_path, env={})
+    assert [home.label for home in adapter.discover_homes()] == ["default"]
+
+
 def test_claude_identity_reports_expired_and_missing_logins(tmp_path: Path) -> None:
     write_claude_home(tmp_path / "old", account_uuid="acct-a", email="a@example.com", expires_at_ms=int((time.time() - 60) * 1000))
     (tmp_path / "gone").mkdir()

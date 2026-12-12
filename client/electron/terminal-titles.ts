@@ -29,7 +29,11 @@ export function taskTitle(value: unknown): string | undefined {
   const text = value.slice(0, 8192).trim();
   const task = text.match(/^(?:Current task|Task):[ \t]*(.+)$/im)?.[1]?.trim() ?? text;
   if (/^(?:[/#<]|You are (?:running|working) (?:in|inside)|Context Workspace|ATHENA (?:context|handoff)|(?:codex|claude|grok|gemini|opencode) session$)/i.test(task)) return;
-  const words = task.replace(/^[¿¡]+/, "").replace(opener, "").split(/\r?\n|[.!?;](?:\s|$)/, 1)[0]
+  // Keep the task, not a pasted value or fragments of a quoted path containing spaces.
+  const safe = task
+    .replace(/(?:^|\s)(?:--?)?(?:api[_ -]?key|(?:access[_ -]?)?token|password|contraseña|secret|authorization)\s*[:=][\s\S]*$/i, "")
+    .replace(/(["'\x60])(?:[a-z]:[\\/]|[\\/]|~[\\/])[^"'\x60\r\n]*\1/gi, " ");
+  const words = safe.replace(/^[¿¡]+/, "").replace(opener, "").split(/\r?\n|[.!?;](?:\s|$)/, 1)[0]
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069*`]+/g, " ")
     .trim().split(/\s+/)
     .filter(word => word.length <= 46 && !/[:=\\/@]|^sk-|^gh[pousr]_/i.test(word)).slice(0, 7);

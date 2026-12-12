@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
+import { isWindowsPath, normalizeComparablePath } from "./platform.js";
 import { isOrchestratorId } from "./orchestrator.js";
 import { matchesLaunchAttempt, validBinding, type WorkerBinding } from "./orchestrator-workers.js";
 import { isAgentEffort, isOrchestratorRepliesPath, type AgentEffort } from "./terminal-launch.js";
@@ -45,8 +46,8 @@ const RESTORABLE_KINDS: ReadonlySet<string> = new Set(["shell", "hermes", "codex
 export function restorableTerminalFromJson(value: unknown): RestorableTerminal | null {
   if (!value || typeof value !== "object") return null;
   const item = value as Partial<RestorableTerminal>;
-  const valid = typeof item.id === "string"
-    && typeof item.workspace === "string"
+  const valid = typeof item.id === "string" && item.id.trim().length > 0
+    && typeof item.workspace === "string" && item.workspace.trim().length > 0
     && typeof item.title === "string"
     && typeof item.createdAt === "string"
     && typeof item.kind === "string"
@@ -646,6 +647,18 @@ type CodexSessionIdentity = { sessionId: string | null; cwd: string | null };
 const CODEX_IDENTITY_CACHE_MAX_ENTRIES = 256;
 const codexIdentityCache = new Map<string, { birthtimeMs: number; mtimeMs: number; size: number; identity: CodexSessionIdentity }>();
 
+// A newly discovered rollout can precede Codex's SQLite entry. Reuse its exact
+// identity without scanning the user's history again or guessing from a file name.
+export function discoveredCodexRollout(workspace: string, sessionId: string): string | undefined {
+  let match: string | undefined;
+  for (const [file, { identity }] of codexIdentityCache) {
+    if (identity.sessionId !== sessionId || !identity.cwd || !samePath(identity.cwd, workspace)) continue;
+    if (match) return undefined;
+    match = file;
+  }
+  return match;
+}
+
 /**
  * Discovery polls the same few rollout files every 750 ms. Their identity
  * comes from the session_meta header of an append-only log, so a complete
@@ -759,7 +772,12 @@ function restoreWorkspaceSet(workspaces?: string[]): Set<string> | null {
 
 function normalizeRestoreWorkspace(workspace: string): string {
   try {
-    return path.resolve(workspace);
+    // Match the project catalog even when a Windows drive is reopened with
+    // different case or its WSL spelling. Keep POSIX project names distinct.
+    if (isWindowsPath(workspace) || /^[\\/]{2}/.test(workspace)) {
+      return normalizeComparablePath(path.win32.normalize(workspace));
+    }
+    return normalizeComparablePath(workspace.startsWith("/") ? path.posix.normalize(workspace) : path.resolve(workspace));
   } catch {
     return workspace;
   }

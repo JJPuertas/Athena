@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import sys
 from pathlib import Path
 
@@ -15,6 +17,25 @@ import server
 import tools
 import client as mcp_client
 from config import Settings
+
+
+def test_stdio_round_trips_utf8_over_windows_legacy_pipes(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompt = "Revisión de música 🎵"
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"text": prompt}}}
+    sent = io.BytesIO((json.dumps(request, ensure_ascii=False) + "\n").encode())
+    received = io.BytesIO()
+
+    async def echo(text):
+        assert text == prompt
+        return "Listo ✅"
+
+    monkeypatch.setitem(server.TOOL_FUNCTIONS, "echo", echo)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(sent, encoding="cp1252"))
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(received, encoding="cp1252"))
+    server.main()
+    result = json.loads(received.getvalue())["result"]
+    assert not result["isError"] and result["content"][0]["text"] == "Listo ✅"
 
 
 def test_tool_schema_resolves_future_annotations() -> None:
@@ -337,6 +358,65 @@ def test_close_workspace_posts_to_electron_control(monkeypatch: pytest.MonkeyPat
 
     assert result["closed"] is True
     assert calls == [("/workspaces/close", {"project_dir": str(tmp_path)})]
+
+
+@pytest.mark.parametrize("count", [0, -1, 1.5, True, 9])
+def test_invalid_spawn_count_fails_before_any_workspace_or_terminal_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, count,
+) -> None:
+    monkeypatch.setattr(tools, "ContextWorkspaceElectronClient", lambda: pytest.fail("unexpected control request"))
+    with pytest.raises(ValueError, match="count"):
+        asyncio.run(tools.context_workspace_spawn_terminal(str(tmp_path), count=count))
+    with pytest.raises(ValueError, match="count"):
+        asyncio.run(tools.context_workspace_spawn_terminals_batch(
+            str(tmp_path), [{"kind": "codex"}, {"kind": "codex", "count": count}], open_workspace=True,
+        ))
+
+
+def test_compatible_batch_specs_do_not_merge_past_electron_request_limit() -> None:
+    specs = [{"kind": "codex", "count": n} for n in (5, 5, 3)]
+    assert [group["count"] for group in tools._group_batch_spawn_specs(specs)] == [5, 8]
+
+
+def test_live_terminal_filter_handles_equivalent_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class FakeControl:
+        async def get(self, path):
+            return {"terminals": [
+                {"id": "wanted", "workspace": tmp_path.as_posix() + "/"},
+                {"id": "other", "workspace": str(tmp_path / "subdirectory")},
+                {"id": "missing"},
+            ]}
+
+    monkeypatch.setattr(tools, "ContextWorkspaceElectronClient", FakeControl)
+    result = asyncio.run(tools.context_workspace_list_live_terminals(str(tmp_path)))
+    assert [terminal["id"] for terminal in result["terminals"]] == ["wanted"]
+
+
+def test_partial_spawn_reports_running_ids_without_repeating_the_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls = []
+
+    async def post(self, url: str, **kwargs):
+        calls.append(kwargs["json"]["kind"])
+        request = mcp_client.httpx.Request("POST", url)
+        if len(calls) == 1:
+            return mcp_client.httpx.Response(200, request=request, json={"sessions": [{"id": "pane-1"}]})
+        return mcp_client.httpx.Response(500, request=request, json={
+            "sessions": [{"id": "pane-2", "initialTask": "private instructions"}],
+            "error": "failed", "failed": {"id": "not-running"},
+        })
+
+    monkeypatch.setattr(mcp_client, "get_electron_control_url", lambda settings: "http://localhost:1234")
+    monkeypatch.setattr(mcp_client, "get_electron_control_token", lambda settings: None)
+    monkeypatch.setattr(mcp_client.httpx.AsyncClient, "post", post)
+    result = server._call_tool_response(1, "context_workspace_spawn_terminals_batch", {
+        "project_dir": str(tmp_path),
+        "specs": [{"kind": "codex"}, {"kind": "claude", "count": 2}, {"kind": "gemini"}],
+    })["result"]
+    assert result["isError"] is True
+    assert calls == ["codex", "claude"]
+    text = result["content"][0]["text"]
+    assert "pane-1" in text and "pane-2" in text
+    assert "private instructions" not in text and "not-running" not in text
 
 
 def test_spawn_terminals_batch_groups_compatible_specs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

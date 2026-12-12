@@ -773,6 +773,26 @@ def test_provider_sql_workspace_filter_uses_filesystem_case_semantics() -> None:
         connection.close()
 
 
+@pytest.mark.parametrize(("workspace", "stored"), [
+    ("D:/música", "D:/MÚSICA/Composición"),
+    ("D:/projects", r"\\?\D:\Projects\child"),
+    ("//files/team", r"\\?\UNC\files\team\demo"),
+])
+def test_native_index_finds_windows_project_variants(tmp_path: Path, workspace: str, stored: str) -> None:
+    path = tmp_path / "index.sqlite"
+    with sqlite3.connect(path) as connection:
+        connection.execute("create table sessions (cwd text)")
+        connection.executemany("insert into sessions values (?)", [(stored,), (workspace + "-other",)])
+    sql, params = agent_sessions._workspace_sql_filter("cwd", workspace)
+    assert agent_sessions._query_sqlite(path, f"select cwd from sessions where {sql}", params) == [(stored,)]
+    assert agent_sessions._same_or_descendant_path(stored, workspace)
+
+
+def test_out_of_range_provider_timestamps_fall_back_to_the_epoch() -> None:
+    for value in ("NaN", "inf", "1e27", 2**63 - 1):
+        assert agent_sessions._from_epoch(value) == "1970-01-01T00:00:00Z"
+
+
 def test_explicit_hermes_workspace_cannot_fall_through_to_stale_hints() -> None:
     metadata = {
         "workspace": "/Work/Other",

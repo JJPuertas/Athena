@@ -129,6 +129,35 @@ test("receipt needs independent, correlated acceptance and changed inputs revoke
   assert.equal(view(x).verified, 0, "a changed task also invalidates the proof");
 });
 
+test("a changed reply cannot appear as current evidence or be exported from a stale board", async t => {
+  const x = await laboratory(t);
+  writeBrief(x);
+  await x.start(v2());
+  const text = publish(x);
+  await x.tick(3);
+  review(x);
+  await x.tick();
+  const accepted = view(x);
+  assert.equal(accepted.verified, 1);
+  x.reply(first, text.replace("45 minutes", "63 minutes"));
+  const notes = path.join(x.paths.dir, "handoffs", first);
+  await assert.rejects(x.engine.action({ ...accepted, kind: "prepare", file: first }), /changed/i);
+  assert.equal(fs.existsSync(notes), false);
+  await x.tick();
+  const task = view(x).tasks[0];
+  assert.equal(view(x).verified, 0);
+  assert.match(task.label, /reply changed/i);
+  assert.equal(task.sha256, null);
+  assert.equal(task.evidence, "");
+  assert.equal(task.publication, null);
+  assert.doesNotMatch(fs.readFileSync(x.paths.statusPath, "utf8"), /45 minutes|SHA-256:/);
+  assert.doesNotMatch(fs.readFileSync(path.join(x.paths.dir, "outcome.md"), "utf8"), /Overnight time is valid/);
+  x.reply(first, text);
+  await x.tick();
+  assert.equal(view(x).verified, 1);
+  assert.equal(view(x).tasks[0].sha256, accepted.tasks[0].sha256);
+});
+
 test("a disagreement needs a discriminating check even after recovery and review deletion", async t => {
   const x = await laboratory(t);
   writeBrief(x);

@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { OrchestratorMailboxPaths } from "./orchestrator.js";
-import { completeBody, parseTaskContent, parseTaskFileName } from "./orchestrator-protocol.js";
+import { completeBody, parseTaskContent, parseTaskFileName, REPLY_CHANGED } from "./orchestrator-protocol.js";
 import type { TaskRecord } from "./orchestrator-state.js";
 import { digest, METADATA_LIMIT, OversizedMailboxFile, regularText, rememberOversize } from "./orchestrator-store.js";
 import { publicSummary } from "./orchestrator-view.js";
@@ -67,7 +67,7 @@ async function inspectResult(
 ): Promise<Review> {
   const result = await regularText(path.join(paths.repliesDir, file));
   const body = result && row.attempt ? completeBody(result, file, row.attempt) : null;
-  if (!result || !body || digest(result) !== row.resultDigest) return { reviewIssue: "Reply changed. Review a new task." };
+  if (!result || !body || digest(result) !== row.resultDigest) return { reviewIssue: REPLY_CHANGED };
   // A synthesis may consume a complete result before the coordinator reviews
   // it. Validate the assignment as well as the response at that point.
   const task = await regularText(path.join(paths.tasksDir, file));
@@ -194,7 +194,7 @@ export async function reconcileReview(
   if (candidate) {
     try { next = issues.has(file) ? { reviewIssue: issues.get(file) } : await inspectResult(paths, plan, file, row, now); }
     catch (error) { next = { reviewIssue: rememberOversize(issues, error) }; }
-    if (missing && next.verdict !== "reject") next = { reviewIssue: "Dependency needs review: " + missing };
+    if (missing && next.verdict !== "reject" && next.reviewIssue !== REPLY_CHANGED) next = { reviewIssue: "Dependency needs review: " + missing };
     if (!next.reviewIssue && next.verdict !== "reject" && next.verdict !== "conflict") usable.add(file);
   }
   const changed = row.decision !== next.decision || row.verdict !== next.verdict || row.verification !== next.verification ||

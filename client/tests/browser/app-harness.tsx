@@ -161,6 +161,7 @@ type Unrestored = Awaited<ReturnType<typeof desktop.restoreEmbeddedTerminals>>["
 const restore = {
   saved: [] as SavedPane[],
   missingFolders: [] as string[],
+  busyResponses: 0,
   // What the next restore reports instead of restoring anything (agents that did not start).
   failNext: null as Unrestored | null,
   calls: [] as string[],
@@ -169,6 +170,10 @@ const restore = {
 desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = []) => {
   const workspace = allowedWorkspaces[0];
   restore.calls.push(workspace);
+  if (restore.busyResponses > 0) {
+    restore.busyResponses--;
+    return { sessions: [], unrestored: [], inProgress: true };
+  }
   if (restore.failNext) {
     const unrestored = restore.failNext;
     restore.failNext = null;

@@ -27,10 +27,9 @@ export async function publishStop(paths: OrchestratorMailboxPaths, view: Orchest
   return parsed;
 }
 
-export async function prepareHandover(paths: OrchestratorMailboxPaths, view: OrchestratorSnapshot, file: string) {
+function handoverDocument(view: OrchestratorSnapshot, file: string): string {
   const task = view.tasks.find(t => t.file === file);
   if (!task || !parseTaskFileName(file) || !task.attempt) throw new Error("Task unavailable.");
-  const dir = await ensureDirectory(paths.dir, "handoffs");
   const lines = [
     "# Handover for " + task.role, "",
     view.objective, view.limits, view.acceptance,
@@ -53,5 +52,17 @@ export async function prepareHandover(paths: OrchestratorMailboxPaths, view: Orc
     if (row.dependencies.length) lines.push("Depends on: " + row.dependencies.join(", "));
     if (!row.verified) lines.push("Unverified. Check independently.");
   }
-  await atomicText(path.join(dir, file), lines.join("\n") + "\n", true);
+  return lines.join("\n") + "\n";
+}
+
+export async function prepareHandover(
+  paths: OrchestratorMailboxPaths, view: OrchestratorSnapshot, file: string, current: OrchestratorSnapshot,
+) {
+  const document = handoverDocument(current, file);
+  // Ignore unrelated changes, including live activity timestamps.
+  if (current !== view && document !== handoverDocument(view, file)) {
+    throw new Error("The mailbox changed. Review the current board.");
+  }
+  const dir = await ensureDirectory(paths.dir, "handoffs");
+  await atomicText(path.join(dir, file), document, true);
 }

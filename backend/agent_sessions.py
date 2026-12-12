@@ -1545,6 +1545,9 @@ def _iter_sqlite(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> Gener
             uri = uri.replace("file://", "file:////", 1)
         connection = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=0.25)
         try:
+            # SQLite's built-in lower() only handles ASCII. Match Python's path
+            # comparison for Windows folders with accents before the row limit.
+            connection.create_function("athena_lower", 1, str.lower, deterministic=True)
             yield from connection.execute(sql, params)
         finally:
             connection.close()
@@ -1594,11 +1597,13 @@ def _workspace_sql_filter(column_expression: str, workspace: str | Path) -> tupl
     """Build a literal-safe workspace/descendant predicate for native indexes."""
     slashed_expression = f"replace(trim(coalesce({column_expression}, '')), char(92), '/')"
     sensitive_expression = f"rtrim({slashed_expression}, '/')"
-    insensitive_expression = f"lower({sensitive_expression})"
     clauses: list[str] = []
     params: list[str] = []
     for candidate, case_insensitive in _sql_workspace_candidates(workspace):
-        expression = insensitive_expression if case_insensitive else sensitive_expression
+        expression = sensitive_expression
+        if case_insensitive:
+            lower = "lower" if candidate.isascii() else "athena_lower"
+            expression = f"{lower}({expression})"
         if candidate == "/":
             # rtrim('/') is empty, so root must inspect the untrimmed spelling.
             clauses.append(f"substr({slashed_expression}, 1, 1) = '/'")
@@ -1622,6 +1627,9 @@ def _sql_workspace_candidates(workspace: str | Path) -> list[tuple[str, bool]]:
     drive = re.match(r"^([a-z]):(?:/(.*))?$", comparable, re.IGNORECASE)
     if drive:
         add(f"/mnt/{drive.group(1).lower()}{f'/{drive.group(2)}' if drive.group(2) else ''}", True)
+        add(f"//?/{comparable.rstrip('/')}", True)
+    elif comparable.startswith("//"):
+        add(f"//?/unc/{comparable[2:]}", True)
     return sorted(values.values(), key=lambda item: (item[1], item[0]))
 
 
@@ -1637,6 +1645,11 @@ def _normalize_path(value: str | Path) -> str:
     slashed = str(value).strip().replace("\\", "/")
     if not slashed:
         return ""
+    # Native Windows providers sometimes persist the extended-length spelling.
+    if slashed[:8].lower() == "//?/unc/":
+        slashed = "//" + slashed[8:]
+    elif re.match(r"^//\?/[a-zA-Z]:/", slashed):
+        slashed = slashed[4:]
 
     # Windows drives and their WSL mount spellings share case-insensitive
     # identity. Preserve a root slash so C:/ never degrades into drive-relative
@@ -1686,12 +1699,12 @@ def _date_sort_key(value: str) -> datetime:
 def _from_epoch(value: Any) -> str:
     try:
         number = float(value)
-    except (TypeError, ValueError):
-        number = 0
-    if number <= 0:
-        return datetime.fromtimestamp(0, timezone.utc).isoformat().replace("+00:00", "Z")
-    seconds = number / 1000 if number >= 10_000_000_000 else number
-    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+        seconds = number / 1000 if number >= 10_000_000_000 else number
+        stamp = datetime.fromtimestamp(max(0, seconds), timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        # A damaged timestamp in one provider's index must not hide all sessions.
+        stamp = datetime.fromtimestamp(0, timezone.utc)
+    return stamp.isoformat().replace("+00:00", "Z")
 
 
 def _parse_opencode_model(value: str | None) -> str | None:

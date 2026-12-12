@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { OrchestratorMailboxPaths, OrchestratorPane } from "./orchestrator.js";
 import { SEND_LIMIT, type Delivery } from "./orchestrator-delivery.js";
-import { AMBIGUOUS_STOP, parseTaskFileName, type TaskContent } from "./orchestrator-protocol.js";
+import { AMBIGUOUS_STOP, parseTaskFileName, REPLY_CHANGED, type TaskContent } from "./orchestrator-protocol.js";
 import type { Plan } from "./orchestrator-review.js";
 import type { MailboxState, TaskRecord } from "./orchestrator-state.js";
 import type { OrchestratorSnapshot, OrchestratorTaskView, OrchestratorWorkerView } from "./orchestrator-view-types.js";
@@ -107,7 +107,7 @@ export function projectSnapshot(
     const fileIssue = box.fileIssues.get(file) ?? null;
     // Keep the receipt on disk for revalidation, but never present an older
     // digest or its evidence as the content of an unreadable publication.
-    const receipt = fileIssue || box.recovery ? undefined : task;
+    const receipt = fileIssue || box.recovery || task?.reviewIssue === REPLY_CHANGED ? undefined : task;
     // v1 checkpoints predate the publication field. Infer that receipt only
     // in the view so mailboxes already migrated to v2 are covered as well.
     const legacy = receipt?.state === "replied" && receipt.protocol === undefined &&

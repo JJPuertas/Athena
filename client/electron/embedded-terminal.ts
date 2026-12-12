@@ -52,11 +52,13 @@ import { getControlState } from "./control-server.js";
 import { dictationSubmitError, planDictationSubmit } from "./dictation-submit.js";
 import { PaneInputGate } from "./agent-message-transport.js";
 import { isTerminalRestorePaused, readAthenaLaunchState } from "./launch-state.js";
+import { readProfileJson, writeProfileJson } from "./profile-json.js";
 import {
   launchStaggerDelayMs,
   reserveLaunchAdmission,
   settleLaunchAdmission,
 } from "./launch-admission.js";
+import { runSessionDiscovery } from "./session-discovery.js";
 import { ptyHost } from "./pty-host-client.js";
 import {
   GEMINI_DISCOVERY_POLL_MS,
@@ -65,7 +67,6 @@ import {
   geminiConversationExists,
   geminiConversationIdForPane,
   GeminiConversationWatcher,
-  runGeminiDiscovery,
   type GeminiPane,
 } from "./gemini-sessions.js";
 import {
@@ -678,12 +679,13 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
 }
 
 function preserveDeferredRestoreEntries(entries: RestorableTerminal[]): void {
-  const byId = new Map<string, RestorableTerminal>();
-  for (const entry of entries) byId.set(entry.id, entry);
-  for (const entry of readRestoreEntries()) {
-    if (!byId.has(entry.id)) byId.set(entry.id, entry);
-  }
-  writeRestoreEntries(Array.from(byId.values()).slice(0, 40));
+  updateRestoreEntries((saved) => {
+    const byId = new Map(entries.map((entry) => [entry.id, entry]));
+    for (const entry of saved) {
+      if (!byId.has(entry.id)) byId.set(entry.id, entry);
+    }
+    return Array.from(byId.values());
+  });
 }
 
 /**
@@ -693,10 +695,10 @@ function preserveDeferredRestoreEntries(entries: RestorableTerminal[]): void {
 export function forgetEmbeddedTerminalRestores(ids: readonly string[]): number {
   const forget = new Set(ids.filter((id) => typeof id === "string" && !terminals.has(id)));
   if (forget.size === 0) return 0;
-  const entries = readRestoreEntries();
+  const entries = readRestoreEntries(true);
   const kept = entries.filter((entry) => !forget.has(entry.id));
   if (kept.length === entries.length) return 0;
-  writeRestoreEntries(kept);
+  writeProfileJson(restoreFilePath(), kept);
   return entries.length - kept.length;
 }
 
@@ -760,10 +762,10 @@ async function claudeSessionFileExists(workspace: string, sessionId: string): Pr
 }
 
 export function clearSavedEmbeddedTerminalRestores(): number {
-  const entries = readRestoreEntries();
+  const entries = readRestoreEntries(true);
   if (entries.length === 0) return 0;
   archiveRestoreEntries(entries);
-  writeRestoreEntries([]);
+  writeProfileJson(restoreFilePath(), []);
   return entries.length;
 }
 
@@ -1144,12 +1146,12 @@ async function refreshHeader(pane: ManagedTerminal, endedAt?: number): Promise<v
   if (header !== current) {
     pane.restore = { ...pane.restore, header };
     // Updating a caption must not change restore order or bring back a forgotten pane.
-    const saved = readRestoreEntries();
-    const index = saved.findIndex(item => item.id === id);
-    if (index >= 0) {
+    updateRestoreEntries((saved) => {
+      const index = saved.findIndex(item => item.id === id);
+      if (index < 0) return null;
       saved[index] = { ...saved[index], header };
-      writeRestoreEntries(saved);
-    }
+      return saved;
+    });
   }
   emit("embedded-terminal:session", pane.session);
 }
@@ -1783,19 +1785,16 @@ function restoreAttemptsFilePath(): string {
   return hostStatePath("embedded-terminal-restore-attempts.json");
 }
 
-function readRestoreEntries(): RestorableTerminal[] {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(restoreFilePath(), "utf8"));
-    if (!Array.isArray(parsed)) return [];
-    return restorableTerminals(parsed);
-  } catch {
-    return [];
-  }
+function readRestoreEntries(forUpdate = false): RestorableTerminal[] {
+  const parsed = readProfileJson(restoreFilePath(), forUpdate, (value) =>
+    Array.isArray(value) && value.every((item) => restorableTerminalFromJson(item) !== null),
+  );
+  return Array.isArray(parsed) ? restorableTerminals(parsed) : [];
 }
 
 function readRestoreAttempts(): RestoreAttemptState | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(restoreAttemptsFilePath(), "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(restoreAttemptsFilePath(), "utf8").replace(/^\uFEFF/, ""));
     if (!parsed || typeof parsed !== "object") return null;
     const state = parsed as Partial<RestoreAttemptState>;
     if (typeof state.startedAt !== "string" || !Array.isArray(state.entries)) return null;
@@ -1808,9 +1807,7 @@ function readRestoreAttempts(): RestoreAttemptState | null {
 
 function writeRestoreAttempts(state: RestoreAttemptState): void {
   try {
-    const filePath = restoreAttemptsFilePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(state, null, 2), "utf8");
+    writeProfileJson(restoreAttemptsFilePath(), state);
   } catch {
     // Restore attempt state is a crash-loop guard; app startup must continue.
   }
@@ -1859,50 +1856,45 @@ function quarantinePendingRestoreAttemptsAfterCrash(): void {
   if (!attempts) return;
 
   const attemptedIds = new Set(attempts.entries.map((entry) => entry.id));
-  const currentEntries = readRestoreEntries();
-  const quarantined = currentEntries.filter((entry) => attemptedIds.has(entry.id));
-  if (quarantined.length > 0) {
+  const updated = updateRestoreEntries((currentEntries) => {
+    const quarantined = currentEntries.filter((entry) => attemptedIds.has(entry.id));
+    if (!quarantined.length) return null;
     archiveRestoreEntries(quarantined, "quarantine", {
       reason: "Previous launch ended before restored terminals exited cleanly.",
       attemptedAt: attempts.startedAt,
       quarantinedAt: new Date().toISOString(),
     });
-    writeRestoreEntries(currentEntries.filter((entry) => !attemptedIds.has(entry.id)));
-    console.warn(`[Athena] Quarantined ${quarantined.length} embedded terminal restore entries after an unclean launch.`);
-  }
-  clearRestoreAttempts();
+    return currentEntries.filter((entry) => !attemptedIds.has(entry.id));
+  });
+  if (updated) clearRestoreAttempts();
 }
 
-function writeRestoreEntries(entries: RestorableTerminal[]): void {
+// A reservation belongs to its project until it is restored or forgotten. A
+// launch limit should defer work, never evict another project's saved panes.
+function updateRestoreEntries(update: (saved: RestorableTerminal[]) => RestorableTerminal[] | null): boolean {
   try {
-    const filePath = restoreFilePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(entries, null, 2), "utf8");
-  } catch {
-    // Restore state is best-effort; live PTY control remains authoritative.
+    const next = update(readRestoreEntries(true));
+    if (next) writeProfileJson(restoreFilePath(), next);
+    return true;
+  } catch (error) {
+    // A storage failure must not make a running PTY look like a failed spawn.
+    console.warn("[Athena] Unable to update saved terminals.", error);
+    return false;
   }
 }
 
 function archiveRestoreEntries(entries: RestorableTerminal[], suffix = "bak", metadata?: Record<string, unknown>): void {
-  try {
-    const filePath = restoreFilePath();
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const archivePath = `${filePath}.${stamp}.${suffix}`;
-    const payload = metadata ? { ...metadata, entries } : entries;
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(archivePath, JSON.stringify(payload, null, 2), "utf8");
-  } catch {
-    // Archiving is best-effort. Clearing stale restore state should still proceed.
-  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const archivePath = `${restoreFilePath()}.${stamp}.${suffix}`;
+  writeProfileJson(archivePath, metadata ? { ...metadata, entries } : entries);
 }
 
 function upsertRestoreEntry(entry: RestorableTerminal, previousId?: string): void {
-  const entries = readRestoreEntries().filter((item) => item.id !== entry.id && item.id !== previousId);
-  writeRestoreEntries([entry, ...entries].slice(0, 40));
+  updateRestoreEntries((saved) => [entry, ...saved.filter((item) => item.id !== entry.id && item.id !== previousId)]);
 }
 
 function removeRestoreEntry(id: string): void {
-  writeRestoreEntries(readRestoreEntries().filter((entry) => entry.id !== id));
+  updateRestoreEntries((saved) => saved.filter((entry) => entry.id !== id));
 }
 
 function restorableTerminals(values: unknown[]): RestorableTerminal[] {
@@ -2205,11 +2197,42 @@ function sessionDiscoveryDelayMs(attempt: number): number | null {
 function maybeDiscoverProviderSessionId(terminalId: string, workspace: string, createdAt: string): void {
   const entry = terminals.get(terminalId);
   if (!entry || entry.session.providerSessionId) return;
-  if (entry.session.kind === "claude") void discoverClaudeSessionId(terminalId, workspace, createdAt);
-  else if (entry.session.kind === "codex") void discoverCodexSessionId(terminalId, workspace, createdAt);
-  else if (entry.session.kind === "grok") void discoverGrokSessionId(terminalId, workspace, createdAt);
-  else if (entry.session.kind === "gemini") void discoverGeminiSessionId(terminalId);
-  else if (isOpenCodeKind(entry.session.kind)) void discoverOpenCodeSessionId(terminalId, workspace, createdAt);
+  const { kind } = entry.session;
+  if (!isSessionDiscoveryKind(kind)) return;
+  if (kind === "gemini") {
+    void discoverGeminiSessionId(terminalId);
+    return;
+  }
+  const startedAtMs = Date.parse(createdAt);
+  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+  const workerAttempt = entry.restore.launchSettings?.binding?.attempt;
+
+  void runSessionDiscovery({
+    isSearching: () => {
+      const current = terminals.get(terminalId);
+      return !appQuitting && current?.session.kind === kind && current.session.status === "running"
+        && !current.session.providerSessionId;
+    },
+    probe: async () => {
+      // A neighbouring pane can bind the candidate while an async probe is in flight.
+      // Rebuild the exclusions on every attempt, keeping the worker's launch identity.
+      const exclude = attachedProviderSessionIds(terminalId);
+      if (kind === "codex") {
+        return codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), workspace,
+          spawnedAtMs, exclude, workerAttempt);
+      }
+      if (kind === "grok") {
+        const dir = path.join(os.homedir(), ".grok", "sessions", encodeURIComponent(path.resolve(workspace)));
+        return grokSessionIdForWorkspace(dir, spawnedAtMs, exclude);
+      }
+      // Fresh Claude panes already receive an id at launch. Only older saved panes need discovery.
+      if (kind === "claude") return claudeSessionIdForWorkspace(workspace, spawnedAtMs, exclude);
+      return openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), workspace, spawnedAtMs, exclude);
+    },
+    attach: (id) => attachProviderSessionId(terminalId, id),
+    wait: delay,
+    delayMs: sessionDiscoveryDelayMs,
+  });
 }
 
 // agy cannot be given a conversation id at launch, and a conversation only
@@ -2227,7 +2250,7 @@ async function discoverGeminiSessionId(terminalId: string): Promise<void> {
     if (!entry || entry.session.kind !== "gemini" || entry.session.providerSessionId || entry.session.status !== "running") return null;
     return geminiPane(entry);
   };
-  await runGeminiDiscovery({
+  await runSessionDiscovery({
     isSearching: () => searching() !== null,
     probe: async () => {
       const self = searching();
@@ -2262,25 +2285,6 @@ function geminiPanes(): GeminiPane[] {
 // so the freshest session dir created after the pane spawned is this pane's session.
 // Ids already bound to other live panes are excluded so co-located Grok panes don't
 // claim each other's session.
-async function discoverGrokSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
-  const startedAtMs = Date.parse(createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
-  const sessionsDir = path.join(os.homedir(), ".grok", "sessions", encodeURIComponent(path.resolve(workspace)));
-
-  for (let attempt = 0; ; attempt += 1) {
-    const entry = terminals.get(terminalId);
-    if (!entry || entry.session.kind !== "grok" || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = grokSessionIdForWorkspace(sessionsDir, spawnedAtMs, attachedProviderSessionIds(terminalId));
-    if (sessionId) {
-      attachProviderSessionId(terminalId, sessionId);
-      return;
-    }
-    const waitMs = sessionDiscoveryDelayMs(attempt);
-    if (waitMs == null) return;
-    await delay(waitMs);
-  }
-}
-
 function grokSessionIdForWorkspace(sessionsDir: string, spawnedAtMs: number, exclude: Set<string>): string | null {
   let entries: fs.Dirent[];
   try {
@@ -2301,67 +2305,6 @@ function grokSessionIdForWorkspace(sessionsDir: string, spawnedAtMs: number, exc
     if (!best || mtimeMs > best.mtimeMs) best = { id: dirent.name, mtimeMs };
   }
   return best?.id ?? null;
-}
-
-// Ids bound to other live panes are excluded, which keeps OpenCode panes
-// sharing a workspace from claiming each other's session.
-async function discoverOpenCodeSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
-  const startedAtMs = Date.parse(createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
-
-  for (let attempt = 0; ; attempt += 1) {
-    const entry = terminals.get(terminalId);
-    if (!entry || !isOpenCodeKind(entry.session.kind) || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = await openCodeSessionIdForWorkspace(openCodeDatabaseCandidates(), workspace, spawnedAtMs, attachedProviderSessionIds(terminalId));
-    if (sessionId) {
-      attachProviderSessionId(terminalId, sessionId);
-      return;
-    }
-    const waitMs = sessionDiscoveryDelayMs(attempt);
-    if (waitMs == null) return;
-    await delay(waitMs);
-  }
-}
-
-async function discoverCodexSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
-  const startedAtMs = Date.parse(createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
-  const sessionsDir = path.join(os.homedir(), ".codex", "sessions");
-
-  for (let attempt = 0; ; attempt += 1) {
-    const entry = terminals.get(terminalId);
-    if (!entry || entry.session.kind !== "codex" || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = await codexSessionIdForWorkspace(sessionsDir, workspace, spawnedAtMs,
-      attachedProviderSessionIds(terminalId), entry.restore.launchSettings?.binding?.attempt);
-    if (sessionId) {
-      attachProviderSessionId(terminalId, sessionId);
-      return;
-    }
-    const waitMs = sessionDiscoveryDelayMs(attempt);
-    if (waitMs == null) return;
-    await delay(waitMs);
-  }
-}
-
-// Fallback only: fresh Claude panes are assigned an explicit --session-id at
-// spawn, so this discovery now runs just for terminals that predate that
-// change (restored entries without a saved provider session id).
-async function discoverClaudeSessionId(terminalId: string, workspace: string, createdAt: string): Promise<void> {
-  const startedAtMs = Date.parse(createdAt);
-  const spawnedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
-
-  for (let attempt = 0; ; attempt += 1) {
-    const entry = terminals.get(terminalId);
-    if (!entry || entry.session.kind !== "claude" || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = await claudeSessionIdForWorkspace(workspace, spawnedAtMs, attachedProviderSessionIds(terminalId));
-    if (sessionId) {
-      attachProviderSessionId(terminalId, sessionId);
-      return;
-    }
-    const waitMs = sessionDiscoveryDelayMs(attempt);
-    if (waitMs == null) return;
-    await delay(waitMs);
-  }
 }
 
 // Session ids already bound to other live terminals must never be discovered

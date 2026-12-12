@@ -1,7 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { nextAthenaLaunchState } from "../dist-electron/launch-state.js";
+import { matchesProfileHelper, nextAthenaLaunchState } from "../dist-electron/launch-state.js";
+
+test("Linux cleanup requires an exact profile argument and a Chromium helper role", () => {
+  const profile = "/home/alex/Athena Profile";
+  const helper = ["electron", "--type=renderer"];
+  assert.ok(matchesProfileHelper(20, [...helper, "--user-data-dir=" + profile], profile, null));
+  for (const other of [profile + "-dev", "/home/alex/.config/context-workspace-client", ""]) {
+    assert.equal(matchesProfileHelper(20, [...helper, "--user-data-dir=" + other], profile, null), false);
+  }
+  assert.equal(matchesProfileHelper(20, ["electron", "--user-data-dir=" + profile], profile, null), false);
+  assert.equal(matchesProfileHelper(20, ["/tmp/.mount_ATHENA/app"], profile, null), false);
+});
+
+test("Linux cleanup matches only the recorded backend PID, port and launch arguments", () => {
+  const backend = { pid: 24, port: 4321 };
+  const options = ["--host", "127.0.0.1", "--port", "4321", "--no-access-log"];
+  const python = ["python3", "-m", "uvicorn", "backend.app:app", ...options];
+  assert.ok(matchesProfileHelper(24, python, undefined, backend));
+  assert.ok(matchesProfileHelper(24, ["/opt/athena-backend", ...options], undefined, backend));
+  assert.equal(matchesProfileHelper(24, python, undefined, null), false);
+  assert.equal(matchesProfileHelper(25, python, undefined, backend), false);
+  assert.equal(matchesProfileHelper(24, python, undefined, { ...backend, port: 9999 }), false);
+  assert.equal(matchesProfileHelper(24, ["python3", "other.py", ...options], undefined, backend), false);
+});
 
 test("clean previous launch keeps terminal restore enabled", () => {
   const next = nextAthenaLaunchState({

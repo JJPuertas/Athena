@@ -459,6 +459,29 @@ const restoreState = (page: Page) => page.evaluate(() => {
   const { restore, paneIds } = (window as any).appTest;
   return { saved: restore.saved.map((pane: any) => pane.id), calls: restore.calls.length, forgotten: restore.forgotten, panes: paneIds().length };
 });
+test("a busy restore retries the selected project without duplicating its panes", async ({ page }) => {
+  await page.evaluate(saved => {
+    Object.assign((window as any).appTest.restore, { saved, busyResponses: 2 });
+  }, savedAgents);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await expect.poll(() => restoreState(page), { timeout: 4500 })
+    .toMatchObject({ calls: 3, saved: [], panes: 2, forgotten: [] });
+});
+
+test("closing the tab cancels its pending busy restore", async ({ page }) => {
+  await page.evaluate(saved => {
+    Object.assign((window as any).appTest.restore, { saved, busyResponses: 10 });
+  }, savedAgents);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await expect.poll(async () => (await restoreState(page)).calls).toBeGreaterThan(0);
+  await sidebar(page).getByRole("button", { name: "Close client-portal" }).click();
+  await expect(row(page, "client-portal")).toHaveCount(0);
+  const closed = await restoreState(page);
+  await page.waitForTimeout(1000);
+  expect(await restoreState(page)).toEqual(closed);
+  expect(closed.saved).toEqual(["saved-codex", "saved-claude"]);
+});
+
 async function unplugPortal(page: Page) {
   await page.evaluate(([folder, saved]) => {
     const { restore } = (window as any).appTest;

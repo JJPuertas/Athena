@@ -415,7 +415,11 @@ export class OrchestratorEngine {
         case "prepare": {
           const row = box.state.tasks[command.file];
           if (!row?.attempt || !view.tasks.some(t => t.file === command.file)) throw new Error("Task unavailable.");
-          await prepareHandover(box.paths, view, command.file);
+          // Files may have changed since the last poll. A handover includes
+          // related tasks and evidence, so revalidate the whole snapshot.
+          await this.reconcileReviews(box);
+          await this.persist(box);
+          await prepareHandover(box.paths, view, command.file, box.snapshot!);
           row.preparedAt = this.isoNow();
           this.event(box, "Handover prepared", command.file);
           await this.persist(box);
@@ -1047,7 +1051,10 @@ export class OrchestratorEngine {
     }
     for (const dep of content.dependencies ?? []) {
       const row = mailbox.state.tasks[dep];
-      if (!row && !await statFile(path.join(mailbox.paths.tasksDir, dep))) {
+      // The protocol uses exact filenames. stat alone can find a differently
+      // cased Windows file whose row will never exist under this key.
+      if (!row && !mailbox.observed.has(observationKey("task", dep)) &&
+          !(await readDirectory(mailbox.paths.tasksDir)).some(entry => entry.isFile() && entry.name === dep)) {
         await this.refuse(mailbox, task, "Missing dependency: " + dep);
         return "done";
       }
@@ -1146,14 +1153,10 @@ export class OrchestratorEngine {
     return true;
   }
 
-  private async sameAssignment(mailbox: Mailbox, file: string): Promise<boolean> {
-    // A provider lookup or a checkpoint can take longer than a poll.
-    // Check new orders for this role that were not in the original pass.
+  // A provider lookup or a delivery checkpoint can take longer than a poll.
+  // Look for stops even on retries, without reordering work already admitted.
+  private async orderStillActive(mailbox: Mailbox, file: string, admitted: boolean): Promise<boolean> {
     const self = parseTaskFileName(file)!;
-    await this.checkInputs(mailbox);
-    if (mailbox.fileIssues.has(file)) return false;
-    const reply = await readInput(mailbox, path.join(mailbox.paths.repliesDir, file));
-    if (reply === undefined || reply?.trim()) return false;
     for (const entry of await readDirectory(mailbox.paths.tasksDir)) {
       if (!entry.isFile() || entry.name === file || mailbox.state.tasks[entry.name]) continue;
       const candidate = parseTaskFileName(entry.name);
@@ -1161,11 +1164,18 @@ export class OrchestratorEngine {
       if (await this.holdForStop(mailbox, candidate)) return false;
       // The order is per role. A file still changing on disk must not
       // lose its place just because a later one stabilised first.
-      if (candidate.number < self.number && (await statFile(path.join(mailbox.paths.tasksDir, entry.name)))?.size) {
+      if (!admitted && candidate.number < self.number && (await statFile(path.join(mailbox.paths.tasksDir, entry.name)))?.size) {
         mailbox.waits.set(file, "Waiting for earlier task " + candidate.file);
         return false;
       }
     }
+    const reply = await readInput(mailbox, path.join(mailbox.paths.repliesDir, file));
+    return reply !== undefined && !reply?.trim();
+  }
+
+  private async sameAssignment(mailbox: Mailbox, file: string): Promise<boolean> {
+    await this.checkInputs(mailbox);
+    if (mailbox.fileIssues.has(file) || !await this.orderStillActive(mailbox, file, false)) return false;
     const candidate = mailbox.candidates.get(file);
     if (candidate?.content.kind !== "work") return false;
     const issue = await assignmentProblem(mailbox.paths, mailbox.state.tasks, file, {
@@ -1616,7 +1626,8 @@ export class OrchestratorEngine {
         // The reply itself can change while the delivery intent is being flushed.
         await this.checkInputs(mailbox);
         if (mailbox.fileIssues.has(file)) return false;
-        if (target !== mailbox.pane.id && (!task || !await this.inputsReady(mailbox, file, task))) return false;
+        if (target !== mailbox.pane.id && (!task || !await this.inputsReady(mailbox, file, task) ||
+          !await this.orderStillActive(mailbox, file, true))) return false;
       } catch (error) {
         // Nothing reached the transport. Keep the retry for when the mailbox is safe.
         entry.stage = "failed";
@@ -1750,7 +1761,8 @@ export class OrchestratorEngine {
       }
       if (handoff && handoff.stage !== "written") {
         mailbox.interrupted.delete(file);
-        if (worker && !asking && !task.inputIssue && !mailbox.state.paused && !this.justOpened(worker)) {
+        if (worker && !asking && !task.inputIssue && !mailbox.state.paused && !this.justOpened(worker) &&
+          !mailbox.stableReplies.has(file)) {
           await this.sendHandoff(mailbox, file, task, worker);
         }
       }
@@ -1964,14 +1976,14 @@ export class OrchestratorEngine {
     if (mailbox.dirty && !mailbox.recovery) {
       // Attention can arrive while a checkpoint flush is pending.
       mailbox.dirty = false;
-      try { mailbox.checkpoint = await saveCheckpoint(mailbox.paths.statePath, mailbox.state); }
+      try { await saveCheckpoint(mailbox.paths.statePath, mailbox.state, hash => { mailbox.checkpoint = hash; }); }
       catch (error) { mailbox.dirty = true; throw error; }
     }
     if (status !== mailbox.lastStatus) {
       await atomicText(mailbox.paths.statusPath, status);
       mailbox.lastStatus = status;
     }
-    if (mailbox.plan.brief || snapshot.tasks.some(t => !!t.publication && t.publication === "complete")) {
+    if (mailbox.plan.brief || Object.values(mailbox.state.tasks).some(t => t.publication === "complete")) {
       const outcome = outcomeDocument(snapshot);
       if (outcome !== mailbox.lastOutcome) {
         await atomicText(path.join(mailbox.paths.dir, "outcome.md"), outcome);

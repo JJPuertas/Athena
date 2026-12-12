@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import type { EmbeddedTerminalSession } from "./embedded-terminal.js";
 import { geminiCliHome, readGeminiFirstMessages, readGeminiSummaries } from "./gemini-sessions.js";
 import { querySqlite } from "./sqlite.js";
-import { claudeProjectPathCandidates, openCodeDatabaseCandidates, readLeadingLines, readTrailingLines } from "./terminal-restore-policy.js";
+import { claudeProjectPathCandidates, discoveredCodexRollout, openCodeDatabaseCandidates, readLeadingLines, readTrailingLines } from "./terminal-restore-policy.js";
 import { taskTitle, type PaneHeader } from "./terminal-titles.js";
 
 // Only inspect this pane's bound conversation. File modification, selection and launch times
@@ -24,7 +24,10 @@ function record(line: string) {
 
 async function fromLog(file: string, kind: Pane["kind"], needTitle: boolean): Promise<NativeHeader> {
   const header: NativeHeader = {};
-  const tail = await readTrailingLines(file, 64 * 1024);
+  let tail = await readTrailingLines(file, 64 * 1024);
+  // A long final answer can put the start of the entire task_complete record
+  // outside the normal window. Enlarge it once only when no full line fit.
+  if (!tail.fromStart && !tail.lines.length) tail = await readTrailingLines(file, 512 * 1024);
   if (needTitle) {
     const first = tail.fromStart ? tail : await readLeadingLines(file, {
       maxBytes: 96 * 1024, maxLines: 48, separator: /\r?\n/, dropEmpty: true,
@@ -86,10 +89,11 @@ export async function nativeHeader(pane: Pane, home = os.homedir()): Promise<Nat
   }
   if (kind === "codex") {
     const dir = path.join(home, ".codex");
-    const [[file, title, prompt] = []] = await querySqlite(path.join(dir, "state_5.sqlite"),
+    const [[indexedFile, title, prompt] = []] = await querySqlite(path.join(dir, "state_5.sqlite"),
       "select rollout_path, title, first_user_message from threads where id = ?", [id]);
     const heading = needTitle ? taskTitle(title) ?? taskTitle(prompt) : undefined;
-    if (typeof file === "string" && path.basename(file).endsWith(id + ".jsonl")
+    const file = typeof indexedFile === "string" && indexedFile ? indexedFile : discoveredCodexRollout(workspace, id);
+    if (file && (path.basename(file) === id + ".jsonl" || path.basename(file).endsWith("-" + id + ".jsonl"))
       && path.toNamespacedPath(path.resolve(file)).startsWith(path.toNamespacedPath(path.join(dir, "sessions")) + path.sep)) {
       const log = await fromLog(file, kind, needTitle && !heading).catch((): PaneHeader => ({}));
       return { ...log, title: heading ?? log.title };

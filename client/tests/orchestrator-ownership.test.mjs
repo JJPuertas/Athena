@@ -356,6 +356,36 @@ test("exit or reassignment during the write-ahead checkpoint suppresses the foll
   }
 });
 
+test("a stop or reply arriving during the delivery checkpoint holds follow-ups and recovery hints", async t => {
+  for (const kind of ["handoff", "resume"]) {
+    for (const incoming of ["stop", "reply"]) {
+      const x = await laboratory(t);
+      await x.start();
+      const file = kind === "handoff" ? second : first;
+      if (kind === "handoff") {
+        await x.answer();
+        x.task(second);
+      } else {
+        x.wait(12_000);
+        await x.restore();
+      }
+      const key = kind + ":" + file;
+      let changed = false;
+      x.host.onSnapshot = snapshot => {
+        if (changed || !snapshot.deliveries.some(d => d.key === key && d.stage === "intent")) return;
+        changed = true;
+        if (incoming === "stop") x.task(third, "stop: true");
+        else x.reply(file, "Already handled.");
+      };
+      await x.tick(6);
+      assert.ok(changed, key);
+      assert.equal(x.to("worker-1").length, 0, key + " with " + incoming);
+      assert.equal(x.state().deliveries[key].attempts, 0);
+      assert.equal(x.row(file).state, incoming === "stop" ? "superseded" : "replied");
+    }
+  }
+});
+
 test("an exit seen offline resolves a previous stop without a second kill on reconnect", async t => {
   const x = await laboratory(t);
   await x.start();

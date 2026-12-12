@@ -183,10 +183,12 @@ export async function readCheckpoint<T>(
   };
 }
 
-export async function saveCheckpoint(file: string, state: unknown): Promise<string> {
+export async function saveCheckpoint(file: string, state: unknown, primaryCommitted: (hash: string) => void): Promise<void> {
   const json = JSON.stringify(state, null, 2) + "\n";
   if (Buffer.byteLength(json) > CHECKPOINT_LIMIT) throw new Error("Mailbox checkpoint is too large.");
   await atomicText(file, json, true);
+  // The primary has changed even if the mirror fails. Retain its identity so
+  // the next poll can repair the backup while still rejecting outside writes.
+  primaryCommitted(digest(json));
   await atomicText(file + ".bak", json, true);
-  return digest(json);
 }

@@ -99,14 +99,16 @@ class ClaudeUsageAdapter:
         configured = env.get("CLAUDE_CONFIG_DIR", "").strip()
         default_dir = home_dir / ".claude"
         if configured:
-            candidates.append((Path(configured).expanduser(), Path(configured).name or "env", "env"))
+            candidates.append((Path(configured), Path(configured).name or "env", "env"))
         candidates.append((default_dir, "default", "default"))
 
         # Profiles registered with claude-account-switcher (`cas`), by name.
-        profiles = _read_json(home_dir / SWITCHER_PROFILES)
-        for name, profile in (profiles.get("profiles") or {}).items() if isinstance(profiles, dict) else ():
-            if isinstance(profile, dict) and isinstance(profile.get("config_dir"), str):
-                candidates.append((Path(profile["config_dir"]).expanduser(), str(name), "switcher"))
+        profiles = _read_json(home_dir / SWITCHER_PROFILES).get("profiles")
+        if isinstance(profiles, dict):
+            for name, profile in profiles.items():
+                directory = profile.get("config_dir") if isinstance(profile, dict) else None
+                if isinstance(directory, str) and directory.strip():
+                    candidates.append((Path(directory), str(name), "switcher"))
 
         accounts_root = home_dir / ACCOUNTS_ROOT
         if accounts_root.is_dir():
@@ -119,7 +121,11 @@ class ClaudeUsageAdapter:
 
         homes: dict[Path, ProviderHome] = {}
         for path, label, source in candidates:
-            real = resolved(path)
+            try:
+                real = resolved(path)
+            except (OSError, RuntimeError, ValueError):
+                # One unusable switcher or environment path must not hide other accounts.
+                continue
             if real in homes:
                 continue
             if not (real / ".credentials.json").is_file() and not self._has_metadata(real, home_dir):

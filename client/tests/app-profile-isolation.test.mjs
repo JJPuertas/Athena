@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { applyAppProfile } from "../dist-electron/app-profile.js";
 import { hostStatePath } from "../dist-electron/host-runtime.js";
+import { readProfileJson, writeProfileJson } from "../dist-electron/profile-json.js";
 
 function fakeHost(isPackaged, appData) {
   const setPathCalls = [];
@@ -27,6 +28,36 @@ function machine(t) {
   fs.mkdirSync(appData);
   return { root, appData, home: path.join(root, "home"), profileDir: path.join(root, "profile") };
 }
+
+test("profile updates retain UTF-8 BOM data and preserve invalid files before replacing them", (t) => {
+  const m = machine(t);
+  const file = path.join(m.appData, "athena-preferences.json");
+  const valid = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+  const previous = { projects: "Proyecto ágil", theme: "night" };
+  fs.writeFileSync(file, "\uFEFF" + JSON.stringify(previous));
+  assert.deepEqual(readProfileJson(file, true, valid), previous);
+  assert.deepEqual(fs.readdirSync(m.appData), ["athena-preferences.json"]);
+
+  fs.writeFileSync(file, '{"projects":');
+  assert.equal(readProfileJson(file, false, valid), null);
+  assert.deepEqual(fs.readdirSync(m.appData), ["athena-preferences.json"]);
+  assert.equal(readProfileJson(file, true, valid), null);
+  writeProfileJson(file, previous);
+  const backup = fs.readdirSync(m.appData).find((name) => name.startsWith("athena-preferences.invalid-"));
+  assert.equal(fs.readFileSync(path.join(m.appData, backup), "utf8"), '{"projects":');
+  assert.deepEqual(readProfileJson(file, false, valid), previous);
+});
+
+test("a temporary profile read failure cannot be treated as an empty file for writing", (t) => {
+  const m = machine(t);
+  const file = path.join(m.appData, "athena-preferences.json");
+  writeProfileJson(file, { keep: "me" });
+  const read = t.mock.method(fs, "readFileSync", () => { throw Object.assign(new Error("locked"), { code: "EBUSY" }); });
+  assert.equal(readProfileJson(file, false, Boolean), null);
+  assert.throws(() => readProfileJson(file, true, Boolean), /locked/);
+  read.mock.restore();
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { keep: "me" });
+});
 
 for (const isPackaged of [false, true]) {
   test(`ATHENA_TEST_PROFILE_DIR roots state and userData (packaged: ${isPackaged})`, (t) => {

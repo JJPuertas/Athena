@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { hostStatePath } from "./host-runtime.js";
+import { writeProfileJson } from "./profile-json.js";
 
 export type AthenaLaunchState = {
   pid: number;
@@ -24,10 +24,10 @@ export function launchStateFilePath(): string {
   return hostStatePath("athena-launch.json");
 }
 
-export function beginAthenaLaunch(options: { restoreAttemptPending?: boolean } = {}): AthenaLaunchState {
+export function beginAthenaLaunch(options: { restoreAttemptPending?: boolean; userData?: string } = {}): AthenaLaunchState {
   const previous = readAthenaLaunchState();
   currentState = nextAthenaLaunchState(previous, process.pid, new Date().toISOString(), Boolean(options.restoreAttemptPending));
-  if (previous && !previous.cleanExit) cleanupStaleAthenaProcesses();
+  if (previous && !previous.cleanExit) cleanupStaleAthenaProcesses(options.userData);
   writeAthenaLaunchState(currentState);
   return currentState;
 }
@@ -95,7 +95,7 @@ export function clearTerminalRestorePause(): AthenaLaunchState {
 
 export function readAthenaLaunchState(): AthenaLaunchState | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(launchStateFilePath(), "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(launchStateFilePath(), "utf8").replace(/^\uFEFF/, ""));
     return isAthenaLaunchState(parsed) ? parsed : null;
   } catch {
     return null;
@@ -104,9 +104,7 @@ export function readAthenaLaunchState(): AthenaLaunchState | null {
 
 function writeAthenaLaunchState(state: AthenaLaunchState): void {
   try {
-    const filePath = launchStateFilePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(state, null, 2), "utf8");
+    writeProfileJson(launchStateFilePath(), state);
   } catch {
     // Launch state is a crash-loop guard; failure to persist must not block app startup.
   }
@@ -122,11 +120,29 @@ function isAthenaLaunchState(value: unknown): value is AthenaLaunchState {
     && (state.previousCrashAt == null || typeof state.previousCrashAt === "string");
 }
 
-function cleanupStaleAthenaProcesses(): void {
+type SavedBackend = { pid: number; port: number };
+
+function savedBackend(): SavedBackend | null {
+  try {
+    const state = JSON.parse(fs.readFileSync(hostStatePath("backend.json"), "utf8"));
+    return state?.running === true && Number.isSafeInteger(state.pid) && state.pid > 1
+      && Number.isInteger(state.port) && state.port > 0 && state.port <= 65535
+      ? { pid: state.pid, port: state.port } : null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanupStaleAthenaProcesses(userData?: string): void {
   if (process.platform !== "linux") return;
+  const backend = savedBackend();
   for (const item of listProcesses()) {
-    if (item.pid === process.pid || item.ppid !== 1 || !isStaleAthenaProcess(item.command)) continue;
+    if (item.pid === process.pid || item.ppid !== 1) continue;
+    if (item.pid !== backend?.pid && !item.command.includes("--user-data-dir=")) continue;
     try {
+      // The exact argument boundary matters when profiles have spaces or share a prefix.
+      const argv = fs.readFileSync("/proc/" + item.pid + "/cmdline", "utf8").replace(/\0$/, "").split("\0");
+      if (!matchesProfileHelper(item.pid, argv, userData, backend)) continue;
       process.kill(item.pid, "SIGTERM");
     } catch {
       // Best effort. The next launch should not fail because cleanup could not kill an orphan.
@@ -151,10 +167,13 @@ function listProcesses(): ProcessInfo[] {
   }
 }
 
-function isStaleAthenaProcess(command: string): boolean {
-  const userDataArg = `--user-data-dir=${path.join(os.homedir(), ".config", "context-workspace-client")}`;
-  return command.includes("context-workspace-client")
-    || command.includes("uvicorn backend.app:app")
-    || command.includes("/tmp/.mount_ATHENA")
-    || command.includes(userDataArg);
+// A program name alone can also belong to the official app, a dev instance
+// or an unrelated Python project. Only clean up helpers of this exact profile.
+export function matchesProfileHelper(pid: number, argv: string[], userData: string | undefined, backend: SavedBackend | null): boolean {
+  if (userData && argv.includes("--user-data-dir=" + userData)
+      && argv.some((arg) => /^--type=(renderer|gpu-process|utility|zygote)$/.test(arg))) return true;
+  if (!backend || pid !== backend.pid) return false;
+  const args = ["--host", "127.0.0.1", "--port", String(backend.port), "--no-access-log"];
+  if (path.basename(argv[0] ?? "") !== "athena-backend") args.unshift("-m", "uvicorn", "backend.app:app");
+  return argv.length === args.length + 1 && args.every((arg, index) => arg === argv[index + 1]);
 }

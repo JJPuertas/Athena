@@ -19,9 +19,9 @@ import {
   readGeminiFirstMessages,
   readGeminiFirstSteps,
   readGeminiSummaries,
-  runGeminiDiscovery,
   selectGeminiConversation,
 } from "../dist-electron/gemini-sessions.js";
+import { runSessionDiscovery } from "../dist-electron/session-discovery.js";
 import { effectiveCreationMs } from "../dist-electron/terminal-restore-policy.js";
 
 const sqlite = (() => {
@@ -220,7 +220,7 @@ test("each id-less history line places at most one conversation", () => {
 test("discovery keeps looking after losing a race, and finds its own conversation", async () => {
   const probes = ["shared", "shared", "own"];
   const attached = [];
-  const sessionId = await runGeminiDiscovery({
+  const sessionId = await runSessionDiscovery({
     isSearching: () => attached.length === 0,
     probe: async () => probes.shift() ?? null,
     // Another pane bound "shared" first.
@@ -236,10 +236,30 @@ test("discovery keeps looking after losing a race, and finds its own conversatio
   assert.deepEqual(attached, ["own"]);
 });
 
+test("simultaneous panes retry with fresh exclusions after losing a session id", async () => {
+  const claimed = new Set();
+  const waits = [];
+  const discover = () => runSessionDiscovery({
+    isSearching: () => true,
+    probe: async () => ["one", "two"].find(id => !claimed.has(id)) ?? null,
+    attach: id => {
+      if (claimed.has(id)) return false;
+      claimed.add(id);
+      return true;
+    },
+    wait: async ms => { waits.push(ms); },
+    delayMs: attempt => [500, 1000][attempt] ?? null,
+  });
+  assert.deepEqual(await Promise.all([discover(), discover()]), ["one", "two"]);
+  assert.deepEqual(waits, [500]);
+  assert.equal(await discover(), null);
+  assert.deepEqual(waits, [500, 500, 1000]);
+});
+
 test("a pane that stops while discovery probes keeps no late id", async () => {
   let running = true;
   const attached = [];
-  const sessionId = await runGeminiDiscovery({
+  const sessionId = await runSessionDiscovery({
     isSearching: () => running,
     probe: async () => {
       running = false;
@@ -259,7 +279,7 @@ test("a pane that stops while discovery probes keeps no late id", async () => {
 test("discovery waits the fast delays, then the periodic one, until the pane stops", async () => {
   let checks = 0;
   const waits = [];
-  await runGeminiDiscovery({
+  await runSessionDiscovery({
     isSearching: () => checks++ < 3,
     probe: async () => null,
     attach: () => true,

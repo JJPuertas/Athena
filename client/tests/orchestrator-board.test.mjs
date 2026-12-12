@@ -117,6 +117,8 @@ test("prepare a handover locally without injecting a message or replacing the cu
   const body = "Conclusion: observed\nEvidence: 45 minutes\nFiles: sample.ts\nTests: overnight check passed\nBlockers: none";
   await x.answer(body + "\n<!-- athena:complete " + first + " " + x.row().attempt + " -->");
   const cmd = command(x, "prepare", { file: first });
+  // A new activity timestamp alone does not change the prepared summary.
+  x.panes[1].lastOutputAt = x.host.now();
   const result = await x.engine.action(cmd);
   const handover = path.join(x.paths.dir, "handoffs", first);
   assert.equal(result.tasks[0].handover, "handoffs/" + first);

@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .client import ContextWorkspaceClient, ContextWorkspaceElectronClient, get_electron_control_status
+    from .client import ContextWorkspaceClient, ContextWorkspaceElectronClient, PartialSpawnError, get_electron_control_status
 except ImportError:  # Preserve direct `python mcp_server/server.py` launches.
-    from client import ContextWorkspaceClient, ContextWorkspaceElectronClient, get_electron_control_status
+    from client import ContextWorkspaceClient, ContextWorkspaceElectronClient, PartialSpawnError, get_electron_control_status
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -17,6 +17,8 @@ from backend.safety import SafetyError, resolve_project_dir
 
 
 CONTEXT_MODES = ("none", "task", "curated")
+# Electron's control-server.ts clamps each /terminals/spawn request to this size.
+MAX_TERMINAL_SPAWN_COUNT = 8
 
 
 async def context_workspace_health() -> dict[str, Any]:
@@ -197,7 +199,8 @@ async def context_workspace_spawn_terminal(
     """Low-level visible terminal spawner using Athena's Electron control server.
 
     kind accepts shell, hermes, codex, opencode, claude, grok, or gemini.
-    context_mode accepts: none, task, or curated. Manual/clean launches should
+    count must be an integer from 1 to 8. context_mode accepts none, task, or curated.
+    Manual/clean launches should
     use none. Set open_workspace=true to add/select the target workspace before
     spawning.
     Set model ONLY when the user explicitly requests a specific model; otherwise
@@ -205,6 +208,7 @@ async def context_workspace_spawn_terminal(
     ignored when resuming a session.
     """
     normalized_kind = _terminal_kind_for_terminal(kind)
+    count = _spawn_count(count)
     return await ContextWorkspaceElectronClient().post(
         "/terminals/spawn",
         {
@@ -233,6 +237,7 @@ async def context_workspace_spawn_terminals_batch(
     Use this when a task needs several agents at once, for example two
     OpenCode panes and one Claude pane. Each spec accepts kind, count, title,
     task, resume_session_id, session_label, context_mode, context, and model.
+    Each count must be an integer from 1 to 8.
     Set a spec's model ONLY when the user explicitly requests a specific model;
     specs with different models are never merged. Athena groups compatible
     same-provider specs into count-based spawn calls where possible and returns
@@ -247,7 +252,14 @@ async def context_workspace_spawn_terminals_batch(
     results: list[dict[str, Any]] = []
     sessions: list[dict[str, Any]] = []
     for request in grouped_requests:
-        payload = await context_workspace_spawn_terminal(project_dir=project_dir, **request)
+        try:
+            payload = await context_workspace_spawn_terminal(project_dir=project_dir, **request)
+        except PartialSpawnError as error:
+            raise PartialSpawnError(sessions + error.sessions, error.reason) from error
+        except Exception as error:
+            if not sessions:
+                raise
+            raise PartialSpawnError(sessions, str(error)) from error
         result_sessions = payload.get("sessions") if isinstance(payload, dict) else []
         if isinstance(result_sessions, list):
             sessions.extend([session for session in result_sessions if isinstance(session, dict)])
@@ -267,7 +279,7 @@ async def context_workspace_list_live_terminals(project_dir: str | None = None) 
     payload = await ContextWorkspaceElectronClient().get("/terminals")
     if not project_dir:
         return payload
-    project = str(_resolve_project(project_dir))
+    project = _resolve_project(project_dir)
     terminals = payload.get("terminals") if isinstance(payload, dict) else []
     if not isinstance(terminals, list):
         return {"terminals": []}
@@ -275,7 +287,9 @@ async def context_workspace_list_live_terminals(project_dir: str | None = None) 
         "terminals": [
             terminal
             for terminal in terminals
-            if isinstance(terminal, dict) and terminal.get("workspace") == project
+            if isinstance(terminal, dict)
+            and isinstance(terminal.get("workspace"), str)
+            and Path(terminal["workspace"]) == project
         ]
     }
 
@@ -450,6 +464,12 @@ def _terminal_kind_for_terminal(kind: str) -> str:
     return _terminal_kind_for_agent(kind)
 
 
+def _spawn_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_TERMINAL_SPAWN_COUNT:
+        raise ValueError(f"Terminal count must be an integer from 1 to {MAX_TERMINAL_SPAWN_COUNT}.")
+    return value
+
+
 def _group_batch_spawn_specs(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
@@ -457,6 +477,7 @@ def _group_batch_spawn_specs(specs: list[dict[str, Any]]) -> list[dict[str, Any]
         request = _normalize_batch_spawn_spec(spec)
         if (
             current
+            and current["count"] + request["count"] <= MAX_TERMINAL_SPAWN_COUNT
             and _can_merge_batch_spawn_requests(current, request)
         ):
             current["count"] += request["count"]
@@ -470,9 +491,7 @@ def _normalize_batch_spawn_spec(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ValueError("Each batch spawn spec must be an object.")
     kind = _terminal_kind_for_agent(str(spec.get("kind") or spec.get("agent_type") or "codex"))
-    count = int(spec.get("count") or 1)
-    if count < 1:
-        raise ValueError("Batch spawn spec count must be at least 1.")
+    count = _spawn_count(spec.get("count", 1))
     task = _string_or_none(spec.get("task"))
     title = _string_or_none(spec.get("title"))
     session_label = _string_or_none(spec.get("session_label"))

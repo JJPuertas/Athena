@@ -159,6 +159,16 @@ class ContextWorkspaceClient:
             return response.json()
 
 
+class PartialSpawnError(RuntimeError):
+    """Report confirmed panes without including their prompts in the error message."""
+
+    def __init__(self, sessions: list[dict[str, Any]], reason: str) -> None:
+        self.sessions = sessions
+        self.reason = reason
+        ids = [row["id"] for row in sessions if isinstance(row, dict) and isinstance(row.get("id"), str)]
+        super().__init__(f"{reason} Already launched {json.dumps(ids)}. Check live terminals before retrying.")
+
+
 class ContextWorkspaceElectronClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or Settings()
@@ -174,6 +184,14 @@ class ContextWorkspaceElectronClient:
     async def post(self, path: str, json_body: dict[str, Any] | None = None) -> Any:
         async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
             response = await client.post(f"{self.base_url}{path}", json=json_body or {}, headers=self.headers)
+            if path == "/terminals/spawn" and response.is_error:
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                sessions = body.get("sessions") if isinstance(body, dict) else None
+                if isinstance(sessions, list) and sessions:
+                    raise PartialSpawnError(sessions, f"Launch failed (HTTP {response.status_code}).")
             response.raise_for_status()
             return response.json()
 

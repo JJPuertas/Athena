@@ -261,18 +261,27 @@ def _verified(path: Path, size: int, sha256: str) -> bool:
 
 
 def _install(voice_dir: Path, report, manifest: Manifest) -> None:
+    dll_names = [m.rsplit("/", 1)[1] for m in manifest.cublas_members]
+    paths = [f"model/{item.name}" for item in manifest.model] + [f"cuda/{n}" for n in dll_names]
+    if set(paths) != REQUIRED_PATHS or len(paths) != len(REQUIRED_PATHS):
+        raise ValueError("Incomplete voice manifest")
     _discard_stale_install(voice_dir)
     model_dir, cuda_dir, downloads = voice_dir / "model", voice_dir / "cuda", voice_dir / "downloads"
     for folder in (model_dir, cuda_dir, downloads):
         folder.mkdir(parents=True, exist_ok=True)
     wheel = manifest.cublas_wheel
-    dll_names = [m.rsplit("/", 1)[1] for m in manifest.cublas_members]
-    # Invalidate the marker while repairing. Status checks remain cheap, but every file reused
-    # here must match this revision, even if a previous install died before writing the marker.
-    (voice_dir / "installed.json").unlink(missing_ok=True)
+    # Verify all existing files even when the cheap status check says installed.
     ready = {item.name for item in manifest.model if _verified(model_dir / item.name, item.size, item.sha256)}
     dlls = list(zip(dll_names, manifest.cublas_digests, strict=True))
     dlls_ready = all(_verified(cuda_dir / name, *digest) for name, digest in dlls)
+    total = sum(item.size for item in (*manifest.model, wheel))
+    progress = _Progress(report, total)
+    if len(ready) == len(manifest.model) and dlls_ready and _is_installed(voice_dir):
+        # A healthy installation needs neither a marker rewrite nor space for a download.
+        progress.done = total
+        progress.emit("", force=True)
+        return
+    (voice_dir / "installed.json").unlink(missing_ok=True)
     _prune_partials(downloads, manifest)
 
     def on_disk(item: RemoteFile) -> int:
@@ -281,13 +290,11 @@ def _install(voice_dir: Path, report, manifest: Manifest) -> None:
         part = downloads / (item.name + ".part")
         return part.stat().st_size if part.exists() else 0
 
-    total = sum(item.size for item in (*manifest.model, wheel))
     done = sum(on_disk(item) for item in manifest.model) + (wheel.size if dlls_ready else on_disk(wheel))
     needed = total - done + HEADROOM_BYTES
     if shutil.disk_usage(voice_dir).free < needed:
         raise OSError(f"Not enough disk space: {needed / 1e9:.1f} GB needed in {voice_dir}")
 
-    progress = _Progress(report, total)
     progress.done = done
     progress.emit("", force=True)
     for item in manifest.model:
@@ -306,9 +313,6 @@ def _install(voice_dir: Path, report, manifest: Manifest) -> None:
                 raise ValueError(f"checksum mismatch: {name}")
         part.unlink()
 
-    paths = [f"model/{item.name}" for item in manifest.model] + [f"cuda/{n}" for n in dll_names]
-    if set(paths) != REQUIRED_PATHS or len(paths) != len(REQUIRED_PATHS):
-        raise ValueError("Incomplete voice manifest")
     entries = [{"path": p, "size": (voice_dir / p).stat().st_size} for p in paths]
     meta = {
         "model_revision": MODEL_REVISION,

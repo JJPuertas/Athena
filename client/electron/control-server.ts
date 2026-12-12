@@ -519,6 +519,13 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse,
           }
           sessions.push(session);
         }
+      } catch (error) {
+        if (!sessions.length) throw error;
+        // A later spawn can throw instead of returning a failed session. The
+        // earlier panes are already live, so callers must not retry the whole batch.
+        listener.onError?.(error);
+        sendJson(response, 500, { error: String(error), sessions, admission: publicLaunchAdmission(admission) });
+        return;
       } finally {
         // Drop failed/unstarted capacity immediately. Successful capacity stays
         // leased briefly because agent/MCP descendants allocate after node-pty's

@@ -124,6 +124,22 @@ test("workspace restore keeps entries for workspaces outside the selected worksp
   assert.deepEqual(plan.live, []);
 });
 
+test("restore matches drive, WSL and UNC variants while preserving POSIX case", () => {
+  const plan = selectEmbeddedTerminalRestoreEntries([
+    entry("drive", "shell", "D:\\Work\\Ledger"),
+    entry("wsl", "shell", "E:\\Work\\Ledger"),
+    entry("network", "shell", "\\\\Server\\Share\\Ledger"),
+    entry("linux", "shell", "/home/dev/Ledger"),
+  ], ["d:/work/ledger/", "/mnt/e/work/Ledger", "//server/SHARE/ledger", "/home/dev/ledger"]);
+  assert.deepEqual(plan.restore.map((item) => item.id), ["drive", "wsl", "network"]);
+  assert.deepEqual(plan.retained.map((item) => item.id), ["linux"]);
+});
+
+test("missing pane IDs and empty paths cannot restore in the current directory", () => {
+  assert.equal(restorableTerminalFromJson(entry("  ", "shell")), null);
+  assert.equal(restorableTerminalFromJson(entry("pane", "shell", "  ")), null);
+});
+
 test("workspace restore keeps already live terminals instead of restoring duplicates", () => {
   const plan = selectEmbeddedTerminalRestoreEntries([
     entry("active-codex", "codex", "/home/dev/active", { resumeSessionId: "codex-session" }),
@@ -742,6 +758,42 @@ test("Claude and Grok load the first actual request, ignoring tool calls, partia
   ].map(row => JSON.stringify(row) + "\n").join(""));
   assert.deepEqual(await nativeHeader({ ...claude, kind: "grok" }, home), { title: "Check project status", completedAt: Date.parse(timestamp) });
   assert.deepEqual(await nativeHeader({ ...claude, providerSessionId: "../other" }, home), {});
+});
+
+test("a discovered Codex pane gets its completion even before the SQLite index is ready", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "header-rollout-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const workspace = path.join(home, "work");
+  const sessions = path.join(home, ".codex", "sessions");
+  const id = "unindexed-01";
+  const pane = { workspace, providerSessionId: id, kind: "codex" };
+  const timestamp = "2026-03-04T14:07:00.000Z";
+  await fs.mkdir(sessions, { recursive: true });
+  const file = path.join(sessions, "rollout-" + id + ".jsonl");
+  await fs.writeFile(file, [
+    { type: "session_meta", payload: { id, cwd: workspace } },
+    { type: "event_msg", payload: { type: "user_message", message: "Verify project build" } },
+    { type: "event_msg", payload: { type: "task_complete" }, timestamp },
+  ].map(row => JSON.stringify(row) + "\n").join(""));
+  assert.equal(await codexSessionIdForWorkspace(sessions, workspace, Date.now() - 5000), id);
+  const header = await nativeHeader(pane, home);
+  assert.equal(header.title, "Verify project build");
+  assert.equal(header.completedAt, Date.parse(timestamp));
+  assert.equal((await nativeHeader({ ...pane, workspace: home }, home)).title, undefined);
+  assert.equal((await nativeHeader({ ...pane, providerSessionId: "01" }, home)).title, undefined);
+  assert.equal((await nativeHeader(pane, path.join(home, "different-home"))).title, undefined);
+  const later = "2026-03-04T15:07:00.000Z";
+  await fs.appendFile(file, JSON.stringify({
+    type: "event_msg", payload: { type: "task_complete", last_agent_message: "x".repeat(90_000) }, timestamp: later,
+  }) + "\n");
+  assert.equal((await nativeHeader({ ...pane, header }, home)).completedAt, Date.parse(later));
+});
+
+test("pane titles stop before inline private values and avoid exposing quoted paths", () => {
+  assert.equal(taskTitle("Configura token: valor-privado en las pruebas"), "Configura");
+  assert.equal(taskTitle("Arregla el login con contraseña = prueba-privada"), "Arregla el login");
+  assert.equal(taskTitle('Review "C:\\Private Data\\Project notes.txt" before launch'), "Review before launch");
+  assert.equal(taskTitle("Revisar el contador de tokens de Codex"), "Revisar el contador de tokens de Codex");
 });
 
 test("Codex, Gemini and OpenCode consult only the matching local session", async (t) => {
