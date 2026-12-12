@@ -37,6 +37,7 @@ This fork builds on [Athena 0.5.2](https://github.com/luckeyfaraday/Athena/tree/
 
 ## Unreleased changes
 
+- **Faster scrolling in Codex.** A regular wheel notch sends three scroll steps in Codex panes. Small trackpad movements stay precise. Hold **Ctrl** while scrolling to adjust the font size.
 - **Copy and paste in Codex.** Drag across one or more lines, release the mouse and move the pointer. The selection stays in place. On Windows, use **Ctrl+C** or choose **Copy** from the context menu, then press **Ctrl+V** to paste. With no selection, **Ctrl+C** still interrupts the running command.
 - **[Orchestrator board](client/ORCHESTRATOR.md).** Follow each worker's current attempt, open questions without answering them, pause dispatch and review evidence before accepting a result. Late stops preserve newer work. An oversized task or reply holds the affected work while independent workers continue.
 

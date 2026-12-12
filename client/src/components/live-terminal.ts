@@ -15,6 +15,7 @@ import {
   desktop,
   type EmbeddedTerminalDataPayload,
   type EmbeddedTerminalExitPayload,
+  type EmbeddedTerminalSession,
 } from "../electron";
 import { terminalUsesMouseWheelProtocol } from "../embedded-scroll";
 import {
@@ -39,6 +40,15 @@ const SPAWN_ROWS = 28;
 const EXIT_STREAM_RECOVERY_MS = 2_500;
 // How far the pointer moves with the button down before it is a drag and not a click.
 const DRAG_SELECTS_AFTER_PX = 4;
+
+// Keep small trackpad deltas on xterm's fractional path. Its mouse protocol uses the same 50px cutoff.
+const CODEX_WHEEL_STEPS = 3;
+function isWheelNotch(event: WheelEvent): boolean {
+  if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || event.buttons) return false;
+  const distance = Math.abs(event.deltaY);
+  return distance > Math.abs(event.deltaX)
+    && (event.deltaMode === WheelEvent.DOM_DELTA_LINE || (event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && distance >= 50));
+}
 
 type FitRequest = { refresh?: boolean; focus?: boolean };
 
@@ -79,10 +89,10 @@ if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV) {
 }
 
 /** The pane's terminal, created the first time its view shows. */
-export function liveTerminalFor(sessionId: string, workspace: string): LiveTerminal {
+export function liveTerminalFor({ id: sessionId, workspace, kind }: Pick<EmbeddedTerminalSession, "id" | "workspace" | "kind">): LiveTerminal {
   let live = liveTerminals.get(sessionId);
   if (!live) {
-    live = createLiveTerminal(sessionId, workspace);
+    live = createLiveTerminal(sessionId, workspace, kind === "codex");
     liveTerminals.set(sessionId, live);
   }
   return live;
@@ -187,7 +197,7 @@ async function existingPaths(workspace: string, candidates: string[]): Promise<A
   return candidates.map((candidate) => pathAnswers.get(`${workspace}\n${candidate}`)?.path ?? null);
 }
 
-function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal {
+function createLiveTerminal(sessionId: string, workspace: string, codex: boolean): LiveTerminal {
   const initialAppearance = getTerminalAppearance();
   const terminal = new Terminal({
     // Blinking cursors keep xterm repainting even when output is idle. Keep
@@ -547,7 +557,20 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
     drainWrites();
   };
 
+  // With mouse reporting on, xterm sends a single SGR wheel report regardless of scrollSensitivity.
+  // Batch just that synchronous report in one PTY write. A paste or keystroke must never be repeated.
+  let wheelNotch = false;
+  if (codex) {
+    terminal.attachCustomWheelEventHandler((event) => {
+      if (terminal.modes.mouseTrackingMode !== "none" && isWheelNotch(event)) {
+        wheelNotch = true;
+        queueMicrotask(() => { wheelNotch = false; });
+      }
+      return true;
+    });
+  }
   const dataDisposable = terminal.onData((data) => {
+    if (wheelNotch && /^\x1b\[<6[45];\d+;\d+M$/.test(data)) data = data.repeat(CODEX_WHEEL_STEPS);
     void desktop.writeEmbeddedTerminal(sessionId, data).catch(() => undefined);
   });
 
@@ -747,13 +770,19 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
   host.addEventListener("wheel", stopWheelPropagation);
   // Ctrl and the wheel change the size of the text, as in a browser. Taken before the terminal scrolls or
   // passes the wheel on to its program.
-  const zoomWithWheel = (event: WheelEvent) => {
+  const handleWheel = (event: WheelEvent) => {
+    // Outside mouse mode, let xterm scroll its history. Never accelerate arrow keys on the alternate screen.
+    if (codex) {
+      const history = terminal.buffer.active.type === "normal" && terminal.modes.mouseTrackingMode === "none";
+      const sensitivity = history && isWheelNotch(event) ? CODEX_WHEEL_STEPS : 1;
+      if (terminal.options.scrollSensitivity !== sensitivity) terminal.options.scrollSensitivity = sensitivity;
+    }
     if (!event.ctrlKey || event.deltaY === 0) return;
     event.preventDefault();
     event.stopPropagation();
     changeFontSize(getTerminalAppearance().fontSize + (event.deltaY < 0 ? 1 : -1));
   };
-  host.addEventListener("wheel", zoomWithWheel, { capture: true, passive: false });
+  host.addEventListener("wheel", handleWheel, { capture: true, passive: false });
   let removeWindowReturn: (() => void) | null = null;
 
   const detach = (from: HTMLDivElement) => {
@@ -828,7 +857,7 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
       pendingWrites.length = 0;
       beforeAttach.length = 0;
       host.removeEventListener("wheel", stopWheelPropagation);
-      host.removeEventListener("wheel", zoomWithWheel, true);
+      host.removeEventListener("wheel", handleWheel, true);
       listeners.clear();
       findResultsDisposable.dispose();
       scrollDisposable.dispose();

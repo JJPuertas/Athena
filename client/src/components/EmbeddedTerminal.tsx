@@ -45,7 +45,7 @@ function EmbeddedTerminalView({ session, active = true }: Props) {
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const live = liveTerminalFor(session.id, session.workspace);
+    const live = liveTerminalFor(session);
     live.attach(container, activeRef.current);
     setView(live.viewState());
     const unsubscribe = live.subscribe({
