@@ -4,6 +4,7 @@ import { broadcastHostEvent, hostStatePath } from "./host-runtime.js";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import net from "node:net";
 import path from "node:path";
+import { omitPaneHeader } from "./terminal-titles.js";
 import {
   attachEmbeddedTerminalControlStream,
   findEmbeddedTerminal,
@@ -920,7 +921,7 @@ function sendJson(response: ServerResponse, statusCode: number, body: unknown): 
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
-  response.end(JSON.stringify(body));
+  response.end(JSON.stringify(body, omitPaneHeader));
 }
 
 function findFreePort(): Promise<number> {

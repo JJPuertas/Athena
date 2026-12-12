@@ -74,7 +74,7 @@ export function writeRenamedSessions(workspace: string, sessions: Record<string,
 export function applyEmbeddedSessionRenames(sessions: EmbeddedTerminalSession[], renames: Record<string, string>): EmbeddedTerminalSession[] {
   return sessions.map((session) => {
     const title = renames[embeddedSessionKey(session)]?.trim();
-    return title ? { ...session, title } : session;
+    return title ? { ...session, title, header: { ...session.header, title: undefined, renamed: true } } : session;
   });
 }
 
@@ -121,7 +121,12 @@ export function providerLabel(provider: AgentSession["provider"]): string {
 
 export function terminalPaneMeta(session: EmbeddedTerminalSession): string {
   if (session.kind === "shell") return `${session.status}${session.pid ? ` · pid ${session.pid}` : ""}`;
-  return session.sessionLabel ?? "New";
+  if (session.kind === "hermes") return session.sessionLabel ?? "New";
+  const completed = session.header?.completedAt;
+  if (!completed) return "New";
+  const when = new Date(completed);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${two(when.getHours())}:${two(when.getMinutes())} · ${two(when.getDate())}/${two(when.getMonth() + 1)}/${when.getFullYear()}`;
 }
 
 export function formatSessionTime(value: string): string {
@@ -192,8 +197,19 @@ export function paneInstanceNumbers(sessions: EmbeddedTerminalSession[]): Map<st
   return numbers;
 }
 
+export function paneIndicator(session: EmbeddedTerminalSession): "available" | "waiting" | "working" | "disconnected" {
+  if (session.status !== "running") return "disconnected";
+  if (session.working) return "working";
+  return session.orchestrator || session.orchestratorWorker ? "waiting" : "available";
+}
+
 export function paneStatusLabel(session: EmbeddedTerminalSession): string {
-  if (session.status === "running") return "Running";
+  if (session.status === "running") {
+    if (session.kind === "shell") return "Running";
+    const indicator = paneIndicator(session);
+    if (indicator === "working") return "Working";
+    return indicator === "waiting" ? "Waiting for a task" : "Available";
+  }
   if (session.status === "failed") return session.error ? `Failed: ${session.error}` : "Failed";
   return session.exitCode == null ? "Exited" : `Exited with code ${session.exitCode}`;
 }

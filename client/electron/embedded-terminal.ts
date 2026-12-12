@@ -104,11 +104,13 @@ import {
   type OrchestratorWorkerLaunch,
 } from "./orchestrator.js";
 import { closeWorkerProcess, type WorkerBinding } from "./orchestrator-workers.js";
-import { defaultTerminalTitle as defaultTitle } from "./terminal-titles.js";
+import { defaultTerminalTitle as defaultTitle, isDefaultTitle, taskTitle, type PaneHeader } from "./terminal-titles.js";
+import { mergeHeader, nativeHeader, type NativeHeader } from "./pane-header.js";
 import { sanitizedTerminalEnv } from "./terminal-env.js";
 import { rawInputPreview } from "./terminal-input.js";
 import {
   clearTerminalActivity,
+  PromptSubmission,
   isTerminalActive,
   recordTerminalInputActivity,
   recordTerminalOutputActivity,
@@ -148,6 +150,10 @@ const execFileAsync = promisify(execFile);
 export type EmbeddedTerminalKind = "shell" | "hermes" | "codex" | "opencode" | "claude" | "grok" | "gemini";
 
 export type EmbeddedTerminalSession = {
+  // Live presentation only. A restored pane starts idle unless launched with a new task.
+  working?: boolean;
+  orchestratorWorker?: boolean;
+  header?: PaneHeader;
   id: string;
   title: string;
   kind: EmbeddedTerminalKind;
@@ -223,6 +229,9 @@ export type EmbeddedTerminalRestoreResult = {
 };
 
 type ManagedTerminal = {
+  submission?: PromptSubmission;
+  submittedAt?: number;
+  headerTimer?: NodeJS.Timeout;
   input: PaneInputGate;
   session: EmbeddedTerminalSession;
   restore: RestorableTerminal;
@@ -299,6 +308,19 @@ const terminalAttention = new TerminalAttentionTracker((event) => {
   emit("embedded-terminal:attention", event);
   // A worker that finishes a turn without its reply is reported to its orchestrator.
   orchestrators.noteAttention(event);
+  if (event.kind === "update" && (event.reason === "notification" || event.reason === "bell")) {
+    const pane = terminals.get(event.id);
+    if (pane?.submittedAt) {
+      // A quick reply may send an explicit completion without a sustained busy period.
+      const done = event.reason === "notification" && /^(?:agent )?(?:turn|task|response) (?:completed?|finished)[.!]?$/i.test(event.message ?? "");
+      void refreshHeader(pane, done ? Date.now() : undefined);
+    }
+  }
+}, {
+  onSettledTurn(id) {
+    const pane = terminals.get(id);
+    if (pane?.submittedAt) void refreshHeader(pane, Date.now());
+  },
 });
 // Orchestrator mode: panes whose agent hands tasks to worker panes through a mailbox in their workspace.
 const orchestrators = new OrchestratorEngine({
@@ -619,7 +641,7 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
               effort: entry.launchSettings.effort,
               ...(entry.launchSettings.repliesPath ? { repliesPath: entry.launchSettings.repliesPath } : {}),
             } : {}),
-          }, { orchestrator: entry.orchestrator, previousId: entry.id, binding: entry.launchSettings?.binding,
+          }, { header: entry.header, orchestrator: entry.orchestrator, previousId: entry.id, binding: entry.launchSettings?.binding,
             restoredFrom: entry.launchSettings?.restoredFrom ?? entry.id });
           if (session.status === "running") {
             launched = 1;
@@ -926,7 +948,7 @@ function extractWorkspaceFromCommand(command: string): string | null {
 export async function spawnEmbeddedTerminal(
   workspace: string,
   options: EmbeddedTerminalSpawnOptions = {},
-  restored: { orchestrator?: OrchestratorRestoreState; previousId?: string; binding?: WorkerBinding; restoredFrom?: string } = {},
+  restored: { header?: PaneHeader; orchestrator?: OrchestratorRestoreState; previousId?: string; binding?: WorkerBinding; restoredFrom?: string } = {},
 ): Promise<EmbeddedTerminalSession> {
   const cwd = path.resolve(workspace);
   const stat = fs.existsSync(cwd) ? fs.statSync(cwd) : null;
@@ -970,9 +992,15 @@ export async function spawnEmbeddedTerminal(
   const launch = setupLaunch ?? terminalLaunch(kind, cwd, promptPath, options.resumeSessionId, mcpWiring.launch, assignedSessionId, options.model, effort, repliesPath);
   const sessionLabel = options.sessionLabel ?? defaultSessionLabel(kind, options.resumeSessionId ?? assignedSessionId ?? undefined);
   const providerSessionId = isAgentKind(kind) ? options.providerSessionId ?? options.resumeSessionId ?? assignedSessionId : null;
+  const paneName = options.title ?? setupLaunch?.title ?? defaultTitle(kind);
+  const automatic = isDefaultTitle(kind, paneName) && !restored.header?.renamed;
+  const resumedTitle = options.resumeSessionId && sessionLabel !== providerSessionId && sessionLabel !== "New" ? sessionLabel : null;
+  const initialTitle = automatic && isAgentKind(kind) && kind !== "hermes" ? taskTitle(options.task ?? resumedTitle) : undefined;
+  const header = restored.header ?? (initialTitle ? { title: initialTitle } : undefined);
   const restoreEntry: RestorableTerminal = {
     id,
-    title: options.title ?? setupLaunch?.title ?? defaultTitle(kind),
+    title: paneName,
+    ...(header ? { header } : {}),
     kind,
     workspace: cwd,
     sessionLabel,
@@ -990,11 +1018,14 @@ export async function spawnEmbeddedTerminal(
   const session: EmbeddedTerminalSession = {
     id,
     title: restoreEntry.title,
+    ...(header ? { header } : {}),
     kind,
     workspace: cwd,
     pid: null,
     promptPath,
     initialTask: options.task?.trim() || null,
+    ...(repliesPath ? { orchestratorWorker: true } : {}),
+    ...(isAgentKind(kind) && options.task?.trim() ? { working: true } : {}),
     sessionLabel: restoreEntry.sessionLabel,
     providerSessionId,
     createdAt: restoreEntry.createdAt,
@@ -1038,7 +1069,11 @@ export async function spawnEmbeddedTerminal(
 
     session.pid = pid;
     // A Gemini pane recognizes its conversation by this text (gemini-sessions.ts), kept now rather than re-read later.
-    terminals.set(id, { session, input: new PaneInputGate(), restore: restoreEntry, ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}) });
+    terminals.set(id, {
+      session, input: new PaneInputGate(), restore: restoreEntry,
+      ...(session.working ? { submittedAt: Date.parse(session.createdAt) } : {}),
+      ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}),
+    });
     // A launch task starts the first turn without any input, so report when it finishes.
     terminalAttention.register(id, { agent: isAgentKind(kind), armed: Boolean(session.initialTask) });
     if (!setup) upsertRestoreEntry(restoreEntry, restored.previousId);
@@ -1055,6 +1090,8 @@ export async function spawnEmbeddedTerminal(
     const current = terminals.get(id)?.session ?? session;
     emit("embedded-terminal:session", current);
     maybeDiscoverProviderSessionId(session.id, cwd, restoreEntry.createdAt);
+    const pane = terminals.get(id);
+    if (pane && providerSessionId && (options.resumeSessionId || session.initialTask)) void refreshHeader(pane);
     return { ...current };
   } catch (error) {
     const failed = { ...session, status: "failed" as const, error: String(error) };
@@ -1080,16 +1117,78 @@ export async function writeEmbeddedTerminal(id: string, data: string): Promise<E
   if (data && !isTerminalReportInput(data)) {
     entry.input.externalInput(true);
   }
-  notePaneInput(entry, id, data);
-  await ptyHost.write(id, data);
+  await writePaneInput(entry, data);
   return { ...entry.session };
 }
 
-// What every input written to a pane records, typed or dictated.
-function notePaneInput(entry: ManagedTerminal, id: string, data: string): void {
-  recordTerminalInputActivity(id);
+// No keystroke capture or history polling. Inspect the bound session at startup, on submit
+// and after output settles. A slow read cannot affect a closed, rebound or renamed pane.
+async function refreshHeader(pane: ManagedTerminal, endedAt?: number): Promise<void> {
+  const { id, kind, providerSessionId } = pane.session;
+  if (appQuitting || terminals.get(id) !== pane || pane.session.status !== "running") return;
+  const submittedAt = pane.submittedAt;
+  const native = await nativeHeader(pane.session).catch((): NativeHeader => ({}));
+  if (appQuitting || terminals.get(id) !== pane || pane.session.status !== "running" || pane.session.providerSessionId !== providerSessionId) return;
+  const fallback = kind === "gemini" || kind === "grok" || kind === "hermes" || !providerSessionId;
+  const current = pane.session.header;
+  const title = isDefaultTitle(kind, pane.session.title) ? native.title : undefined;
+  // An old read can finish after the next task has already started.
+  const sameTurn = submittedAt != null && submittedAt === pane.submittedAt;
+  const completedAt = fallback && sameTurn && endedAt && (native.completedAt ?? 0) < submittedAt
+    ? endedAt : native.completedAt;
+  const finished = sameTurn && Math.max(completedAt ?? 0, native.interruptedAt ?? 0) >= submittedAt;
+  const header = kind === "hermes" ? current : mergeHeader(current, { title, completedAt });
+  if (!finished && header === current) return;
+  if (finished) pane.submittedAt = undefined;
+  pane.session = { ...pane.session, working: pane.submittedAt != null, header };
+  if (header !== current) {
+    pane.restore = { ...pane.restore, header };
+    // Updating a caption must not change restore order or bring back a forgotten pane.
+    const saved = readRestoreEntries();
+    const index = saved.findIndex(item => item.id === id);
+    if (index >= 0) {
+      saved[index] = { ...saved[index], header };
+      writeRestoreEntries(saved);
+    }
+  }
+  emit("embedded-terminal:session", pane.session);
+}
+
+// Short replies and long tool pauses do not always produce a turn-complete notification.
+// A trailing read checks the provider's final record, never treating silence alone as a reply.
+function afterOutput(pane: ManagedTerminal): void {
+  if (pane.headerTimer) {
+    pane.headerTimer.refresh();
+    return;
+  }
+  pane.headerTimer = setTimeout(() => {
+    pane.headerTimer = undefined;
+    if (pane.submittedAt) void refreshHeader(pane);
+  }, 2_500);
+  pane.headerTimer.unref();
+}
+
+// Typed, dictated and orchestrator-delivered tasks all pass through this write.
+async function writePaneInput(entry: ManagedTerminal, data: string): Promise<void> {
+  const { id, kind } = entry.session;
+  const sentAt = Date.now();
+  const answering = !!terminalAttention.awaitsUser(id);
+  recordTerminalInputActivity(id, sentAt);
   terminalAttention.noteInput(id, data);
   noteGeminiSubmit(entry, data);
+  await ptyHost.write(id, data);
+  if (appQuitting || terminals.get(id) !== entry || entry.session.status !== "running") return;
+  if (!isAgentKind(kind) || isTerminalReportInput(data)) return;
+  // Only count text that reached the terminal. A failed paste must leave Enter empty.
+  if (!(entry.submission ??= new PromptSubmission()).accept(data, answering)) return;
+  entry.submittedAt = sentAt;
+  if (!entry.session.working) {
+    entry.session = { ...entry.session, working: true };
+    emit("embedded-terminal:session", entry.session);
+  }
+  if (entry.session.providerSessionId && !entry.session.header?.title && !entry.session.header?.renamed) {
+    setTimeout(() => void refreshHeader(entry), 650).unref();
+  }
 }
 
 // Sends dictated text to an agent pane as its own prompt. It goes straight to the pty: no agent message, no control
@@ -1127,8 +1226,9 @@ export function renameEmbeddedTerminal(id: string, title: string): EmbeddedTermi
   const entry = requireTerminal(id);
   const nextTitle = title.trim();
   if (!nextTitle) throw new Error("Session title cannot be empty.");
-  entry.session = { ...entry.session, title: nextTitle };
-  entry.restore = { ...entry.restore, title: nextTitle };
+  const header = { ...entry.session.header, title: undefined, renamed: true };
+  entry.session = { ...entry.session, title: nextTitle, header };
+  entry.restore = { ...entry.restore, title: nextTitle, header };
   upsertRestoreEntry(entry.restore);
   emit("embedded-terminal:session", entry.session);
   return { ...entry.session };
@@ -1287,8 +1387,7 @@ function paneTransport(entry: ManagedTerminal) {
     current: () => terminals.get(id) === entry && entry.session.status === "running",
     asking: () => terminalAttention.holdsAutomaticInput(id),
     write: async (data: string) => {
-      notePaneInput(entry, id, data);
-      await ptyHost.write(id, data);
+      await writePaneInput(entry, data);
     },
     delay,
   };
@@ -1451,10 +1550,7 @@ export async function writeEmbeddedTerminalInputRaw(target: string, data: string
   const preview = rawInputPreview(data);
   recordInputRequested({ terminalId: entry.session.id, source: "electron-control", preview });
   try {
-    recordTerminalInputActivity(entry.session.id);
-    terminalAttention.noteInput(entry.session.id, data);
-    noteGeminiSubmit(entry, data);
-    await ptyHost.write(entry.session.id, data);
+    await writePaneInput(entry, data);
   } catch (error) {
     recordInputFailed({ terminalId: entry.session.id, source: "electron-control", preview, error: String(error) });
     throw error;
@@ -1511,6 +1607,8 @@ function installPtyHostListeners(): void {
     queueOutput(id, data);
     // Emits embedded-terminal:attention when the terminal needs the user (prompt, finished turn, notification).
     terminalAttention.observe(id, data);
+    const pane = terminals.get(id);
+    if (pane?.submittedAt && pane.session.providerSessionId) afterOutput(pane);
     // Output usually means the agent finished a turn; retry queued delivery
     // once it settles back to an idle prompt.
     if (terminalsWithQueuedMessages.has(id)) scheduleQueueDrain(id);
@@ -2351,6 +2449,7 @@ function attachProviderSessionId(terminalId: string, providerSessionId: string):
   };
   upsertRestoreEntry(entry.restore);
   emit("embedded-terminal:session", entry.session);
+  void refreshHeader(entry);
   return true;
 }
 

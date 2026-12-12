@@ -354,6 +354,7 @@ function cleanNotificationText(text: string): string | null {
 }
 
 export type TerminalAttentionTrackerOptions = {
+  onSettledTurn?: (id: string) => void;
   timings?: Partial<TerminalAttentionTimings>;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => unknown;
@@ -399,7 +400,7 @@ export class TerminalAttentionTracker {
 
   constructor(
     private readonly onAttention?: (event: TerminalAttentionEvent) => void,
-    options: TerminalAttentionTrackerOptions = {},
+    private readonly options: TerminalAttentionTrackerOptions = {},
   ) {
     this.timings = { ...TERMINAL_ATTENTION_TIMINGS, ...options.timings };
     this.now = options.now ?? Date.now;
@@ -603,6 +604,8 @@ export class TerminalAttentionTracker {
     // A short burst is a redraw or a menu, not a turn; stay armed for the real one.
     if (state.lastVisibleAt - busySince < this.timings.turnMinBusyMs) return;
     state.armed = false;
+    // A previous bell can suppress the alert, but the live pane still needs the transition.
+    this.options.onSettledTurn?.(id);
     this.report(id, state, "update", "turn-complete", null);
   }
 }

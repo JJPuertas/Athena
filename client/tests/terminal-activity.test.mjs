@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  PromptSubmission,
   TERMINAL_IDLE_SETTLE_MS,
   TERMINAL_INPUT_TIMEOUT_MS,
   clearTerminalActivity,
@@ -53,4 +54,22 @@ test("the last output time of a terminal is kept until its activity is cleared",
   assert.equal(terminalLastOutputAt("term-1"), 4_000);
   clearTerminalActivity("term-1");
   assert.equal(terminalLastOutputAt("term-1"), null);
+});
+
+test("a submitted prompt starts work, typing, redrawing, pasting and answering an approval do not", () => {
+  const input = new PromptSubmission();
+  for (const data of ["\r", "\x1b[A", "\x1b[<64;1;1M", "\x1b[1;1R", " ", "\r", "h", "i", "\x7f", "\x7f", "\r"]) {
+    assert.equal(input.accept(data, false), false);
+  }
+  assert.equal(input.accept("\x1b[200~first\rsecond", false), false);
+  assert.equal(input.accept("\rthird\x1b[201~", false), false);
+  assert.equal(input.accept("\r", false), true);
+  assert.equal(input.accept("\r", false), false);
+  assert.equal(input.accept("new task\r", false), true);
+  assert.equal(input.accept("1\r", true), false);
+  assert.equal(input.accept("draft", false), false);
+  assert.equal(input.accept("\x03", false), false);
+  assert.equal(input.accept("\r", false), false);
+  assert.equal(input.accept("\x1b[200~dictation\x1b[201~", false), false);
+  assert.equal(input.accept("\r", false), true);
 });

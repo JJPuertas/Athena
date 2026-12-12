@@ -220,11 +220,15 @@ function sameEmbeddedSessions(a: EmbeddedTerminalSession[], b: EmbeddedTerminalS
       && session.id === other.id
       && session.status === other.status
       && session.exitCode === other.exitCode
+      && session.working === other.working
+      && session.orchestratorWorker === other.orchestratorWorker
       && session.pid === other.pid
       && session.title === other.title
       && session.workspace === other.workspace
       && session.promptPath === other.promptPath
       && session.initialTask === other.initialTask
+      && session.providerSessionId === other.providerSessionId
+      && sameJsonValue(session.header, other.header)
       && orchestratorModeOn(session) === orchestratorModeOn(other);
   });
 }
@@ -1166,7 +1170,7 @@ export function App() {
     await runBusy(async () => {
       const created = await desktop.spawnEmbeddedTerminal(workspace, {
         kind: session.provider,
-        title: `${providerLabel(session.provider)} Resume`,
+        title: sessionRenamesRef.current[selectedAgentSessionKey(session)] ?? `${providerLabel(session.provider)} Resume`,
         cols: 96,
         rows: 28,
         resumeSessionId: session.id,
@@ -1197,13 +1201,13 @@ export function App() {
 
   async function renameEmbeddedSession(session: EmbeddedTerminalSession) {
     const renameWorkspace = workspace;
-    const nextTitle = await requestText({ title: "Rename pane", initialValue: session.title, confirmLabel: "Rename" });
-    if (!nextTitle || nextTitle === session.title) return;
+    const nextTitle = await requestText({ title: "Rename pane", initialValue: session.header?.title ?? session.title, confirmLabel: "Rename" });
+    if (!nextTitle || (nextTitle === session.title && !session.header?.title)) return;
     const { renames, active } = renamesFor(renameWorkspace);
     const nextRenames = { ...renames, [embeddedSessionKey(session)]: nextTitle };
     if (active) setSessionRenames(nextRenames);
     writeRenamedSessions(renameWorkspace, nextRenames);
-    setEmbeddedSessions((current) => current.map((item) => item.id === session.id ? { ...item, title: nextTitle } : item));
+    setEmbeddedSessions((current) => current.map((item) => item.id === session.id ? { ...item, title: nextTitle, header: { ...item.header, title: undefined, renamed: true } } : item));
     await desktop.renameEmbeddedTerminal(session.id, nextTitle).catch(() => undefined);
   }
 

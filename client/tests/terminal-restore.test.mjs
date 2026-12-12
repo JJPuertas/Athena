@@ -674,3 +674,110 @@ async function createOpenCodeDb(dbPath, rows) {
 function legacyClaudeEncoding(workspace) {
   return path.resolve(workspace).replace(/:/g, "").replace(/[\\/]/g, "-");
 }
+
+import { isDefaultTitle, omitPaneHeader, taskTitle } from "../dist-electron/terminal-titles.js";
+import { mergeHeader, nativeHeader } from "../dist-electron/pane-header.js";
+
+test("the first task produces a compact, stable heading without launch instructions", () => {
+  assert.equal(taskTitle("Hola, ¿puedes arreglar el desplazamiento de Codex? Gracias."), "Arreglar el desplazamiento de Codex");
+  assert.equal(taskTitle("# Athena Task\nWorkspace: /work\nTask: Revisar el modo Orquestador\n\nContext"), "Revisar el modo Orquestador");
+  assert.equal(taskTitle("Please fix terminal scrolling. Then add tests."), "Fix terminal scrolling");
+  assert.equal(taskTitle("/help"), undefined);
+  assert.equal(taskTitle("# Athena Tools\nWorkspace: /work"), undefined);
+  assert.equal(taskTitle("https://example.test/secret?token=abc"), undefined);
+  assert.ok(taskTitle("Organizar bien el trabajo pendiente en este nuevo proyecto de pruebas").split(" ").length <= 7);
+  assert.equal(isDefaultTitle("claude", "Claude Resume"), true);
+  assert.equal(isDefaultTitle("codex", "Codex Builder"), true);
+  assert.equal(isDefaultTitle("codex", "My project"), false);
+});
+
+test("pane metadata keeps the first task, honors a racing rename and ignores stale completions", () => {
+  const title = mergeHeader(undefined, { title: "First request" });
+  assert.equal(mergeHeader(title, { title: "Second request" }), title);
+  const completed = mergeHeader(title, { completedAt: 12345 });
+  assert.equal(mergeHeader(completed, { completedAt: 12344 }), completed);
+  assert.equal(mergeHeader(completed, {}).completedAt, 12345);
+  const renamed = { renamed: true, completedAt: 12345 };
+  assert.equal(mergeHeader(renamed, { title: "Late automatic title" }), renamed);
+  assert.deepEqual(mergeHeader(renamed, {}, 12346), { ...renamed, completedAt: 12346, title: undefined });
+  assert.equal(mergeHeader(completed, { completedAt: 12347 }, 99999).completedAt, 12347);
+});
+
+test("pane captions stay out of agent tool results without changing unrelated headers", () => {
+  const pane = entry("a", "codex");
+  const payload = { terminals: [{ ...pane, working: true, orchestratorWorker: true, header: { title: "Short task", completedAt: 12345 } }], header: "keep me" };
+  assert.deepEqual(JSON.parse(JSON.stringify(payload, omitPaneHeader)), { terminals: [pane], header: "keep me" });
+});
+
+test("old and malformed captions stay restorable, and saved title and time round-trip", () => {
+  const pane = entry("a", "codex");
+  const header = { title: "Check project status", completedAt: Date.now() };
+  assert.deepEqual(restorableTerminalFromJson({ ...pane, header }), { ...pane, header });
+  assert.deepEqual(restorableTerminalFromJson({ ...pane, header: { title: {} } }), pane);
+  assert.deepEqual(restorableTerminalFromJson({ ...pane, header: { completedAt: "yesterday" } }), pane);
+  assert.deepEqual(restorableTerminalFromJson(pane), pane);
+});
+
+test("Claude and Grok load the first actual request, ignoring tool calls, partial writes and mtime", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "header-files-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const workspace = path.resolve(home, "work");
+  const dir = claudeProjectPathCandidates(path.join(home, ".claude", "projects"), workspace)[0];
+  const timestamp = "2026-01-03T11:04:30Z";
+  const claude = { kind: "claude", providerSessionId: "abc", workspace };
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, "abc.jsonl");
+  await fs.writeFile(file, [
+    { isMeta: true, message: { role: "user", content: "Ignore this" } },
+    { message: { role: "user", content: [{ type: "text", text: "Reparar el filtro de proyectos" }] } },
+    { message: { role: "assistant", stop_reason: "tool_use" }, timestamp },
+  ].map(row => JSON.stringify(row) + "\n").join(""));
+  assert.deepEqual(await nativeHeader(claude, home), { title: "Reparar el filtro de proyectos" });
+  await fs.appendFile(file, JSON.stringify({ timestamp, message: { role: "assistant", stop_reason: "end_turn" } }) + '\n{"message":');
+  assert.equal((await nativeHeader(claude, home)).completedAt, Date.parse(timestamp));
+  const grokDir = path.join(home, ".grok", "sessions", encodeURIComponent(workspace), "abc");
+  await fs.mkdir(grokDir, { recursive: true });
+  await fs.writeFile(path.join(grokDir, "chat_history.jsonl"), [
+    { type: "user", content: "Check project status" }, { type: "assistant", timestamp, content: "OK" },
+  ].map(row => JSON.stringify(row) + "\n").join(""));
+  assert.deepEqual(await nativeHeader({ ...claude, kind: "grok" }, home), { title: "Check project status", completedAt: Date.parse(timestamp) });
+  assert.deepEqual(await nativeHeader({ ...claude, providerSessionId: "../other" }, home), {});
+});
+
+test("Codex, Gemini and OpenCode consult only the matching local session", async (t) => {
+  const sqlite = await nodeSqlite();
+  if (!sqlite) return t.skip("fixture needs node:sqlite");
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "header-index-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  async function database(name, create, insert, args) {
+    const file = path.join(home, name);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const db = new sqlite.DatabaseSync(file);
+    try { db.exec(create); db.prepare(insert).run(...args); } finally { db.close(); }
+  }
+  const timestamp = "2026-03-04T14:07:00.000Z";
+  const pane = { workspace: home, providerSessionId: "abc" };
+  const file = path.join(home, ".codex", "sessions", "rollout-abc.jsonl");
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, [
+    { type: "event_msg", payload: { type: "user_message", message: "# Athena Tools\nWorkspace: /work" } },
+    { type: "event_msg", payload: { type: "user_message", message: "Please fix the scrolling behavior" } },
+    { type: "event_msg", payload: { type: "task_complete" }, timestamp },
+    { type: "event_msg", payload: { type: "task_started" }, timestamp: "2026-03-04T15:00:00Z" },
+    { type: "event_msg", payload: { type: "turn_aborted" }, timestamp: "2026-03-04T15:01:00Z" },
+  ].map(row => JSON.stringify(row) + "\n").join(""));
+  await database(".codex/state_5.sqlite", "create table threads (id, rollout_path, title, first_user_message)",
+    "insert into threads values ('abc', ?, null, ?)", [file, "# Athena Tools"]);
+  const interrupted = await nativeHeader({ ...pane, kind: "codex" }, home);
+  assert.equal(interrupted.title, "Fix the scrolling behavior");
+  assert.equal(interrupted.interruptedAt, Date.parse("2026-03-04T15:01:00Z"));
+  assert.equal(interrupted.completedAt, Date.parse(timestamp));
+  await database(".gemini/antigravity-cli/conversation_summaries.db",
+    "create table conversation_summaries (conversation_id, title, workspace_uris, last_modified_time, last_user_input_time)",
+    "insert into conversation_summaries values ('abc', ?, '[]', 100, 90)", ["Revisar el diseño"]);
+  assert.deepEqual(await nativeHeader({ ...pane, kind: "gemini" }, home), { title: "Revisar el diseño" });
+  await database(".local/share/opencode/opencode.db",
+    "create table session (id, title); insert into session values ('abc', 'Check agent logs'); create table message (session_id, time_created, data)",
+    "insert into message values ('abc', 10, ?)", [JSON.stringify({ role: "assistant", finish: "stop", time: { completed: Date.parse(timestamp) } })]);
+  assert.deepEqual(await nativeHeader({ ...pane, kind: "opencode" }, home), { title: "Check agent logs", completedAt: Date.parse(timestamp) });
+});
