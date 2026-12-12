@@ -1,3 +1,4 @@
+import type { OrchestratorAction, OrchestratorSnapshot } from "./orchestrator-view-types.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,6 +24,7 @@ import {
   expireQueuedAgentMessages,
   type AgentMessageHold,
   failQueuedAgentMessages,
+  flushAgentMessages,
   listAgentMessages,
   markTerminalOutputForMessages,
   queuedAgentMessagesForTerminal,
@@ -47,8 +49,8 @@ import {
 } from "./control-events.js";
 import { getBackendState } from "./backend.js";
 import { getControlState } from "./control-server.js";
-import { dictationSubmitError, planDictationSubmit, runDictationWrites } from "./dictation-submit.js";
-import { terminalInputWritesForKind } from "./input-sequencing.js";
+import { dictationSubmitError, planDictationSubmit } from "./dictation-submit.js";
+import { PaneInputGate } from "./agent-message-transport.js";
 import { isTerminalRestorePaused, readAthenaLaunchState } from "./launch-state.js";
 import {
   launchStaggerDelayMs,
@@ -61,6 +63,7 @@ import {
   geminiCliHome,
   geminiCompetitors,
   geminiConversationExists,
+  geminiConversationIdForPane,
   GeminiConversationWatcher,
   runGeminiDiscovery,
   type GeminiPane,
@@ -94,11 +97,13 @@ import {
   ORCHESTRATOR_MESSAGE_SOURCE,
   ORCHESTRATOR_UNSUPPORTED_MESSAGE,
   OrchestratorEngine,
+  UnconfirmedWorkerLaunch,
   supportsOrchestrator,
   type OrchestratorMessageState,
   type OrchestratorPane,
   type OrchestratorWorkerLaunch,
 } from "./orchestrator.js";
+import { closeWorkerProcess, type WorkerBinding } from "./orchestrator-workers.js";
 import { defaultTerminalTitle as defaultTitle } from "./terminal-titles.js";
 import { sanitizedTerminalEnv } from "./terminal-env.js";
 import { rawInputPreview } from "./terminal-input.js";
@@ -109,7 +114,7 @@ import {
   recordTerminalOutputActivity,
   terminalLastOutputAt,
 } from "./terminal-activity.js";
-import { TerminalAttentionTracker } from "./terminal-attention.js";
+import { isTerminalReportInput, TerminalAttentionTracker } from "./terminal-attention.js";
 import {
   TERMINAL_OUTPUT_CLEANUP_INTERVAL_MS,
   TERMINAL_OUTPUT_MAX_GRACE_MS,
@@ -218,6 +223,7 @@ export type EmbeddedTerminalRestoreResult = {
 };
 
 type ManagedTerminal = {
+  input: PaneInputGate;
   session: EmbeddedTerminalSession;
   restore: RestorableTerminal;
   // Gemini panes without a conversation yet: when Enter was sent to them (see noteGeminiSubmit).
@@ -296,15 +302,38 @@ const terminalAttention = new TerminalAttentionTracker((event) => {
 });
 // Orchestrator mode: panes whose agent hands tasks to worker panes through a mailbox in their workspace.
 const orchestrators = new OrchestratorEngine({
+  onSnapshot: view => emit("embedded-terminal:orchestrator", view),
   listPanes: () => Array.from(terminals.values()).filter((entry) => entry.session.status === "running")
     .map((entry) => orchestratorPane(entry.session, entry.restore)),
   agentInstalled: async (kind) => (await agentCliStatus(kind)).installed,
-  listAgentModels: (kind) => listAgentModels(kind),
+  listAgentModels: (kind) => listAgentModels(kind, 4000),
+  canReplaceWorker: kind => {
+    // Keep the old pane when memory admission would already fail. The
+    // actual spawn still needs its own reservation after the process exits.
+    const preview = reserveLaunchAdmission({ source: "internal", kind, count: 1 });
+    settleLaunchAdmission(preview, 0);
+    return preview.granted;
+  },
   spawnWorker: spawnOrchestratorWorker,
   closeWorker: closeOrchestratorWorker,
-  sendMessage: async (paneId, text) => {
-    const { message } = await sendAgentMessage({ to: paneId, text, source: ORCHESTRATOR_MESSAGE_SOURCE, waitWhileTargetRuns: true });
-    if (message.status === "failed") throw new Error(message.error ?? "The message could not be delivered.");
+  pendingRestores: () => readRestoreEntries()
+    .filter(entry => entry.launchSettings?.repliesPath && !terminals.has(entry.id))
+    .map(entry => orchestratorPane(entry, entry)),
+  bindWorker: (id, binding) => {
+    const entry = terminals.get(id);
+    const settings = entry?.restore.launchSettings;
+    if (!entry || !settings?.repliesPath || settings.binding) return;
+    entry.restore = { ...entry.restore, launchSettings: { ...settings, binding } };
+    upsertRestoreEntry(entry.restore);
+  },
+  cancelMessage: (id, target) => {
+    const message = queuedAgentMessagesForTerminal(target).find(m => m.id === id && m.source === ORCHESTRATOR_MESSAGE_SOURCE);
+    return !!message && !!updateAgentMessageStatus(message.id, "failed", "Cancelled by the orchestrator before delivery.");
+  },
+  sendMessage: async (paneId, text, key) => {
+    const { message } = await sendAgentMessage({
+      to: paneId, text, threadId: key, source: ORCHESTRATOR_MESSAGE_SOURCE, waitWhileTargetRuns: true,
+    }, true);
     return message.id;
   },
   messageState: (messageId) => orchestratorMessageState(agentMessageStatus(messageId)),
@@ -529,9 +558,8 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
     const restored: EmbeddedTerminalSession[] = [];
     const entries = readRestoreEntries();
     const plan = selectEmbeddedTerminalRestoreEntries(entries, allowedWorkspaces, terminals.keys(), workspaceAvailable);
-    // A saved pane leaves the list only when it is about to launch (it is saved again under its new id). One whose
-    // folder is not there stays saved for when it is: a project on a drive that is not plugged in keeps its agents.
-    if (plan.restore.length > 0) writeRestoreEntries([...plan.retained, ...plan.live, ...plan.unavailable]);
+    // Keep every reservation visible until the successful spawn replaces its saved id.
+    // A coordinator can start polling while later entries are still being restored.
     const unrestored: UnrestoredTerminal[] = plan.unavailable.map((entry) => unrestoredTerminal(entry, "workspace-unavailable"));
     for (const entry of plan.live) {
       const liveSession = terminals.get(entry.id)?.session;
@@ -591,7 +619,8 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
               effort: entry.launchSettings.effort,
               ...(entry.launchSettings.repliesPath ? { repliesPath: entry.launchSettings.repliesPath } : {}),
             } : {}),
-          }, { orchestrator: entry.orchestrator });
+          }, { orchestrator: entry.orchestrator, previousId: entry.id, binding: entry.launchSettings?.binding,
+            restoredFrom: entry.launchSettings?.restoredFrom ?? entry.id });
           if (session.status === "running") {
             launched = 1;
             restored.push(session);
@@ -680,8 +709,17 @@ async function resolveRestoreResumeSessionId(entry: RestorableTerminal, planEntr
   } else if (entry.kind === "gemini") {
     // `agy --conversation` on a cleaned-up conversation would strand the pane.
     lookups.sessionExists = (sessionId) => geminiConversationExists(geminiCliHome(), sessionId);
+    const workerAttempt = entry.launchSettings?.binding?.attempt;
+    if (workerAttempt) lookups.discoverWorkerSessionId = async exclude => (await geminiConversationIdForPane(
+      geminiCliHome(), { id: entry.id, workspace: entry.workspace, running: false, bound: false,
+        spawnedAtMs, launchPrompt: null, submitsMs: [], workerAttempt }, [], exclude,
+    )).sessionId;
   } else if (entry.kind === "codex") {
-    lookups.discoverSessionId = (exclude) => codexSessionIdForWorkspace(path.join(os.homedir(), ".codex", "sessions"), entry.workspace, spawnedAtMs, exclude);
+    const sessions = path.join(os.homedir(), ".codex", "sessions");
+    lookups.discoverSessionId = (exclude) => codexSessionIdForWorkspace(sessions, entry.workspace, spawnedAtMs, exclude);
+    const attempt = entry.launchSettings?.binding?.attempt;
+    if (attempt) lookups.discoverWorkerSessionId = (exclude) =>
+      codexSessionIdForWorkspace(sessions, entry.workspace, spawnedAtMs, exclude, attempt);
   }
   return restoreResumeSessionId(entry, planEntries, attachedProviderSessionIds(entry.id), lookups);
 }
@@ -888,7 +926,7 @@ function extractWorkspaceFromCommand(command: string): string | null {
 export async function spawnEmbeddedTerminal(
   workspace: string,
   options: EmbeddedTerminalSpawnOptions = {},
-  restored: { orchestrator?: OrchestratorRestoreState } = {},
+  restored: { orchestrator?: OrchestratorRestoreState; previousId?: string; binding?: WorkerBinding; restoredFrom?: string } = {},
 ): Promise<EmbeddedTerminalSession> {
   const cwd = path.resolve(workspace);
   const stat = fs.existsSync(cwd) ? fs.statSync(cwd) : null;
@@ -942,7 +980,11 @@ export async function spawnEmbeddedTerminal(
     resumeSessionId: isAgentKind(kind) ? options.resumeSessionId ?? providerSessionId : null,
     createdAt: new Date().toISOString(),
     ...(restored.orchestrator && supportsOrchestrator(kind) ? { orchestrator: { ...restored.orchestrator } } : {}),
-    ...(effort ? { launchSettings: { model: options.model ?? null, effort, ...(repliesPath ? { repliesPath } : {}) } } : {}),
+    ...(effort ? { launchSettings: {
+      model: options.model ?? null, effort, ...(repliesPath ? { repliesPath } : {}),
+      ...(repliesPath && restored.binding ? { binding: restored.binding } : {}),
+      ...(repliesPath && restored.restoredFrom ? { restoredFrom: restored.restoredFrom } : {}),
+    } } : {}),
   };
 
   const session: EmbeddedTerminalSession = {
@@ -996,10 +1038,10 @@ export async function spawnEmbeddedTerminal(
 
     session.pid = pid;
     // A Gemini pane recognizes its conversation by this text (gemini-sessions.ts), kept now rather than re-read later.
-    terminals.set(id, { session, restore: restoreEntry, ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}) });
+    terminals.set(id, { session, input: new PaneInputGate(), restore: restoreEntry, ...(kind === "gemini" && contextPrompt ? { geminiLaunchPrompt: contextPrompt.text } : {}) });
     // A launch task starts the first turn without any input, so report when it finishes.
     terminalAttention.register(id, { agent: isAgentKind(kind), armed: Boolean(session.initialTask) });
-    if (!setup) upsertRestoreEntry(restoreEntry);
+    if (!setup) upsertRestoreEntry(restoreEntry, restored.previousId);
     recordSpawnSucceeded({
       terminalId: session.id,
       title: session.title,
@@ -1035,6 +1077,9 @@ function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 
 export async function writeEmbeddedTerminal(id: string, data: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminal(id);
+  if (data && !isTerminalReportInput(data)) {
+    entry.input.externalInput(true);
+  }
   notePaneInput(entry, id, data);
   await ptyHost.write(id, data);
   return { ...entry.session };
@@ -1061,16 +1106,8 @@ export async function submitDictation(id: string, text: string): Promise<void> {
     platform: process.platform,
   });
   if (!plan.ok) throw new Error(dictationSubmitError(plan.reason, title));
-  const outcome = await runDictationWrites(plan.writes, {
-    asking: () => terminalAttention.holdsDictation(id),
-    write: async (data) => {
-      // A pane that exited or was replaced during the delay gets nothing, and leaves no state behind.
-      if (terminals.get(id) !== entry || entry.session.status !== "running") throw new Error("gone");
-      notePaneInput(entry, id, data);
-      await ptyHost.write(id, data);
-    },
-    delay,
-  });
+  const outcome = await entry.input.dictate(plan.writes, paneTransport(entry));
+  if (outcome === "busy") throw new Error("Check the pane for pending input before dictating again.");
   if (outcome !== "sent") throw new Error(dictationSubmitError(outcome, title));
 }
 
@@ -1095,6 +1132,20 @@ export function renameEmbeddedTerminal(id: string, title: string): EmbeddedTermi
   upsertRestoreEntry(entry.restore);
   emit("embedded-terminal:session", entry.session);
   return { ...entry.session };
+}
+
+export function orchestratorSnapshot(id: string): OrchestratorSnapshot | null {
+  return terminals.get(id)?.session.orchestrator ? orchestrators.snapshot(id) : null;
+}
+
+export async function orchestratorAction(command: OrchestratorAction): Promise<OrchestratorSnapshot> {
+  if (!terminals.get(command?.paneId)?.session.orchestrator) throw new Error("Coordinator unavailable.");
+  try {
+    return await orchestrators.action(command);
+  } catch {
+    // OS and provider errors may include local paths or launch details.
+    throw new Error("Could not apply this action. Check the latest mailbox state.");
+  }
 }
 
 /**
@@ -1149,15 +1200,18 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
       kind: launch.kind,
       title: launch.title,
       task: launch.task,
-      contextMode: "task",
+      contextMode: launch.task ? "task" : "none",
       ...(launch.resumeSessionId ? { resumeSessionId: launch.resumeSessionId } : {}),
       ...(launch.model ? { model: launch.model } : {}),
       effort: launch.effort,
       repliesPath: launch.repliesPath,
       sessionLabel: launch.sessionLabel,
       controlSource: "orchestrator",
-    });
-    if (session.status !== "running") throw new Error(session.error ?? `Failed to launch ${session.title}.`);
+    }, { binding: launch.binding });
+    if (session.status !== "running") {
+      if (session.pid != null) throw new UnconfirmedWorkerLaunch("The worker started but its pane was not confirmed.");
+      throw new Error(session.error ?? `Failed to launch ${session.title}.`);
+    }
     launched = 1;
     return orchestratorPane(session, terminals.get(session.id)?.restore);
   } finally {
@@ -1165,36 +1219,15 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
   }
 }
 
-// How long a restart waits for the closed worker's process to exit before reopening its conversation anyway.
-const ORCHESTRATOR_WORKER_EXIT_TIMEOUT_MS = 10_000;
-
-// Closes a worker pane for a restart, a replacement or a stop, and resolves once its process has exited, so a
-// reopened conversation never runs beside the old process.
+// Only the PTY exit event retires a worker and removes its restore entry.
 async function closeOrchestratorWorker(id: string): Promise<void> {
-  if (!terminals.has(id)) return;
-  const exited = new Promise<void>((resolve) => {
-    const onExit = (event: { id: string }) => {
-      if (event.id === id) finish();
-    };
-    const timer = setTimeout(() => {
-      console.warn(`[Athena] Worker ${id} did not confirm its exit; continuing.`);
-      finish();
-    }, ORCHESTRATOR_WORKER_EXIT_TIMEOUT_MS);
-    timer.unref?.();
-    function finish(): void {
-      clearTimeout(timer);
-      ptyHost.removeListener("exit", onExit);
-      resolve();
-    }
-    ptyHost.on("exit", onExit);
-  });
-  await killEmbeddedTerminal(id);
-  await exited;
+  if (!terminals.get(id)?.restore.launchSettings?.repliesPath) throw new Error("Worker is no longer available.");
+  await closeWorkerProcess(ptyHost, id);
 }
 
 // A worker's pane keeps, with its launch settings, the replies folder of the mailbox it was opened for: that names
 // its orchestrator, also after a restore.
-function orchestratorPane(session: EmbeddedTerminalSession, restore?: RestorableTerminal): OrchestratorPane {
+function orchestratorPane(session: EmbeddedTerminalSession | RestorableTerminal, restore?: RestorableTerminal): OrchestratorPane {
   return {
     id: session.id,
     kind: session.kind,
@@ -1203,6 +1236,9 @@ function orchestratorPane(session: EmbeddedTerminalSession, restore?: Restorable
     createdAt: session.createdAt,
     providerSessionId: session.providerSessionId,
     workerOf: orchestratorIdOfRepliesPath(restore?.launchSettings?.repliesPath),
+    binding: restore?.launchSettings?.binding,
+    restoredFrom: restore?.launchSettings?.restoredFrom,
+    question: terminalAttention.awaitsUser(session.id) ?? (terminalAttention.holdsAutomaticInput(session.id) ? "question" : null),
     lastOutputAt: terminalLastOutputAt(session.id),
   };
 }
@@ -1210,7 +1246,8 @@ function orchestratorPane(session: EmbeddedTerminalSession, restore?: Restorable
 function orchestratorMessageState(status: AgentMessageStatus | null): OrchestratorMessageState {
   if (status === null) return "unknown";
   if (status === "queued") return "pending";
-  if (status === "failed") return "failed";
+  if (status === "injecting") return "writing";
+  if (status === "failed" || status === "uncertain") return status;
   return "delivered";
 }
 
@@ -1218,7 +1255,7 @@ export async function submitEmbeddedTerminalInput(target: string, text: string):
   const entry = requireTerminalTarget(target);
   if (!text.trim()) throw new Error("Input text cannot be empty.");
   // Text submitted to an agent ends in an Enter, and on a prompt that Enter is an answer.
-  if (isAgentKind(entry.session.kind) && terminalAttention.awaitsUser(entry.session.id)) {
+  if (isAgentKind(entry.session.kind) && terminalAttention.holdsAutomaticInput(entry.session.id)) {
     throw new Error(`${entry.session.title} is asking the user a question in its pane; nothing was typed into it.`);
   }
   const message = createAgentMessage({
@@ -1232,35 +1269,47 @@ export async function submitEmbeddedTerminalInput(target: string, text: string):
     status: "injecting",
   });
   recordInputRequested({ terminalId: entry.session.id, source: "electron-control", preview: text });
-  const writes = terminalInputWritesForKind(entry.session.kind, text, process.platform);
-  try {
-    recordTerminalInputActivity(entry.session.id);
-    terminalAttention.noteInput(entry.session.id);
-    for (const write of writes) {
-      noteGeminiSubmit(entry, write.data);
-      await ptyHost.write(entry.session.id, write.data);
-      if (write.delayAfterMs) await delay(write.delayAfterMs);
-    }
-  } catch (error) {
-    recordInputFailed({ terminalId: entry.session.id, source: "electron-control", preview: text, error: String(error) });
-    updateAgentMessageStatus(message.id, "failed", String(error));
-    throw error;
+  const result = await guardedEnvelope(entry, text);
+  if (result !== "written") {
+    const error = result === "uncertain" ? "Input may have been pasted. Check the pane before retrying." : "Input held. Check the target pane.";
+    recordInputFailed({ terminalId: entry.session.id, source: "electron-control", preview: text, error });
+    updateAgentMessageStatus(message.id, result === "uncertain" ? result : "failed", error);
+    throw new Error(error);
   }
   recordInputWritten({ terminalId: entry.session.id, source: "electron-control", preview: text });
   updateAgentMessageStatus(message.id, "written");
   return { ...entry.session };
 }
 
-// A message is typed into a pane only when its agent is idle and is not asking the user anything (agentMessageHold).
-function messageHold(terminalId: string): AgentMessageHold | null {
-  return agentMessageHold({ active: isTerminalActive(terminalId), awaitsUser: terminalAttention.awaitsUser(terminalId) });
+function paneTransport(entry: ManagedTerminal) {
+  const { id } = entry.session;
+  return {
+    current: () => terminals.get(id) === entry && entry.session.status === "running",
+    asking: () => terminalAttention.holdsAutomaticInput(id),
+    write: async (data: string) => {
+      notePaneInput(entry, id, data);
+      await ptyHost.write(id, data);
+    },
+    delay,
+  };
 }
 
-export async function sendAgentMessage(request: SendAgentMessageRequest): Promise<SendAgentMessageResult> {
+function guardedEnvelope(entry: ManagedTerminal, text: string) {
+  return entry.input.send(entry.session.kind, text, process.platform, paneTransport(entry));
+}
+
+function messageHold(terminalId: string): AgentMessageHold | null {
+  const hold = terminals.get(terminalId)?.input.hold;
+  if (hold) return hold;
+  return agentMessageHold({ active: isTerminalActive(terminalId), awaitsUser: terminalAttention.holdsAutomaticInput(terminalId) ? "question" : null });
+}
+
+export async function sendAgentMessage(request: SendAgentMessageRequest, exactPane = false): Promise<SendAgentMessageResult> {
   const sessions = listEmbeddedTerminals();
   const fromSession = request.fromTerminalId ? findEmbeddedTerminal(request.fromTerminalId) : null;
   const workspace = request.workspace ?? fromSession?.workspace ?? null;
-  const target = requireTerminalTarget(request.to, workspace);
+  const target = exactPane ? requireTerminal(request.to) : requireTerminalTarget(request.to, workspace);
+  if (target.session.status !== "running") throw new Error("Target is no longer running.");
   const handles = agentHandleMap(sessions);
   const message = createAgentMessage({
     workspace: target.session.workspace,
@@ -1274,7 +1323,7 @@ export async function sendAgentMessage(request: SendAgentMessageRequest): Promis
     replyRequested: request.replyRequested,
     hopCount: request.hopCount,
     source: request.source ?? "athena",
-    status: messageHold(target.session.id) ? "queued" : "injecting",
+    status: exactPane || messageHold(target.session.id) || terminalsWithQueuedMessages.has(target.session.id) ? "queued" : "injecting",
     waitWhileTargetRuns: request.waitWhileTargetRuns,
   });
   if (message.status === "queued") {
@@ -1284,25 +1333,28 @@ export async function sendAgentMessage(request: SendAgentMessageRequest): Promis
   }
 
   const delivered = await deliverAgentMessage(target, message, "agent-message");
-  return { message: delivered, terminal: { ...target.session }, queued: false };
+  if (delivered.status === "queued") {
+    terminalsWithQueuedMessages.add(target.session.id);
+    scheduleQueueDrain(target.session.id);
+  }
+  return { message: delivered, terminal: { ...target.session }, queued: delivered.status === "queued" };
 }
 
 /** Inject a single message envelope into a terminal and record the outcome. */
 async function deliverAgentMessage(entry: ManagedTerminal, message: AgentMessage, source: string): Promise<AgentMessage> {
   const envelope = agentMessageEnvelope(message);
+  if (message.toTerminalId !== entry.session.id || !agentMessageStatus(message.id)) throw new Error("Message target changed.");
   const injecting = updateAgentMessageStatus(message.id, "injecting") ?? message;
+  // Never recover a possibly written envelope from an older "queued" snapshot.
+  if (message.source === ORCHESTRATOR_MESSAGE_SOURCE && !flushAgentMessages()) {
+    return updateAgentMessageStatus(message.id, "failed", "Could not save delivery intent.") ?? injecting;
+  }
   recordInputRequested({ terminalId: entry.session.id, source, preview: envelope });
-  try {
-    recordTerminalInputActivity(entry.session.id);
-    terminalAttention.noteInput(entry.session.id);
-    for (const write of terminalInputWritesForKind(entry.session.kind, envelope, process.platform)) {
-      noteGeminiSubmit(entry, write.data);
-      await ptyHost.write(entry.session.id, write.data);
-      if (write.delayAfterMs) await delay(write.delayAfterMs);
-    }
-  } catch (error) {
-    recordInputFailed({ terminalId: entry.session.id, source, preview: envelope, error: String(error) });
-    return updateAgentMessageStatus(message.id, "failed", String(error)) ?? injecting;
+  const result = await guardedEnvelope(entry, envelope);
+  if (result !== "written") {
+    const error = result === "uncertain" ? "Text may have reached the pane. Check it before retrying." : "Delivery held before input.";
+    if (result !== "queued") recordInputFailed({ terminalId: entry.session.id, source, preview: envelope, error });
+    return updateAgentMessageStatus(message.id, result, error) ?? injecting;
   }
   recordInputWritten({ terminalId: entry.session.id, source, preview: envelope });
   return updateAgentMessageStatus(message.id, "written") ?? injecting;
@@ -1395,6 +1447,7 @@ async function drainQueuedAgentMessages(terminalId: string): Promise<void> {
 export async function writeEmbeddedTerminalInputRaw(target: string, data: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminalTarget(target);
   if (!data) throw new Error("Input data cannot be empty.");
+  if (!isTerminalReportInput(data)) entry.input.externalInput(false);
   const preview = rawInputPreview(data);
   recordInputRequested({ terminalId: entry.session.id, source: "electron-control", preview });
   try {
@@ -1419,6 +1472,10 @@ export async function resizeEmbeddedTerminal(id: string, cols: number, rows: num
 
 export async function killEmbeddedTerminal(id: string): Promise<EmbeddedTerminalSession> {
   const entry = requireTerminal(id);
+  if (entry.restore.launchSettings?.repliesPath) {
+    await closeOrchestratorWorker(id);
+    return { ...entry.session };
+  }
   await ptyHost.kill(id);
   terminalFlow.forget(id);
   entry.session = { ...entry.session, status: "exited", exitCode: null };
@@ -1740,8 +1797,8 @@ function archiveRestoreEntries(entries: RestorableTerminal[], suffix = "bak", me
   }
 }
 
-function upsertRestoreEntry(entry: RestorableTerminal): void {
-  const entries = readRestoreEntries().filter((item) => item.id !== entry.id);
+function upsertRestoreEntry(entry: RestorableTerminal, previousId?: string): void {
+  const entries = readRestoreEntries().filter((item) => item.id !== entry.id && item.id !== previousId);
   writeRestoreEntries([entry, ...entries].slice(0, 40));
 }
 
@@ -2093,6 +2150,7 @@ function geminiPane(entry: ManagedTerminal): GeminiPane {
     bound: Boolean(entry.session.providerSessionId),
     spawnedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : 0,
     launchPrompt: entry.geminiLaunchPrompt ?? null,
+    workerAttempt: entry.restore.launchSettings?.binding?.attempt,
     submitsMs: entry.geminiSubmitsMs ?? [],
   };
 }
@@ -2174,7 +2232,8 @@ async function discoverCodexSessionId(terminalId: string, workspace: string, cre
   for (let attempt = 0; ; attempt += 1) {
     const entry = terminals.get(terminalId);
     if (!entry || entry.session.kind !== "codex" || entry.session.providerSessionId || entry.session.status !== "running") return;
-    const sessionId = await codexSessionIdForWorkspace(sessionsDir, workspace, spawnedAtMs, attachedProviderSessionIds(terminalId));
+    const sessionId = await codexSessionIdForWorkspace(sessionsDir, workspace, spawnedAtMs,
+      attachedProviderSessionIds(terminalId), entry.restore.launchSettings?.binding?.attempt);
     if (sessionId) {
       attachProviderSessionId(terminalId, sessionId);
       return;

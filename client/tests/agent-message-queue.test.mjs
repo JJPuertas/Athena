@@ -66,3 +66,14 @@ test("a message that waits while its target runs outlives two minutes", () => {
   assert.equal(agentMessageStatus(patient.id), "queued");
   assert.equal(agentMessageStatus("missing"), null);
 });
+
+test("interrupted injection is uncertain, only a queued envelope is known to have failed before writing", async () => {
+  const { expireInFlightAgentMessages, updateAgentMessageStatus } = await import("../dist-electron/agent-messages.js");
+  const waiting = queue("pane-c", "one");
+  const writing = queue("pane-c", "two");
+  updateAgentMessageStatus(writing.id, "injecting");
+  expireInFlightAgentMessages("Restart");
+  assert.equal(agentMessageStatus(waiting.id), "failed");
+  assert.equal(agentMessageStatus(writing.id), "uncertain");
+  assert.deepEqual((await import("../dist-electron/agent-messages.js")).queuedAgentMessagesForTerminal("pane-c"), []);
+});

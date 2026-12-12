@@ -444,6 +444,11 @@ export class TerminalAttentionTracker {
    * Leave the UI's timers and confirmation policy untouched. An action notification can take
    * the place of a pending prompt in the UI, but cannot count as an answer to it. */
   holdsDictation(id: string): boolean {
+    return this.holdsAutomaticInput(id);
+  }
+
+  /** Shared with automatic transport. Inspect the throttled tail without acknowledging a prompt. */
+  holdsAutomaticInput(id: string): boolean {
     const state = this.states.get(id);
     if (!state) return false;
     if (this.awaitsUser(id) || state.reported.has("action")) return true;

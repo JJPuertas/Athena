@@ -1,3 +1,4 @@
+import type { OrchestratorAction, OrchestratorSnapshot } from "./orchestrator-view-types.js";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { AgentCliKind, AgentCliStatus, PrivateAgentCopies } from "./agent-cli.js";
 import type { AgentSession } from "./agent-sessions.js";
@@ -146,6 +147,9 @@ export type WorkspaceApi = {
   submitDictation: (id: string, text: string) => Promise<void>;
   renameEmbeddedTerminal: (id: string, title: string) => Promise<EmbeddedTerminalSession>;
   setEmbeddedTerminalOrchestrator: (id: string, enabled: boolean) => Promise<EmbeddedTerminalSession>;
+  orchestratorSnapshot: (id: string) => Promise<OrchestratorSnapshot | null>;
+  orchestratorAction: (command: OrchestratorAction) => Promise<OrchestratorSnapshot>;
+  onOrchestratorSnapshot: (callback: (view: OrchestratorSnapshot) => void) => () => void;
   resizeEmbeddedTerminal: (id: string, cols: number, rows: number) => Promise<EmbeddedTerminalSession>;
   attachEmbeddedTerminalStream: (id: string) => Promise<EmbeddedTerminalStreamSnapshot>;
   ackEmbeddedTerminalData: (id: string, epoch: string, sequence: number) => void;
@@ -297,6 +301,7 @@ function acknowledgeEmbeddedTerminalData(id: string, epoch: string, sequence: nu
 }
 const onEmbeddedTerminalExit = createIpcSubscription<EmbeddedTerminalExitPayload>("embedded-terminal:exit");
 const onEmbeddedTerminalSession = createIpcSubscription<EmbeddedTerminalSession>("embedded-terminal:session");
+const onOrchestratorSnapshot = createIpcSubscription<OrchestratorSnapshot>("embedded-terminal:orchestrator");
 const onEmbeddedTerminalAttention = createIpcSubscription<TerminalAttentionEvent>("embedded-terminal:attention");
 const onAttentionActivate = createIpcSubscription<AttentionActivatePayload>("attention:activate");
 const onWorkspaceOpen = createIpcSubscription<{ workspace: WorkspacePath; select: boolean }>("workspace:open");
@@ -352,6 +357,9 @@ const api: WorkspaceApi = {
   flashWindowForAttention: () => ipcRenderer.invoke("attention:flash"),
   onAttentionActivate,
   onEmbeddedTerminalDataFor,
+  orchestratorSnapshot: id => ipcRenderer.invoke("embeddedTerminal:orchestratorSnapshot", id),
+  orchestratorAction: command => ipcRenderer.invoke("embeddedTerminal:orchestratorAction", command),
+  onOrchestratorSnapshot,
   onEmbeddedTerminalAttention,
   onEmbeddedTerminalExit,
   onEmbeddedTerminalSession,

@@ -36,6 +36,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeComparablePath } from "./platform.js";
+import { matchesLaunchAttempt } from "./orchestrator-workers.js";
 import { querySqlite, querySqliteBatch } from "./sqlite.js";
 import {
   effectiveCreationMs,
@@ -327,6 +328,8 @@ export type GeminiPane = {
   spawnedAtMs: number;
   /** The prompt Athena launched agy with (a task or context), kept at launch: it starts the pane's first conversation. */
   launchPrompt: string | null;
+  /** A worker can be restored before its provider id has been saved. */
+  workerAttempt?: string;
   /** When Enter was sent to it (see noteGeminiSubmit in embedded-terminal.ts). */
   submitsMs: readonly number[];
 };
@@ -421,6 +424,15 @@ export function selectGeminiConversation(
   excludeSessionIds?: ReadonlySet<string>,
 ): GeminiSelection {
   const sinceMs = self.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
+  if (self.workerAttempt) {
+    // The full-text index can concatenate later messages. Require the
+    // conversation's actual first step, an exact attempt and the project.
+    const attempt = self.workerAttempt;
+    const matches = candidates.filter(c => c.createdMs >= sinceMs && c.inWorkspace === true &&
+      c.firstMessage?.within && matchesLaunchAttempt(c.firstMessage.text, attempt));
+    if (matches.length !== 1 || excludeSessionIds?.has(matches[0].id)) return { sessionId: null, unresolved: true };
+    return { sessionId: matches[0].id, unresolved: false };
+  }
   const own: GeminiCandidate[] = [];
   let unresolved = false;
   for (const candidate of candidates) {
@@ -453,7 +465,7 @@ export async function geminiConversationIdForPane(
 ): Promise<GeminiSelection> {
   const sinceMs = self.spawnedAtMs - SESSION_DISCOVERY_GRACE_MS;
   const files = await listGeminiConversationFiles(cliHome);
-  const fresh = files.filter((file) => file.createdMs >= sinceMs && !excludeSessionIds?.has(file.id));
+  const fresh = files.filter((file) => file.createdMs >= sinceMs && (self.workerAttempt || !excludeSessionIds?.has(file.id)));
   if (fresh.length === 0) return { sessionId: null, unresolved: false };
   const summaries = await readGeminiSummaries(cliHome, fresh.map((file) => file.id));
   const placedByIndex = (id: string): string[] => summaries.get(id)?.workspaces ?? [];
@@ -471,10 +483,15 @@ export async function geminiConversationIdForPane(
   // It comes from the conversation's first step, which exists from the start; agy's search index, which
   // gets the text much later, is the fallback.
   const firstMessages = new Map<string, GeminiFirstMessage>();
-  if ([self, ...competitors].some((pane) => pane.launchPrompt)) {
-    const ids = fresh.map((file) => file.id);
+  if (self.workerAttempt || [self, ...competitors].some((pane) => pane.launchPrompt)) {
+    const ids = fresh.filter(file => {
+      if (!self.workerAttempt) return true;
+      const indexed = placedByIndex(file.id);
+      const folders = indexed.length ? indexed : [fromHistory.get(file.id)];
+      return folders.some(dir => dir && normalizeComparablePath(dir) === normalizeComparablePath(self.workspace));
+    }).map((file) => file.id);
     for (const [id, text] of await readGeminiFirstSteps(cliHome, ids)) firstMessages.set(id, { text, within: true });
-    const unread = ids.filter((id) => !firstMessages.has(id));
+    const unread = self.workerAttempt ? [] : ids.filter((id) => !firstMessages.has(id));
     for (const [id, text] of await readGeminiFirstMessages(cliHome, unread)) firstMessages.set(id, { text, within: false });
   }
   const target = normalizeComparablePath(self.workspace);

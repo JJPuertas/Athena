@@ -82,6 +82,8 @@ import {
   resizeEmbeddedTerminal,
   restoreEmbeddedTerminals,
   setEmbeddedTerminalOrchestrator,
+  orchestratorSnapshot,
+  orchestratorAction,
   spawnEmbeddedTerminal,
   subscribeEmbeddedTerminalOutput,
   unsubscribeEmbeddedTerminalOutput,
@@ -513,6 +515,9 @@ export function registerIpcHandlers(appRoot: string): void {
     renameEmbeddedTerminal(id, title));
   handle("embeddedTerminal:setOrchestrator", (_event, id: string, enabled: boolean): Promise<EmbeddedTerminalSession> =>
     setEmbeddedTerminalOrchestrator(id, enabled));
+  handle("embeddedTerminal:orchestratorSnapshot", (_event, id: string) => orchestratorSnapshot(id));
+  handle("embeddedTerminal:orchestratorAction", (_event, command: Parameters<typeof orchestratorAction>[0]) =>
+    orchestratorAction(command));
   handle("embeddedTerminal:resize", (_event, id: string, cols: number, rows: number): Promise<EmbeddedTerminalSession> =>
     resizeEmbeddedTerminal(id, cols, rows),
   );

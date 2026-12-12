@@ -4,6 +4,9 @@ import type { EmbeddedTerminalKind, EmbeddedTerminalSession } from "./electron";
 // support it; the main process rejects the request for any other kind.
 const orchestratorKinds: ReadonlySet<string> = new Set<EmbeddedTerminalKind>(["claude", "codex", "gemini"]);
 
+export const orchestratorPermissions = "Workers use their own provider accounts. Gemini and Codex can use session trust for this project where supported. " +
+  "Claude can edit this mailbox’s replies folder without prompting. You answer any remaining permission requests in the worker pane.";
+
 export function supportsOrchestratorMode(kind: EmbeddedTerminalKind): boolean {
   return orchestratorKinds.has(kind);
 }

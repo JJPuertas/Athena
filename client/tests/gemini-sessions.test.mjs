@@ -706,3 +706,29 @@ test("gemini conversations exist while agy keeps their database", async (t) => {
   assert.equal(await geminiConversationExists(home, "deleted-conversation"), false);
   assert.equal(await geminiConversationExists(home, `..${path.sep}conversations${path.sep}78975f09-2398-4f17-b7de-af739a55c4c3`), false);
 });
+
+test("a restored Gemini worker with no saved id needs one matching first step in this project", needsSqlite, async t => {
+  const home = await cliHome(t);
+  const workspace = path.join(home, "demo");
+  const workerAttempt = "5345abaf5d284c3f4bb743b9";
+  const task = taskPrompt("Gemini", "Check time\nATHENA attempt " + workerAttempt + "\nCheck the dates");
+  const self = livePane(workspace, { workerAttempt });
+  const lookup = async (exclude = new Set()) => (await geminiConversationIdForPane(home, self, [], exclude)).sessionId;
+  const database = summariesDb(home);
+  addSummary(database, "other-folder", [path.join(home, "other")]);
+  addSummary(database, "index-only", [workspace]);
+  addSummary(database, "other-worker", [workspace]);
+  addSummary(database, "expected", [workspace]);
+  addSummary(database, "copy", [workspace]);
+  addFirstMessage(database, "index-only", "Other session\n" + task);
+  database.close();
+  await addConversationWithStep(home, "other-folder", stepPayload("other-folder", task));
+  await addConversation(home, "index-only");
+  await addConversationWithStep(home, "other-worker", stepPayload("other-worker", task.replace(workerAttempt, workerAttempt + "5")));
+  assert.equal(await lookup(), null);
+  await addConversationWithStep(home, "expected", stepPayload("expected", task));
+  assert.equal(await lookup(), "expected");
+  assert.equal(await lookup(new Set(["expected"])), null);
+  await addConversationWithStep(home, "copy", stepPayload("copy", task));
+  assert.equal(await lookup(), null);
+});

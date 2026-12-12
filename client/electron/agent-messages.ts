@@ -5,7 +5,7 @@ import { hostStatePath } from "./host-runtime.js";
 import type { EmbeddedTerminalKind } from "./embedded-terminal.js";
 export { agentHandle, agentHandleMap } from "./agent-routing.js";
 
-export type AgentMessageStatus = "queued" | "injecting" | "written" | "output_seen" | "failed";
+export type AgentMessageStatus = "queued" | "injecting" | "written" | "output_seen" | "failed" | "uncertain";
 
 export type AgentMessage = {
   id: string;
@@ -190,21 +190,20 @@ export function failQueuedAgentMessages(terminalId: string, error: string): void
 }
 
 /**
- * Fail any message left mid-delivery by a previous run. Queued/injecting
- * messages target terminals that no longer exist after a restart, so they can
- * never be delivered — surface them as failed instead of leaving them pending.
+ * A queued envelope never started. An interrupted write may have reached the PTY.
  */
 export function expireInFlightAgentMessages(error: string): void {
-  failAgentMessagesWhere((message) => message.status === "queued" || message.status === "injecting", error);
+  failAgentMessagesWhere(message => message.status === "queued", error);
+  failAgentMessagesWhere(message => message.status === "injecting", "Interrupted during input. Check the pane before retrying.", "uncertain");
 }
 
-function failAgentMessagesWhere(predicate: (message: AgentMessage) => boolean, error: string): void {
+function failAgentMessagesWhere(predicate: (message: AgentMessage) => boolean, error: string, status: AgentMessageStatus = "failed"): void {
   const messages = readAgentMessages();
   let changed = false;
   const next = messages.map((message) => {
     if (!predicate(message)) return message;
     changed = true;
-    return { ...message, status: "failed" as const, error, updatedAt: new Date().toISOString() };
+    return { ...message, status, error, updatedAt: new Date().toISOString() };
   });
   if (changed) writeAgentMessages(next);
 }
@@ -243,12 +242,12 @@ function writeAgentMessages(messages: AgentMessage[]): void {
  * Synchronously write any pending message-store changes. Call on app quit so
  * the debounced background write cannot be lost.
  */
-export function flushAgentMessages(): void {
+export function flushAgentMessages(): boolean {
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  if (!messageCache || cacheGeneration === persistedGeneration) return;
+  if (!messageCache || cacheGeneration === persistedGeneration) return true;
   const generation = cacheGeneration;
   const filePath = agentMessageStorePath();
   const temporary = temporaryStorePath(filePath, generation, "flush");
@@ -258,16 +257,17 @@ export function flushAgentMessages(): void {
   } catch (error) {
     removeQuietly(temporary);
     console.warn("Failed to flush agent messages:", error);
-    return;
+    return false;
   }
   const error = renameWithRetrySync(temporary, filePath);
   if (error) {
     // Keep the complete snapshot; the previous store is untouched.
     retainedTemporaryFiles.add(temporary);
     console.warn("Failed to flush agent messages:", error);
-    return;
+    return false;
   }
   markPersisted(generation, temporary);
+  return true;
 }
 
 function schedulePersist(delayMs = PERSIST_DEBOUNCE_MS): void {

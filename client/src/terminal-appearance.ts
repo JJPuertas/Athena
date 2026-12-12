@@ -94,8 +94,8 @@ export function setTerminalAppearance(next: TerminalAppearance): void {
   for (const listener of listeners) listener(current);
 }
 
-// A change asked for from a pane (Ctrl and the wheel). The App owns the setting and saves it, so it takes the
-// request; without an App (a test harness) the change is applied as it is.
+// The App saves the setting. Publish it synchronously so consecutive wheel
+// and keyboard events see the latest size before React's effect runs.
 let changeHandler: ((next: TerminalAppearance) => void) | null = null;
 
 export function handleTerminalAppearanceRequests(handler: (next: TerminalAppearance) => void): () => void {
@@ -106,8 +106,8 @@ export function handleTerminalAppearanceRequests(handler: (next: TerminalAppeara
 }
 
 export function requestTerminalAppearance(next: TerminalAppearance): void {
-  if (changeHandler) changeHandler(next);
-  else setTerminalAppearance(next);
+  setTerminalAppearance(next);
+  changeHandler?.(current);
 }
 
 export function subscribeTerminalAppearance(listener: (appearance: TerminalAppearance) => void): () => void {

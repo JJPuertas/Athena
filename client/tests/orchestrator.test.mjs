@@ -71,6 +71,7 @@ function fakeHost(workspace, overrides = {}, orchestratorKind = "claude") {
         providerSessionId: request.resumeSessionId ?? (host.sessionIds ? `session-${number}` : null),
         // As ATHENA does: a worker's pane remembers the mailbox whose replies folder it was launched with.
         workerOf: request.repliesPath.split("/")[2],
+        binding: request.binding,
       };
       host.spawned.push({ workspace: spawnWorkspace, ...request });
       host.panes.push(pane);
@@ -86,7 +87,7 @@ function fakeHost(workspace, overrides = {}, orchestratorKind = "claude") {
       host.messages.push({ id, paneId, text });
       return id;
     },
-    messageState: (id) => host.messageStates.get(id) ?? "unknown",
+    messageState: (id) => host.messageStates.get(id) ?? "delivered",
     now: () => host.clock,
     ...overrides,
   };
@@ -542,8 +543,8 @@ test("after a restart nothing is dispatched or announced twice, and a restored p
   const host = fakeHost(workspace);
   host.orchestrator.id = "orch-2";
   host.panes.push(
-    { id: "worker-21", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START).toISOString() },
-    { id: "worker-22", kind: "claude", title: "Claude · tests", workspace, createdAt: new Date(START).toISOString() },
+    { id: "worker-21", workerOf: MAILBOX_ID, restoredFrom: "worker-1", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START).toISOString() },
+    { id: "worker-22", workerOf: MAILBOX_ID, restoredFrom: "worker-2", kind: "claude", title: "Claude · tests", workspace, createdAt: new Date(START).toISOString() },
   );
   const second = await setup({ workspace, host, restored: true, keepMessages: true });
   assert.deepEqual(host.messages, [], "no activation message for a restored pane");
@@ -569,6 +570,7 @@ test("a notice or follow-up lost to a restart is sent again after the restore", 
   const first = await setup({ workspace });
   writeTask(first.paths, "01-codex-review.md");
   await scans(first.engine, first.host, 2);
+  first.host.messageState = () => "pending"; // Both messages below really do enter the queue before the restart.
   writeReply(first.paths, "01-codex-review.md");
   await scans(first.engine, first.host, 2);
   const lostNotice = messagesTo(first.host, "orch-1")[0];
@@ -580,7 +582,7 @@ test("a notice or follow-up lost to a restart is sent again after the restore", 
 
   const host = fakeHost(workspace);
   host.orchestrator.id = "orch-2";
-  host.panes.push({ id: "worker-31", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START - 60_000).toISOString() });
+  host.panes.push({ id: "worker-31", workerOf: MAILBOX_ID, restoredFrom: "worker-1", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START - 60_000).toISOString() });
   host.messageStates.set(lostNotice.id, "failed");
   host.messageStates.set(lostHandoff.id, "failed");
   const second = await setup({ workspace, host, restored: true, keepMessages: true });
@@ -608,8 +610,8 @@ test("after ATHENA restarts, a worker that had not answered is told once to go o
   const host = fakeHost(workspace);
   host.orchestrator.id = "orch-2";
   host.panes.push(
-    { id: "worker-41", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START).toISOString() },
-    { id: "worker-42", kind: "claude", title: "Claude · tests", workspace, createdAt: new Date(START).toISOString() },
+    { id: "worker-41", workerOf: MAILBOX_ID, restoredFrom: "worker-1", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START).toISOString() },
+    { id: "worker-42", workerOf: MAILBOX_ID, restoredFrom: "worker-2", kind: "claude", title: "Claude · tests", workspace, createdAt: new Date(START).toISOString() },
   );
   const second = await setup({ workspace, host, restored: true, keepMessages: true });
   await scans(second.engine, host, 2);
@@ -643,7 +645,7 @@ test("a task answered while ATHENA was closed needs no reminder, and turning the
   writeReply(first.paths, "01-codex-review.md");
 
   const host = fakeHost(workspace);
-  host.panes.push({ id: "worker-51", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START - 60_000).toISOString() });
+  host.panes.push({ id: "worker-51", workerOf: MAILBOX_ID, restoredFrom: "worker-1", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(START - 60_000).toISOString() });
   const second = await setup({ workspace, host, restored: true, keepMessages: true });
   await scans(second.engine, host, 3);
   assert.deepEqual(messagesTo(host, "worker-51"), []);
@@ -680,7 +682,7 @@ test("a second task for a worker waits until it has answered the task it was ope
   assert.equal(host.spawned.length, 1);
 });
 
-test("a second task is also handed over once the worker's first turn ended without a reply", async () => {
+test("a finished turn without evidence keeps the role occupied until its result arrives", async () => {
   const { engine, host, paths } = await setup();
   writeTask(paths, "01-codex-review.md");
   writeTask(paths, "02-codex-review.md", taskText("Then check the tests."));
@@ -690,6 +692,9 @@ test("a second task is also handed over once the worker's first turn ended witho
   engine.noteAttention({ id: worker.id, kind: "update", reason: "turn-complete", message: null });
   await scans(engine, host, 3);
   assert.equal(messagesTo(host, "orch-1").length, 1, "the orchestrator is told about the turn without a reply");
+  assert.equal(messagesTo(host, worker.id).length, 0);
+  writeReply(paths, "01-codex-review.md");
+  await scans(engine, host, 3);
   assert.equal(messagesTo(host, worker.id).length, 1);
 });
 
@@ -908,7 +913,9 @@ test("a changed model or effort restarts the worker on its own conversation, wit
 
   assert.deepEqual(host.closed, [first.id]);
   assert.equal(host.spawned.length, 2);
-  const { task, ...restart } = host.spawned[1];
+  const { task, binding, ...restart } = host.spawned[1];
+  assert.equal(binding.role, "codex-review");
+  assert.notEqual(binding.attempt, host.spawned[0].binding.attempt);
   assert.deepEqual({ ...restart, workspace: undefined }, {
     workspace: undefined, kind: "codex", title: "Codex · review", model: "gpt-x", effort: "xhigh",
     sessionLabel: "gpt-x · xhigh", resumeSessionId: first.providerSessionId,
@@ -979,7 +986,7 @@ test("a later task for a worker whose pane is gone opens a successor that reads 
   assert.deepEqual([...order].sort((a, b) => a - b), order, "earlier work first, then the task");
 });
 
-test("a changed setting without a known session id starts a fresh successor that reads its predecessor's files", async () => {
+test("a changed setting waits for a missing conversation id and resumes the same session when known", async () => {
   const { engine, host, paths } = await setup();
   host.sessionIds = false;
   writeTask(paths, "01-gemini-docs.md", taskText(PROMPT, { model: "gemini-4-carbon-low", effort: "low" }));
@@ -991,17 +998,16 @@ test("a changed setting without a known session id starts a fresh successor that
   writeTask(paths, "02-gemini-docs.md", taskText("Now the API section.", { model: "gemini-4-neon-high", effort: "high" }));
   await scans(engine, host, 2);
 
+  assert.deepEqual(host.closed, []);
+  assert.equal(host.spawned.length, 1, "the current session is reserved");
+  first.providerSessionId = "late-session";
+  await scans(engine, host, 2);
   assert.deepEqual(host.closed, [first.id]);
   const successor = host.spawned[1];
-  assert.equal(successor.resumeSessionId, null);
+  assert.equal(successor.resumeSessionId, "late-session");
   assert.equal(successor.sessionLabel, "gemini-4-neon-high · high");
-  const order = [
-    path.join(paths.tasksDir, "01-gemini-docs.md"),
-    path.join(paths.repliesDir, "01-gemini-docs.md"),
-    path.join(paths.tasksDir, "02-gemini-docs.md"),
-  ].map((file) => successor.task.indexOf(file));
-  assert.ok(order.every((index) => index >= 0), successor.task);
-  assert.deepEqual([...order].sort((a, b) => a - b), order, "earlier work first, then the task");
+  assert.ok(successor.task.includes(path.join(paths.tasksDir, "02-gemini-docs.md")));
+  assert.ok(successor.task.includes(path.join(paths.repliesDir, "02-gemini-docs.md")));
 });
 
 test("fresh: true replaces a running worker; the successor reads the earlier tasks and replies in order", async () => {
@@ -1183,7 +1189,7 @@ test("the time ATHENA was closed does not count as a still pane or a long task",
   const host = fakeHost(workspace);
   host.orchestrator.id = "orch-2";
   host.clock = START + 3 * ORCHESTRATOR_LONG_TASK_MS;
-  host.panes.push({ id: "worker-41", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(host.clock).toISOString() });
+  host.panes.push({ id: "worker-41", workerOf: MAILBOX_ID, restoredFrom: "worker-1", kind: "codex", title: "Codex · review", workspace, createdAt: new Date(host.clock).toISOString() });
   const second = await setup({ workspace, host, restored: true, keepMessages: true });
   await scans(second.engine, host, 2);
   assert.deepEqual(messagesTo(host, "orch-2"), []);
