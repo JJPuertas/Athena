@@ -210,7 +210,7 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
     // window.open() that the app blocks, so none of them ever opened.
     linkHandler: {
       allowNonHttpProtocols: true,
-      activate: (event, address) => followTerminalLink(event, address),
+      activate: (event, address) => followTerminalLink(terminal, event, address),
       hover: (_event, address) => pointAtLink(address),
       leave: () => pointAtLink(null),
     },
@@ -270,7 +270,7 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
             text: target,
             decorations: { pointerCursor: true, underline: true },
             activate: (event, path) => {
-              if (event.button === 0) void desktop.revealPath(path).catch(() => undefined);
+              if (event.button === 0 && !terminal.hasSelection()) void desktop.revealPath(path).catch(() => undefined);
             },
             hover: () => { host.title = `${target}\nClick to show it in its folder`; },
             leave: () => host.removeAttribute("title"),
@@ -295,7 +295,7 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
         range: { start: match.start, end: match.end },
         text: match.url,
         decorations: { pointerCursor: true, underline: true },
-        activate: (event, address) => followTerminalLink(event, address),
+        activate: (event, address) => followTerminalLink(terminal, event, address),
         hover: (_event, address) => pointAtLink(address),
         leave: () => pointAtLink(null),
       }));
@@ -631,35 +631,68 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
   };
   host.addEventListener("contextmenu", openContextMenu, true);
 
-  // A program that captures the mouse (Codex, OpenCode) is sent the drags too, and a terminal then selects only
-  // with Shift held, which nobody guesses: text in a Codex pane could not be selected at all. A drag selects
-  // here all the same. The program is told the button went up where it went down, so it sees a click, and the
-  // terminal takes the drag from there as if Shift were held. Clicks and the wheel stay the program's.
-  let pressedAt: { x: number; y: number; target: EventTarget } | null = null;
-  const watchPress = (event: MouseEvent) => {
-    pressedAt = null;
-    // isTrusted leaves out the two events made up below.
-    if (!event.isTrusted || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (terminal.modes.mouseTrackingMode === "none" || !event.target) return;
-    // With the mouse captured the terminal's own handling never drops a selection.
-    if (terminal.hasSelection()) terminal.clearSelection();
-    pressedAt = { x: event.clientX, y: event.clientY, target: event.target };
+  // In all-motion mode even a hover is reported to the PTY as user input, which makes xterm clear
+  // the selection. Let the user move to the context menu or the keyboard without losing the text.
+  const keepSelection = (event: MouseEvent) => {
+    if (!event.buttons && terminal.hasSelection() && terminal.modes.mouseTrackingMode === "any") {
+      event.stopPropagation();
+    }
   };
-  const watchDrag = (event: MouseEvent) => {
-    const from = pressedAt;
-    if (!from) return;
-    if (!(event.buttons & 1)) {
-      pressedAt = null;
+
+  // Reasserting the current mouse mode disables xterm's selection service again, clearing a drag
+  // in progress. Only swallow a redundant request, never a mode change or a combined sequence.
+  const mouseModeDisposable = terminal.parser.registerCsiHandler({ prefix: "?", final: "h" }, (params) => {
+    if (params.length !== 1 || !terminal.hasSelection()) return false;
+    const mode = terminal.modes.mouseTrackingMode;
+    return (params[0] === 1003 && mode === "any") || (params[0] === 1002 && mode === "drag");
+  });
+
+  // Codex and OpenCode capture the mouse. Give the program an ordinary click, then let xterm
+  // select from the original cell as if Shift were held. The original row can be redrawn mid-drag.
+  let pendingPress: AbortController | null = null;
+  const watchPress = (event: MouseEvent) => {
+    if (!event.isTrusted || terminal.modes.mouseTrackingMode === "none") return;
+    if (event.button === 2 && terminal.hasSelection()) {
+      event.stopPropagation(); // Reserve the right button for the Copy menu.
       return;
     }
-    if (Math.abs(event.clientX - from.x) < DRAG_SELECTS_AFTER_PX && Math.abs(event.clientY - from.y) < DRAG_SELECTS_AFTER_PX) return;
-    pressedAt = null;
-    const at = { bubbles: true, cancelable: true, view: window, clientX: from.x, clientY: from.y, button: 0 };
-    from.target.dispatchEvent(new MouseEvent("mouseup", { ...at, buttons: 0 }));
-    from.target.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1, detail: 1, shiftKey: true }));
+    if (event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    pendingPress?.abort();
+    if (terminal.hasSelection()) terminal.clearSelection();
+    const at = { bubbles: true, cancelable: true, view: window, clientX: event.clientX, clientY: event.clientY, button: 0 };
+    const select = (detail: number) => {
+      terminal.element?.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1, detail, shiftKey: true }));
+    };
+    if (event.detail === 2 || event.detail === 3) {
+      event.preventDefault();
+      event.stopPropagation();
+      select(event.detail);
+      return;
+    }
+
+    // The first move can already be outside the pane. Track only this press, even if it ends
+    // without a drag or the window loses focus.
+    const press = new AbortController();
+    pendingPress = press;
+    const options = { capture: true, signal: press.signal };
+    const cancel = () => {
+      press.abort();
+      pendingPress = null;
+    };
+    document.addEventListener("mouseup", cancel, options);
+    window.addEventListener("blur", cancel, { signal: press.signal });
+    document.addEventListener("mousemove", (move) => {
+      if (!(move.buttons & 1)) return cancel();
+      const distance = Math.max(Math.abs(move.clientX - at.clientX), Math.abs(move.clientY - at.clientY));
+      if (distance < DRAG_SELECTS_AFTER_PX) return;
+      cancel();
+      // Release xterm's document-level mouse reporter without activating a link at the press.
+      document.dispatchEvent(new MouseEvent("mouseup", { ...at, buttons: 0 }));
+      select(1);
+    }, options);
   };
   host.addEventListener("mousedown", watchPress, true);
-  host.addEventListener("mousemove", watchDrag, true);
+  host.addEventListener("mousemove", keepSelection, true);
 
   const removeData = desktop.onEmbeddedTerminalDataFor(sessionId, enqueuePayload, { ackMode: "manual" });
   void attachStream();
@@ -725,6 +758,7 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
 
   const detach = (from: HTMLDivElement) => {
     if (container !== from) return;
+    pendingPress?.abort();
     container = null;
     observer.disconnect();
     removeWindowReturn?.();
@@ -802,7 +836,8 @@ function createLiveTerminal(sessionId: string, workspace: string): LiveTerminal 
       bufferChangeDisposable.dispose();
       host.removeEventListener("contextmenu", openContextMenu, true);
       host.removeEventListener("mousedown", watchPress, true);
-      host.removeEventListener("mousemove", watchDrag, true);
+      host.removeEventListener("mousemove", keepSelection, true);
+      mouseModeDisposable.dispose();
       removeAppearance();
       themeObserver.disconnect();
       removeData();
@@ -850,8 +885,8 @@ function disposeQuietly(addon: { dispose: () => void }): void {
 }
 
 // xterm follows a link on any button's release. Only the main button opens it: the right one opens the menu.
-function followTerminalLink(event: MouseEvent, address: string): void {
-  if (event.button === 0) openTerminalLink(address);
+function followTerminalLink(terminal: Terminal, event: MouseEvent, address: string): void {
+  if (event.button === 0 && !terminal.hasSelection()) openTerminalLink(address);
 }
 
 // A web address opens in the browser; a file is shown in its folder; anything else is left alone.
