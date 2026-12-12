@@ -131,6 +131,15 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
   white-space: nowrap;
 }
 
+.titleVersion {
+  flex: none;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
 .titleCenter {
   min-width: 0;
   display: inline-flex;

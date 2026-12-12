@@ -10,7 +10,7 @@ import "@fontsource-variable/jetbrains-mono/wght.css";
 import "../../src/styles/tokens.css";
 import "../../src/styles/themes.css";
 import "../../src/styles.css";
-import athenaMarkUrl from "../../src/assets/athena-mark.png";
+import { AthenaTitleBrand } from "../../src/components/AthenaMark";
 
 // The workspace sidebar and the projects screen with sample data, wired the way App wires them.
 // Query: ?scenario=empty|three|fifteen &view=projects|command &theme=<id> &density=compact|comfortable
@@ -159,10 +159,7 @@ function Harness() {
     <div className="appFrame">
       <header className="appTitleBar">
         <div className="titleStart">
-          <div className="titleBrand">
-            <span className="titleMark" aria-hidden="true"><img src={athenaMarkUrl} alt="" /></span>
-            <strong>ATHENA</strong>
-          </div>
+          <AthenaTitleBrand />
         </div>
         <div className="titleCenter" />
         <div className="titleEnd" />

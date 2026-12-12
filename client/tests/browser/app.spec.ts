@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 
 // The real App wiring around the projects screen and the sidebar (tests/browser/app-harness.tsx).
 const catalog = (page: Page) => page.evaluate(() => JSON.parse(localStorage.getItem("context-workspace:projects") ?? "null"));
@@ -10,6 +11,26 @@ test.beforeEach(async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/tests/browser/app.html");
   await expect(sidebar(page)).toBeVisible();
+});
+
+test("the title bar shows the packaged version beside ATHENA even at minimum window width", async ({ page }) => {
+  const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  const brand = page.locator(".appTitleBar .titleBrand");
+  await expect(brand.locator("strong")).toHaveText("ATHENA");
+  await expect(brand.locator(".titleVersion")).toHaveText(`v${version}`);
+  for (const width of [1280, 960]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect(brand.locator(".titleVersion")).toBeVisible();
+    const fits = await brand.evaluate((element) => {
+      const name = element.querySelector("strong")!;
+      const label = element.querySelector<HTMLElement>(".titleVersion")!;
+      const nav = document.querySelector(".titleCenter")!.getBoundingClientRect();
+      const bounds = label.getBoundingClientRect();
+      return name.scrollWidth <= name.clientWidth && label.scrollWidth <= label.clientWidth
+        && name.getBoundingClientRect().right <= bounds.left && bounds.right <= nav.left;
+    });
+    expect(fits).toBe(true);
+  }
 });
 
 test("Athena opens on the projects screen, seeded from the workspaces that were open", async ({ page }) => {

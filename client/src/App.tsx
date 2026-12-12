@@ -39,10 +39,9 @@ import {
   type VoiceComponentsStatus,
   type WorkspacePath,
 } from "./electron";
-import { AthenaMark } from "./components/AthenaMark";
+import { AthenaMark, AthenaTitleBrand } from "./components/AthenaMark";
 import { retainLiveTerminals } from "./components/live-terminal";
 import { AgentInstallDialog } from "./components/AgentInstallDialog";
-import athenaMarkUrl from "./assets/athena-mark.png";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { ProjectsScreen } from "./components/ProjectsScreen";
 import { UsageMeters } from "./components/UsageMeters";
@@ -1770,10 +1769,7 @@ function AppTitleBar({
     <header className="appTitleBar">
       <div className="titleStart">
         {mac && controls}
-        <div className="titleBrand">
-          <span className="titleMark" aria-hidden="true"><img src={athenaMarkUrl} alt="" /></span>
-          <strong>ATHENA</strong>
-        </div>
+        <AthenaTitleBrand />
       </div>
       <div className="titleCenter">
         <nav className="titleNav" aria-label="Rooms">
