@@ -400,3 +400,73 @@ test.describe("Orchestrator board", () => {
     expect(control.commands.map(c => c.kind)).toEqual(["stop"]);
   });
 });
+
+test("a mixed mailbox keeps the live task selected and v1 replies available on demand", async ({ page, lab }, info) => {
+  const x = await lab(await open(page, ["Gemini", "Codex", "Claude"]));
+  await x.start(work());
+  await x.answer("Unconfirmed legacy reply.");
+  const old = x.state();
+  const row = old.tasks[first];
+  for (const key of ["attempt", "publication", "taskDigest", "resultDigest", "receivedAt"]) delete row[key];
+  for (let i = 2; i <= 14; i++) {
+    const file = String(i).padStart(2, "0") + "-codex-review.md";
+    // Historical follow-ups have no delivery acknowledgement after a real
+    // restart. Their uncertain notices must not displace live assignments.
+    old.tasks[file] = { ...row, handoffMessageId: "old-message-" + i };
+    x.task(file, work());
+    x.reply(file, "Unconfirmed legacy reply.");
+  }
+  x.engine.shutdown();
+  fs.writeFileSync(x.paths.statePath, JSON.stringify(old));
+  await x.restore();
+  await x.tick(3);
+  const current = "15-claude-check.md";
+  fs.writeFileSync(path.join(x.paths.dir, "brief.json"), JSON.stringify({
+    objective: "Check elapsed time across midnight", limits: "Calendar calculations only",
+    acceptance: "Confirm the overnight duration", integrator: "coordinator",
+  }));
+  await x.start(work("protocol: 2\nobjective: Measure the overnight interval\n"), current);
+  await x.answer(firstResult + "\n<!-- athena:complete " + current + " " + x.row(current).attempt + " -->", current);
+  const control = await connect(page, x);
+  await pane(page, "Gemini").getByRole("switch").click();
+  await toggle(page).click();
+  const history = board(page).getByText("Legacy v1 · 14 unverified", { exact: true });
+  await expect(board(page)).toContainText("0/1 verified");
+  await expect(button(page, "Select " + current)).toHaveAttribute("aria-pressed", "true");
+  await expect(history).toBeVisible();
+  await expect(button(page, "Select " + first)).toBeHidden();
+  fs.writeFileSync(path.join(x.paths.dir, "reviews", current + ".json"), JSON.stringify({
+    attempt: x.row(current).attempt, sha256: x.row(current).resultDigest,
+    verdict: "accept", decision: "Use both calendar dates", verification: "Reran the overnight check and measured 45 minutes",
+  }));
+  await x.tick(3);
+  await refresh(page, x);
+  await expect(board(page)).toContainText("1/1 verified");
+  await page.screenshot({ path: info.outputPath("legacy-v1.png"), animations: "disabled" });
+  await history.focus();
+  await page.keyboard.press("Enter");
+  await expect(button(page, "Select " + first)).toBeVisible();
+  await button(page, "Select 02-codex-review.md").click();
+  await expect(board(page).locator(".boardDetail")).toContainText("uncertain");
+  await button(page, "Select " + first).click();
+  await expect(board(page).locator(".boardDetail")).toContainText("Legacy v1 · provisional reply");
+  await expect(button(page, "Stop worker")).toBeDisabled();
+  await expect(button(page, "Open worker")).toBeDisabled();
+  expect(control.commands).toEqual([]);
+  await page.setViewportSize({ width: 375, height: 812 });
+  expect(await board(page).evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await button(page, "Select " + current).click();
+  await expect(board(page).locator(".boardDetail")).toContainText("Reran the overnight check");
+});
+
+test("a legacy-only mailbox opens its provisional replies without a disclosure click", async ({ page, lab }) => {
+  const x = await lab(await open(page, ["Gemini", "Codex"]));
+  await x.start(work());
+  await x.answer("Unconfirmed legacy reply.");
+  await connect(page, x);
+  await pane(page, "Gemini").getByRole("switch").click();
+  await toggle(page).click();
+  await expect(board(page).locator(".boardLegacy")).toHaveJSProperty("open", true);
+  await expect(button(page, "Select " + first)).toBeVisible();
+  await expect(board(page)).not.toContainText("0/0 verified");
+});

@@ -16,6 +16,8 @@ A useful request is “Reproduce the overnight duration bug, ask another model t
 
 The board updates from the main process. `status.md` uses the same data. The default limit is eight workers per mailbox, subject to memory admission. A stalled worker is reported after five minutes of silence. A long-running assignment is reported after an hour. Neither warning closes a pane.
 
+**Waiting for memory** keeps the assignment and its dependents queued. Once capacity returns, ATHENA checks the task and any later stop again before starting a worker. You can pause dispatch while waiting. If a launch might already have reached the terminal, inspect its pane before retrying.
+
 ## File protocol
 
 The coordinator receives the location of `.athena/orchestrator/<mailbox>/README.md` with instructions for the current project. Use a hidden temporary file in the same folder and rename it into place after writing. Keep admitted files immutable. Never store credentials or transcripts in summaries.
@@ -77,6 +79,36 @@ The coordinator receives the location of `.athena/orchestrator/<mailbox>/README.
 
    **Verified** records the coordinator's independent check of a specific result. ATHENA checks identity, completeness, decisions and consistency. It never executes a test command from a reply. Changes to the task, plan, evidence or a required source can invalidate verification. Read `outcome.md` for work, checks, risks and decisions needed from the user.
 
+### One Windows PowerShell call per file
+
+From the project root, use the three PowerShell blocks in the mailbox `README.md`. ATHENA supplies the absolute path of its own `scripts\Publish-Athena.ps1` in development or `resources\scripts\Publish-Athena.ps1` in an installation. Never run a namesake from the open project or search `PATH`. The following examples use Windows PowerShell 5.1. Set `$publish` and `$box` to the path and eight-character ID shown for this mailbox, then choose an unused task number.
+
+```powershell
+$publish = 'C:\Program Files\ATHENA\resources\scripts\Publish-Athena.ps1'
+$box = 'acf10102'
+& $publish -Mailbox $box -Kind brief -Text '{"objective":"Check elapsed time","limits":"Calendar only","acceptance":"Verify a 45 minute interval","integrator":"coordinator"}'
+```
+
+Publish `tasks/01-codex-review.md` in one call. Keep the closing `'@` at the start of its line. For arbitrary content, pass the complete string as `-Text $text`. Never evaluate text from a task or reply as PowerShell code.
+
+```powershell
+& $publish -Mailbox $box -Kind task -Task '01-codex-review.md' -Text @'
+protocol: 2
+model: default
+effort: medium
+---
+Read only. Check the interval from 23:30 to 00:15 the next day.
+'@
+```
+
+After independently checking the result, replace `<attempt>` and `<hash>` with the current values from `status.md`. Record the actual verdict and evidence in `reviews/01-codex-review.md.json`.
+
+```powershell
+& $publish -Mailbox $box -Kind review -Task '01-codex-review.md' -Text '{"attempt":"<attempt>","sha256":"<hash>","verdict":"accept","decision":"Use both dates","verification":"Independent run measured 45 minutes"}'
+```
+
+The helper writes UTF-8 without a BOM, flushes a unique `.publish-*.tmp` beside the destination and renames it atomically. Use `-Replace` only to correct an existing brief or review. Tasks can never be overwritten. For a stop, use a higher number for the same role and `-Text 'stop: true'`. On other systems or when the helper is missing, use the same temporary file, flush, close and atomic rename procedure. Never stream directly to the final name. A valid task prefix can already trigger dispatch. Only replies use a completion marker. If access is blocked, report the error to the user and keep the existing permissions and execution policy.
+
 ## Recovery and compatibility
 
 Each task and reply can contain up to 1 MiB (1,048,576 bytes). Each review and `brief.json` can contain up to 16 KiB. For a size warning, select the affected file on the board or find its row in `status.md`. Check the named file in `tasks/`, `replies/` or `reviews/`. Its contents are preserved. Other roles, pause and explicit stops remain available. A problem in the shared brief holds all new work.
@@ -90,6 +122,8 @@ On reopening, allow time for provider identities and unavailable drives to retur
 ATHENA rechecks the task, brief and required results before a reminder or retry. If they change, it holds the assignment and tries to withdraw any queued input. Restore the original files to continue, or inspect the worker and stop the old assignment before issuing a new one. Running work and text already written cannot be recalled.
 
 The reader accepts v1 tasks and preserves a migrated checkpoint as `state.json.v1`. Legacy replies remain provisional. They cannot verify a task or satisfy a result dependency. Late replies remain available for inspection. Use new protocol 2 assignments to obtain verifiable results.
+
+Open **Legacy v1** on the board to inspect earlier replies. In mixed mailboxes the board opens on the current work. The verification count excludes v1 assignments, including replies imported before this change, and cancelled or rolled-back attempts. Unreadable incoming assignments still count until ATHENA can classify them. Check file warnings before relying on the total.
 
 ATHENA keeps `state.json.bak` and preserves unreadable primary state as `state.rejected-<hash>.json`. Unknown formats, conflicting mailbox identities or missing trustworthy checkpoints pause recovery. Keep the whole mailbox, including replies, before manually repairing it with tracking off. Never copy a state file between mailboxes. When comparing an older client, use a separate test project to avoid replaying a newer mailbox.
 

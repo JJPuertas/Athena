@@ -897,3 +897,168 @@ test("a last-minute change to task input cannot ride an earlier provider check",
   assert.equal(x.launches.length, 0);
   assert.equal(x.row().state, "not-dispatched");
 });
+
+test("memory pressure keeps a first launch and its dependent queued across a restart", async t => {
+  const x = await laboratory(t);
+  const dependent = "02-claude-check.md";
+  x.host.canLaunchWorker = () => false;
+  x.task(first, v2());
+  x.task(dependent, v2("depends-on: " + first + "\n"));
+  await x.tick(8);
+  assert.match(taskView(x, first).label, /waiting for memory/i);
+  assert.equal(board(x).waiting, 2);
+  assert.equal(x.launches.length, 0);
+  assert.deepEqual(fs.readdirSync(x.paths.repliesDir), []);
+  await x.restore();
+  await x.tick(4);
+  assert.equal(board(x).waiting, 2);
+  assert.equal(x.row(), undefined);
+  x.host.canLaunchWorker = () => true;
+  await x.tick(4);
+  assert.equal(x.launches.length, 1);
+  assert.equal(taskView(x, dependent).state, "waiting");
+  publish(x);
+  await x.tick(5);
+  assert.equal(x.launches.length, 2);
+  assert.equal(x.row(dependent).state, "dispatched");
+});
+
+test("admission changes after preview: a known pre-launch deferral is retryable exactly once", async t => {
+  const { WorkerLaunchDeferred } = await import("../dist-electron/orchestrator.js");
+  const x = await laboratory(t);
+  const spawn = x.host.spawnWorker;
+  x.host.canLaunchWorker = () => true;
+  x.host.spawnWorker = async () => {
+    x.host.canLaunchWorker = () => false;
+    throw new WorkerLaunchDeferred("private admission diagnostics");
+  };
+  await x.start(v2());
+  await x.tick(4);
+  assert.equal(x.row(), undefined);
+  assert.equal(board(x).waiting, 1);
+  assert.doesNotMatch(statusText(x), /private admission/);
+  assert.deepEqual(fs.readdirSync(x.paths.repliesDir), []);
+  x.host.canLaunchWorker = () => true;
+  x.host.spawnWorker = spawn;
+  await x.tick(5);
+  assert.equal(x.launches.length, 1);
+  assert.equal(x.row().state, "dispatched");
+});
+
+test("a memory-looking message without a pre-launch signal cannot trigger a retry", async t => {
+  const x = await laboratory(t);
+  let attempts = 0;
+  x.host.spawnWorker = async () => {
+    attempts++;
+    throw new Error("Launch deferred: private provider text");
+  };
+  await x.start(v2());
+  await x.tick(5);
+  assert.equal(attempts, 1);
+  assert.equal(x.row().state, "not-dispatched");
+  assert.doesNotMatch(statusText(x), /private provider/);
+});
+
+test("a later stop wins over an assignment waiting for memory", async t => {
+  const x = await laboratory(t);
+  x.host.canLaunchWorker = () => false;
+  await x.start(v2());
+  await x.start("stop: true", second);
+  x.host.canLaunchWorker = () => true;
+  await x.tick(5);
+  assert.equal(x.launches.length, 0);
+  assert.equal(x.row(second).state, "stopped");
+  assert.equal(x.row().state, "superseded");
+});
+
+test("two deferred workers survive a paused restore and unlock synthesis only on complete evidence", async t => {
+  const { LaunchAdmissionService, HEAVY_LAUNCH_RESERVATION_BYTES } = await import("../dist-electron/launch-admission.js");
+  const { MEMORY_CRITICAL_BYTES } = await import("../dist-electron/memory-guard.js");
+  const availableBytes = MEMORY_CRITICAL_BYTES + 2 * HEAVY_LAUNCH_RESERVATION_BYTES;
+  const gate = new LaunchAdmissionService(() => ({ level: "ok", availableBytes }));
+  const reserve = (kind, count = 1) => gate.reserve({ source: "internal", kind, count });
+  const held = reserve("codex", 2);
+  assert.ok(held.granted);
+  const x = await laboratory(t);
+  const launch = x.host.spawnWorker;
+  x.host.canLaunchWorker = kind => {
+    const preview = reserve(kind);
+    gate.settle(preview, 0);
+    return preview.granted;
+  };
+  x.host.spawnWorker = async (workspace, request) => {
+    const admission = reserve(request.kind);
+    assert.ok(admission.granted);
+    try { return await launch(workspace, request); }
+    finally { gate.release(admission); }
+  };
+  const check = "02-claude-check.md", summary = "03-gemini-summary.md";
+  x.task(first, v2());
+  x.task(check, v2());
+  x.task(summary, v2("depends-on: " + first + ", " + check + "\n"));
+  await x.tick(8);
+  assert.equal(board(x).waiting, 3);
+  assert.equal(board(x).tasks.filter(task => /Waiting for memory/.test(task.label)).length, 2);
+  assert.match(statusText(x), /Waiting for memory/);
+  assert.deepEqual(fs.readdirSync(x.paths.repliesDir), []);
+  await x.engine.action({ ...board(x), kind: "pause" });
+  await x.restore();
+  gate.release(held);
+  await x.tick(6);
+  assert.equal(x.launches.length, 0);
+  await x.engine.action({ ...board(x), kind: "resume" });
+  await x.tick(8);
+  assert.deepEqual(x.launches.map(l => l.binding.role), ["codex-review", "claude-check"]);
+  publish(x);
+  x.reply(check, body);
+  await x.tick(6);
+  assert.equal(x.launches.length, 2);
+  publish(x, check);
+  await x.tick(6);
+  assert.deepEqual(x.launches.map(l => l.binding.role), ["codex-review", "claude-check", "gemini-summary"]);
+  assert.equal(board(x).verified, 0);
+});
+
+test("repeated admission races back off and a new stop still wins", async t => {
+  const { WorkerLaunchDeferred } = await import("../dist-electron/orchestrator.js");
+  const x = await laboratory(t);
+  let attempts = 0;
+  x.host.spawnWorker = async () => { attempts++; throw new WorkerLaunchDeferred("no capacity"); };
+  await x.start(v2());
+  await x.tick(20);
+  assert.ok(attempts > 1 && attempts < 6, String(attempts));
+  assert.equal(x.row(), undefined);
+  assert.equal(x.sent.length, 0);
+  assert.equal(board(x).waiting, 1);
+  await x.restore();
+  assert.equal(x.row(), undefined);
+  const count = attempts;
+  await x.start("stop: true", second);
+  await x.tick(10, 10_000);
+  assert.equal(attempts, count);
+  assert.equal(x.row().state, "superseded");
+});
+
+test("capacity lost at the close checkpoint keeps the pane, loss after closure requires recovery", async t => {
+  const { WorkerLaunchDeferred } = await import("../dist-electron/orchestrator.js");
+  const x = await laboratory(t);
+  await x.start(v2());
+  let checks = 0;
+  x.host.canLaunchWorker = () => ++checks % 2 === 1;
+  await x.start(fresh, second);
+  await x.tick(10);
+  assert.ok(checks >= 4 && checks <= 8);
+  assert.equal(board(x).events.filter(event => event.text === "Launch deferred for memory").length, 1);
+  assert.equal(x.row(second), undefined);
+  assert.deepEqual(x.closed, []);
+  assert.match(taskView(x, second).label, /memory/);
+  x.host.canLaunchWorker = () => true;
+  let calls = 0;
+  x.host.spawnWorker = async () => { calls++; throw new WorkerLaunchDeferred("pre-launch race"); };
+  await x.tick(8);
+  assert.deepEqual(x.closed, ["worker-1"]);
+  assert.equal(calls, 1);
+  assert.equal(x.row(second).state, "replacement-failed");
+  assert.equal(taskView(x, second).canRestore, true);
+  assert.equal(x.row().state, "dispatched");
+});

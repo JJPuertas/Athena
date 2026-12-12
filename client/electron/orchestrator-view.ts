@@ -77,6 +77,7 @@ export function projectSnapshot(
     });
   }
   const tasks: OrchestratorTaskView[] = [];
+  let total = 0;
   const interrupted = new Set(Object.values(state.tasks)
     .filter(row => row.previous && ["replacement-failed", "launch-pending", "rollback-pending"].includes(row.state))
     .map(row => row.previous!.attempt));
@@ -107,7 +108,18 @@ export function projectSnapshot(
     // Keep the receipt on disk for revalidation, but never present an older
     // digest or its evidence as the content of an unreadable publication.
     const receipt = fileIssue || box.recovery ? undefined : task;
-    const verified = !!(!box.recovery && !fileIssue && task?.verdict === "accept" && task.verifiedAt && task.state === "replied" && task.publication === "complete");
+    // v1 checkpoints predate the publication field. Infer that receipt only
+    // in the view so mailboxes already migrated to v2 are covered as well.
+    const legacy = receipt?.state === "replied" && receipt.protocol === undefined &&
+      (receipt.publication === undefined || receipt.publication === "legacy");
+    // Keep an unreadable new assignment visible in the denominator until
+    // its protocol can be determined. Do not let a bad file imply 100%.
+    const protocol = task?.protocol ?? input?.protocol;
+    const unreadable = (!task && !!fileIssue) ||
+      (task?.state === "not-dispatched" && task.publication === "engine" && !task.taskDigest);
+    if ((protocol === 2 || unreadable) &&
+        !["stopped", "obsolete-stop", "close-pending", "superseded", "rolled-back"].includes(task?.state ?? "")) total++;
+    const verified = !!(protocol === 2 && !box.recovery && !fileIssue && task?.verdict === "accept" && task.verifiedAt && task.state === "replied" && task.publication === "complete");
     const provider = defaultTerminalTitle(name.agent);
     const wait = box.waits.get(file);
     const canAbandon = !box.recovery && !!task?.replacementAbsent && mayAbandon(file);
@@ -117,6 +129,7 @@ export function projectSnapshot(
       : asking ? "waiting for user (" + asking + ")"
       : active && task.inputIssue && (!pending || delivery.stage === "failed") ? task.inputIssue
       : pending ? deliveryLabel(delivery.stage, paused)
+      : legacy ? "Legacy v1 · provisional reply"
       : task.reviewIssue ?? (task.verdict === "reject" ? "Rejected by coordinator"
       : verified ? "Verified" : taskStateLabel(task));
     tasks.push({
@@ -126,7 +139,7 @@ export function projectSnapshot(
       objective: publicSummary(task?.objective ?? input?.objective), model: publicSummary(model) || null,
       confirmedModel: publicSummary(confirmed) || null, effort: task?.effort ?? input?.effort ?? null,
       attempt, question: asking, delivery: fileIssue && delivery?.stage === "failed" ? null : delivery?.stage ?? null,
-      publication: receipt?.publication ?? null,
+      publication: legacy ? "legacy" : receipt?.publication ?? null,
       dependencies: [...(task?.dependencies ?? input?.dependencies ?? [])],
       lastSignal: latest(timestamp(task?.receivedAt), timestamp(task?.at), timestamp(task?.verifiedAt), active && same ? current.lastSignal : null),
       sha256: receipt?.resultDigest && /^[a-f0-9]{64}$/.test(receipt.resultDigest) ? receipt.resultDigest : null,
@@ -161,7 +174,7 @@ export function projectSnapshot(
     limits: box.plan.brief?.limits ?? "", acceptance: box.plan.brief?.acceptance ?? "",
     paused, recovery: box.recovery ?? null, limit, occupied,
     verified: tasks.filter(t => t.verified).length,
-    total: tasks.filter(t => !["stopped", "obsolete-stop", "close-pending"].includes(t.state)).length,
+    total,
     waiting: tasks.filter(t => t.state === "waiting").length,
     questions: workers.filter(w => w.question).length,
     lastSignal, tasks, workers, deliveries, events,
@@ -169,6 +182,14 @@ export function projectSnapshot(
 }
 
 export function statusDocument(view: OrchestratorSnapshot, paths: OrchestratorMailboxPaths, ignored: string[]): string {
+  const history = view.tasks.filter(t => t.publication === "legacy");
+  const current = view.tasks.filter(t => t.publication !== "legacy");
+  const table = (rows: OrchestratorTaskView[]) => [
+    "",
+    "| Task | Worker | State | Reply |",
+    "| --- | --- | --- | --- |",
+    ...rows.map(t => `| ${t.file} | ${t.worker} | ${t.label} | ${path.join(paths.repliesDir, t.file)} |`),
+  ];
   const lines = [
     "# Orchestrator status",
     view.recovery ?? (view.paused ? "Dispatch paused. Replies are still collected." : "Dispatch enabled."),
@@ -178,17 +199,16 @@ export function statusDocument(view: OrchestratorSnapshot, paths: OrchestratorMa
     ...view.deliveries.map(d => `- ${d.key === "activation" ? "Instructions" : d.key}: ${d.stage} (${d.attempts}/${SEND_LIMIT})`),
     `Workers: at most ${view.limit} running at once. ${view.occupied} occupied, ${view.waiting} waiting, ${view.questions} questions.`,
     `Verified: ${view.verified}/${view.total}`,
-    "",
-    "| Task | Worker | State | Reply |",
-    "| --- | --- | --- | --- |",
-    ...view.tasks.map(t => `| ${t.file} | ${t.worker} | ${t.label} | ${path.join(paths.repliesDir, t.file)} |`),
+    ...(history.length ? [`Legacy v1: ${history.length} (provisional, excluded from verification)`] : []),
+    ...(current.length ? table(current) : []),
   ];
   if (!view.tasks.length) lines.push("", "No tasks yet.");
   for (const worker of view.workers) {
     if (worker.question) lines.push("", worker.role + " · Waiting for user (" + worker.question + ")");
   }
-  for (const task of view.tasks) {
-    lines.push("", "## " + task.file);
+  for (const task of [...current, ...history]) {
+    if (task === history[0]) lines.push("", "## Legacy v1", ...table(history));
+    lines.push("", (task.publication === "legacy" ? "### " : "## ") + task.file);
     if (task.objective) lines.push(task.objective);
     if (task.model) lines.push(`Requested ${task.model} · ${task.effort}. Provider: ${task.confirmedModel ?? "unconfirmed"}.`);
     if (task.attempt) lines.push("Attempt: " + task.attempt);
@@ -210,6 +230,7 @@ export function statusDocument(view: OrchestratorSnapshot, paths: OrchestratorMa
 }
 
 export function outcomeDocument(view: OrchestratorSnapshot): string {
+  const history: string[] = [];
   const work: string[] = [], verified: string[] = [], risks: string[] = [], input: string[] = [];
   if (view.recovery) risks.push(view.recovery);
   if (view.paused) risks.push("Dispatch paused");
@@ -223,6 +244,10 @@ export function outcomeDocument(view: OrchestratorSnapshot): string {
   }
   for (const task of view.tasks) {
     const prefix = task.file + " · ";
+    if (task.publication === "legacy") {
+      history.push(prefix + task.label);
+      continue;
+    }
     if (task.conclusion) work.push(prefix + task.conclusion + " · " + task.files);
     if (task.verified) verified.push(prefix + [task.evidence, task.tests, task.decision, task.verification].filter(Boolean).join(" · "));
     else if (task.state !== "stopped") risks.push(prefix + [task.label, task.decision,
@@ -234,7 +259,8 @@ export function outcomeDocument(view: OrchestratorSnapshot): string {
     ["", "## " + heading, "", ...(lines.length ? lines.map(line => "- " + line) : ["None recorded."])];
   return ["# Orchestrator outcome", view.objective, view.limits, view.acceptance,
     ...section("Work", work), ...section("Verified by the coordinator", verified),
-    ...section("Risks and pending work", risks), ...section("Needs your input", input), ""].join("\n");
+    ...section("Risks and pending work", risks), ...section("Needs your input", input),
+    ...(history.length ? section("Legacy v1 · unverified", history) : []), ""].join("\n");
 }
 
 function taskStateLabel(task: TaskRecord): string {

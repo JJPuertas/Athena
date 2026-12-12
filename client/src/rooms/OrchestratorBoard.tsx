@@ -98,10 +98,12 @@ function Mailbox({ id, expanded, expand, children, ...props }: Props & {
   const toggle = useRef<HTMLButtonElement>(null);
   const pending = busy || !!view?.recovery;
   const [file, select] = useState("");
+  const current = view?.tasks.filter(t => t.publication !== "legacy") ?? [];
+  const history = view?.tasks.filter(t => t.publication === "legacy") ?? [];
   const selected = view?.tasks.find(t => t.file === file) ?? view?.tasks.find(t => t.question)
-    ?? view?.tasks.find(t => t.delivery === "uncertain" || t.canRestore || t.canAbandon)
+    ?? current.find(t => t.delivery === "uncertain" || t.canRestore || t.canAbandon)
     ?? view?.tasks.find(t => t.fileIssue)
-    ?? view?.tasks.find(t => t.state === "dispatched") ?? view?.tasks.find(t => t.state === "waiting") ?? view?.tasks[0];
+    ?? current.find(t => t.state === "dispatched") ?? current.find(t => t.state === "waiting") ?? current[0] ?? history[0];
   const worker = view?.workers.find(w => w.role === selected?.role && w.attempt === selected.attempt);
   const live = worker && props.panes.some(p => p.id === worker.paneId && p.status === "running");
   const needsReview = view?.deliveries.some(d => d.stage === "uncertain" || d.canRetry);
@@ -124,7 +126,9 @@ function Mailbox({ id, expanded, expand, children, ...props }: Props & {
         {children}
         {view && <>
           <div className="boardStats">
-            <span><b>{view.verified}/{view.total}</b> verified</span>
+            {view.total > 0 || !history.length
+              ? <span title="Protocol 2 verification excludes legacy replies"><b>{view.verified}/{view.total}</b> verified</span>
+              : <span>Legacy v1 · {history.length} unverified</span>}
             <span title={`${view.occupied} occupied or reserved`}><b>{view.workers.length}/{view.limit}</b> workers</span>
             {view.occupied > view.workers.length && <span>{view.occupied - view.workers.length} reserved</span>}
             <span><b>{view.waiting}</b> waiting</span>
@@ -186,7 +190,11 @@ function Mailbox({ id, expanded, expand, children, ...props }: Props & {
             <strong>No tasks yet</strong>Assignments will appear here as the coordinator publishes them.
           </div> : <div className="boardWork">
             <div className="boardTasks" role="group" aria-label="Mailbox tasks">
-              {view.tasks.map(task => <TaskItem key={task.file} task={task} selected={task.file === selected.file} select={select} />)}
+              {current.map(task => <TaskItem key={task.file} task={task} selected={task.file === selected.file} select={select} />)}
+              {history.length > 0 && <details className="boardLegacy" open={!view.total || selected.publication === "legacy"}>
+                <summary>Legacy v1 · {history.length} unverified</summary>
+                {history.map(task => <TaskItem key={task.file} task={task} selected={task.file === selected.file} select={select} />)}
+              </details>}
             </div>
             <TaskDetail key={selected.file} view={view} task={selected} worker={live ? worker : undefined} disabled={pending} run={run} />
           </div>}

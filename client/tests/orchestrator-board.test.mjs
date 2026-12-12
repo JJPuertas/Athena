@@ -181,3 +181,72 @@ test("a board stop does not silently cancel a task that appeared since confirmat
   assert.deepEqual(x.closed, ["worker-1"]);
   assert.equal(x.row(second).state, "superseded");
 });
+
+test("v1 receipts missing publication stay provisional in already migrated checkpoints", async t => {
+  const x = await laboratory(t);
+  await x.start(work());
+  await x.answer("Unconfirmed legacy reply.");
+  assert.equal(view(x).total, 0);
+  assert.match(view(x).tasks[0].label, /Legacy v1/);
+  const migrated = x.state();
+  delete migrated.tasks[first].publication;
+  delete migrated.tasks[first].attempt;
+  delete migrated.tasks[first].taskDigest;
+  delete migrated.tasks[first].resultDigest;
+  x.engine.shutdown();
+  fs.writeFileSync(x.paths.statePath, JSON.stringify(migrated));
+  await x.restore();
+  await x.tick(3);
+  assert.equal(x.row().publication, undefined, "view must not rewrite persisted records");
+  assert.equal(view(x).tasks[0].publication, "legacy");
+  assert.equal(view(x).tasks[0].verified, false);
+  await x.start(work("protocol: 2\n"), "02-claude-current.md");
+  assert.equal(view(x).total, 1);
+  assert.equal(view(x).verified, 0);
+  assert.match(status(x), /Verified: 0\/1\b/);
+  assert.match(status(x), /## Legacy v1/);
+  assert.ok(status(x).indexOf("02-claude-current.md") < status(x).indexOf(first));
+  assert.doesNotMatch(status(x), /Received · needs review/);
+  x.reply(first, "X".repeat(1_048_577));
+  await x.tick(3);
+  assert.match(view(x).tasks[0].fileIssue, /1 MiB/);
+  assert.equal(view(x).tasks[0].publication, null, "never fold an unreadable reply into history");
+});
+
+test("a stopped attempt stays in history without inflating the verification count", async t => {
+  const x = await laboratory(t);
+  await x.start(work("protocol: 2\n"));
+  assert.equal(view(x).total, 1);
+  await x.start("stop: true", second);
+  assert.equal(x.row().state, "superseded");
+  assert.equal(view(x).total, 0);
+  assert.equal(view(x).tasks.length, 2);
+  await x.start(work("protocol: 2\n"), third);
+  await x.tick(3);
+  assert.equal(view(x).total, 1);
+  assert.equal(x.row(third).state, "dispatched");
+});
+
+test("a rejected unreadable task does not silently disappear from the count", async t => {
+  const x = await laboratory(t);
+  await x.start("protocol: 2\nmodel: default\n---\nMissing effort.");
+  assert.equal(x.row().state, "not-dispatched");
+  assert.equal(view(x).total, 1);
+  assert.equal(view(x).verified, 0);
+  assert.equal(view(x).tasks[0].publication, "engine");
+});
+
+test("a rolled-back escalation does not add a second Protocol 2 result", async t => {
+  const x = await laboratory(t);
+  await x.start(work("protocol: 2\n"));
+  x.wait(20_000);
+  const spawn = x.host.spawnWorker;
+  x.host.spawnWorker = async () => { throw new Error("Model unavailable"); };
+  x.task(second, work("protocol: 2\nfresh: true\n"));
+  await x.tick(4);
+  assert.equal(x.row(second).state, "replacement-failed");
+  x.host.spawnWorker = spawn;
+  await x.engine.restoreAttempt(x.chief.id, second);
+  assert.equal(x.row(second).state, "rolled-back");
+  assert.equal(view(x).total, 1);
+});

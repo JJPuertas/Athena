@@ -98,6 +98,7 @@ import {
   ORCHESTRATOR_UNSUPPORTED_MESSAGE,
   OrchestratorEngine,
   UnconfirmedWorkerLaunch,
+  WorkerLaunchDeferred,
   supportsOrchestrator,
   type OrchestratorMessageState,
   type OrchestratorPane,
@@ -329,9 +330,8 @@ const orchestrators = new OrchestratorEngine({
     .map((entry) => orchestratorPane(entry.session, entry.restore)),
   agentInstalled: async (kind) => (await agentCliStatus(kind)).installed,
   listAgentModels: (kind) => listAgentModels(kind, 4000),
-  canReplaceWorker: kind => {
-    // Keep the old pane when memory admission would already fail. The
-    // actual spawn still needs its own reservation after the process exits.
+  canLaunchWorker: kind => {
+    // Preview only. The actual spawn still needs its own reservation.
     const preview = reserveLaunchAdmission({ source: "internal", kind, count: 1 });
     settleLaunchAdmission(preview, 0);
     return preview.granted;
@@ -1293,6 +1293,7 @@ async function resumeOrchestrator(id: string): Promise<void> {
 // shows `<model> · <effort>`, and survives the session id being discovered.
 async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWorkerLaunch): Promise<OrchestratorPane> {
   const admission = reserveLaunchAdmission({ source: "internal", kind: launch.kind, count: 1 });
+  if (admission.decision === "defer") throw new WorkerLaunchDeferred(admission.message);
   if (!admission.granted) throw new Error(admission.message);
   let launched = 0;
   try {

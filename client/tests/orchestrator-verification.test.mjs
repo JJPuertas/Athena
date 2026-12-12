@@ -208,7 +208,9 @@ test("the documented example actually launches and the handoff documents the cor
   for (const kind of ["codex", "claude", "gemini"]) {
     const x = await laboratory(t, { kind });
     const text = fs.readFileSync(x.paths.readmePath, "utf8");
-    const example = /```task\r?\n([\s\S]*?)\r?\n```/.exec(text);
+    // Windows wraps the same complete assignment in a literal PowerShell here-string.
+    const example = /```task\r?\n([\s\S]*?)\r?\n```/.exec(text)
+      ?? /```powershell\r?\n& [^\r\n]+ -Kind task -Task '[^']+' -Text @'\r?\n([\s\S]*?)\r?\n'@\r?\n```/.exec(text);
     assert.ok(example);
     await x.start(example[1]);
     assert.equal(x.launches.length, 1);
@@ -551,4 +553,23 @@ test("a malformed header can be corrected without repeating its private value in
   const reply = fs.readFileSync(path.join(x.paths.repliesDir, first), "utf8");
   assert.match(reply, /model/i);
   assert.doesNotMatch(JSON.stringify([x.state(), view(x), reply, x.sent]), /PRIVATE_VALUE|other-folder/);
+});
+
+test("an unclassified file prevents an all-verified count even after reopening", async t => {
+  const x = await laboratory(t);
+  writeBrief(x);
+  await x.start(v2());
+  publish(x);
+  await x.tick(3);
+  review(x);
+  await x.tick(3);
+  assert.equal(view(x).verified, 1);
+  x.task(second, "x".repeat(1_048_577));
+  for (const reopen of [false, true]) {
+    if (reopen) await x.restore();
+    await x.tick(4);
+    assert.equal(view(x).verified, 1);
+    assert.equal(view(x).total, 2);
+    assert.ok(view(x).tasks.find(task => task.file === second).fileIssue);
+  }
 });

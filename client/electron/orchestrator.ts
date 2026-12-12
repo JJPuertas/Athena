@@ -24,6 +24,7 @@ import type { OrchestratorAction, OrchestratorSnapshot } from "./orchestrator-vi
 import { prepareHandover, publishStop } from "./orchestrator-controls.js";
 import { advanceDelivery, bounded, DeadlineError, MailboxQueue, newDelivery, reconcileDelivery, SEND_LIMIT, type Delivery } from "./orchestrator-delivery.js";
 import * as fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import * as path from "node:path";
 import { AGENT_EFFORTS, type AgentEffort } from "./terminal-launch.js";
 import { defaultTerminalTitle } from "./terminal-titles.js";
@@ -155,6 +156,8 @@ export type OrchestratorMessageState = "pending" | "writing" | "delivered" | "fa
 
 /** A process may have received the assignment even if its pane was never registered. */
 export class UnconfirmedWorkerLaunch extends Error {}
+/** Only the admission gate may signal this, before any process was requested. */
+export class WorkerLaunchDeferred extends Error {}
 
 export type OrchestratorHost = {
   /** The panes that are running now. */
@@ -166,6 +169,8 @@ export type OrchestratorHost = {
   agentInstalled(kind: OrchestratorAgentKind): Promise<boolean>;
   /** The models an agent offers, one `id<TAB>label` per line, or null when it has no such list. */
   listAgentModels(kind: OrchestratorAgentKind): Promise<string[] | null>;
+  /** Recheck capacity before recording a launch or closing a running pane. */
+  canLaunchWorker?(kind: OrchestratorAgentKind): boolean;
   canReplaceWorker?(kind: OrchestratorAgentKind): boolean;
   /** Throw UnconfirmedWorkerLaunch if startup may already have reached the process. */
   spawnWorker(workspace: string, launch: OrchestratorWorkerLaunch): Promise<OrchestratorPane>;
@@ -209,6 +214,8 @@ type Mailbox = {
   models: Map<string, string[]>;
   candidates: Map<string, { content: TaskContent; hash: string }>;
   waits: Map<string, string>;
+  // Only for the race between the capacity preview and an actual reservation.
+  memoryRetry?: { until: number; delay: number };
   stableReplies: Map<string, { hash: string; passes: number }>;
   enabledAt: number;
   observed: Map<string, FileObservation>;
@@ -1230,17 +1237,21 @@ export class OrchestratorEngine {
     const role = workerKey(task.agent, task.name);
     const binding = newBinding(role);
     const resumeSessionId = withPredecessor ? null : replacing?.providerSessionId ?? null;
-    if (replacing) {
-      if ((!replacing.providerSessionId && this.justOpened(replacing)) || this.unsafeInput(mailbox, role) ||
-        reservedFor(this.reservations(mailbox), role, mailbox.state.workers[role])) {
-        mailbox.waits.set(task.file, "Waiting for the previous worker to finish starting or restoring");
-        return "waiting";
-      }
-      if (this.host.canReplaceWorker?.(task.agent) === false) {
-        mailbox.waits.set(task.file, "Waiting for memory before replacing the worker");
-        return "waiting";
-      }
-      if (!await this.closeWorker(mailbox, replacing, task, pass, false)) return "done";
+    if (replacing && ((!replacing.providerSessionId && this.justOpened(replacing)) || this.unsafeInput(mailbox, role) ||
+        reservedFor(this.reservations(mailbox), role, mailbox.state.workers[role]))) {
+      mailbox.waits.set(task.file, "Waiting for the previous worker to finish starting or restoring");
+      return "waiting";
+    }
+    // Do not write a launch intent or close a live pane while admission is
+    // deferred. A later poll rechecks the input, priority and the memory gate.
+    if ((mailbox.memoryRetry && this.host.now() < mailbox.memoryRetry.until) ||
+        this.host.canLaunchWorker?.(task.agent) === false ||
+        (replacing && this.host.canReplaceWorker?.(task.agent) === false)) {
+      mailbox.waits.set(task.file, replacing ? "Waiting for memory before replacing the worker" : "Waiting for memory to start the worker");
+      return "waiting";
+    }
+    if (replacing && !await this.closeWorker(mailbox, replacing, task, pass, false)) {
+      return mailbox.waits.has(task.file) ? "waiting" : "done";
     }
     const previous = replacing ? mailbox.state.tasks[task.file].previous : undefined;
     this.record(mailbox, task, "launch-pending", { ...settings, attempt: binding.attempt, previous, resumeRequested: !!resumeSessionId });
@@ -1269,6 +1280,7 @@ export class OrchestratorEngine {
         model: launchModel(settings), effort: settings.effort, sessionLabel: settingsLabel(settings), resumeSessionId,
         repliesPath: workspaceRelative(mailbox.workspace, mailbox.paths.repliesDir),
       }), 30_000);
+      mailbox.memoryRetry = undefined;
     } catch (error) {
       if (this.uncertainLaunch(mailbox, role, error)) {
         this.event(mailbox, "Launch unconfirmed. Reconcile the worker before retrying.", task.file);
@@ -1278,6 +1290,13 @@ export class OrchestratorEngine {
         row.reason = previous.sessionId ? "Replacement failed. Resume the previous attempt." :
           "Replacement failed before launch. No saved conversation. An explicit stop is required.";
         this.event(mailbox, row.reason, task.file);
+      } else if (error instanceof WorkerLaunchDeferred) {
+        // Another launch can reserve the memory between preview and spawn.
+        // Only roll back a first launch known not to have reached the PTY.
+        delete mailbox.state.tasks[task.file];
+        this.deferForMemory(mailbox, task.file, false);
+        await this.persist(mailbox);
+        return "waiting";
       } else {
         await this.refuse(mailbox, task, `ATHENA could not start the worker "${worker}": ${errorText(error)}. Write a new task file to try again.`);
       }
@@ -1321,6 +1340,17 @@ export class OrchestratorEngine {
     if (row.previous) await this.dropPriorWork(mailbox, parseTaskFileName(file)!, false);
     this.event(mailbox, "Worker launched", file);
     await this.persist(mailbox);
+  }
+
+  // Capacity vanished after a successful preview. Keep checking orders and stops,
+  // but bound repeated launch/close intents and avoid flooding the event log.
+  private deferForMemory(mailbox: Mailbox, file: string, replacing: boolean): void {
+    mailbox.dirty = true; // Persist the rollback even when the wait event is suppressed.
+    mailbox.waiting.add(file);
+    mailbox.waits.set(file, replacing ? "Waiting for memory before replacing the worker" : "Waiting for memory to start the worker");
+    if (!mailbox.memoryRetry) this.event(mailbox, "Launch deferred for memory", file);
+    const delay = Math.min(30_000, (mailbox.memoryRetry?.delay ?? ORCHESTRATOR_POLL_MS) * 2);
+    mailbox.memoryRetry = { until: this.host.now() + delay, delay };
   }
 
   private uncertainLaunch(box: Mailbox, role: string, error: unknown): boolean {
@@ -1418,12 +1448,15 @@ export class OrchestratorEngine {
       ? parseTaskContent(await readInput(mailbox, path.join(mailbox.paths.tasksDir, task.file)) ?? "").content?.kind === "stop"
       : await this.sameAssignment(mailbox, task.file);
     const live = this.findRunningWorker(mailbox, this.host.listPanes(), role);
-    if (!activeOrder || this.newerAssignment(mailbox, task) || mailbox.state.workers[role] !== lease ||
+    // Capacity can change while the close intent is being persisted.
+    const deferred = !stopping && this.host.canLaunchWorker?.(task.agent) === false;
+    if (deferred || !activeOrder || this.newerAssignment(mailbox, task) || mailbox.state.workers[role] !== lease ||
         this.unsafeInput(mailbox, role) || reservedFor(this.reservations(mailbox), role, lease) ||
         !this.current(mailbox) || this.exiting.has(pane.id) || live?.id !== pane.id || (!stopping && live.question)) {
       delete lease.closing;
       delete mailbox.state.tasks[task.file];
-      this.event(mailbox, "Close suspended before signalling the process", task.file);
+      if (deferred) this.deferForMemory(mailbox, task.file, true);
+      else this.event(mailbox, "Close suspended before signalling the process", task.file);
       await this.persist(mailbox);
       return false;
     }
@@ -2119,10 +2152,29 @@ type ReadmeInput = {
   longTaskMs: number;
 };
 
+// The module is in client/dist-electron or resources/app.asar/dist-electron.
+// Resolve against this module alone. Never search the open project or PATH.
+function windowsPublisher(paths: OrchestratorMailboxPaths): string | null {
+  if (process.platform !== "win32") return null;
+  const script = fileURLToPath(new URL("../../scripts/Publish-Athena.ps1", import.meta.url));
+  try {
+    if (!fs.lstatSync(path.dirname(script)).isDirectory() || !fs.lstatSync(script).isFile()) return null;
+  } catch { return null; }
+  return `& '${script.replaceAll("'", "''")}' -Mailbox '${path.basename(paths.dir)}'`;
+}
+
 function readmeDocument(input: ReadmeInput): string {
   const { paths, own, installed, missing } = input;
   // The other two agents first: calling them is the point; the orchestrator's own kind comes last.
   const [first, second] = ORCHESTRATOR_AGENT_KINDS.filter((kind) => kind !== own);
+  const publish = windowsPublisher(paths);
+  const task = `01-${first}-review.md`;
+  const example = (kind: "brief" | "task" | "review", text: string) => {
+    if (!publish) return kind === "task" ? ["```task", text, "```"] : ["    " + text];
+    const args = kind === "brief" ? "" : ` -Task '${task}'`;
+    const value = kind === "task" ? `@'\n${text}\n'@` : `'${text}'`;
+    return ["```powershell", `${publish} -Kind ${kind}${args} -Text ${value}`, "```"];
+  };
   const choices: Record<OrchestratorAgentKind, string> = {
     claude: "- claude: when offered by your account, an alias such as `fable`, `opus`, `sonnet`, or a full model name.",
     codex: "- codex: any model name Codex accepts; `default` is the model in the user's Codex configuration.",
@@ -2136,19 +2188,24 @@ function readmeDocument(input: ReadmeInput): string {
     "Keep each provider in its own account. Only the user may answer permission, trust or login prompts. Never bypass them.",
     "",
     "## Plan and dispatch",
-    `The mailbox is ${paths.dir}. Write brief.json first. Use short, non-sensitive strings, for example`,
-    '    {"objective":"Fix duration","limits":"Only the time module","acceptance":"Check midnight and same-day errors","integrator":"coordinator"}',
-    `Publish a new file under ${paths.tasksDir} as \`NN-<agent>-<name>.md\`, e.g. \`01-${first}-review.md\`.`,
+    `The mailbox is ${paths.dir}. Write brief.json first. Use short, non-sensitive strings.`,
+    ...(publish ? [
+      "Windows PowerShell 5.1 or later, from the project root. Use only this absolute ATHENA path, one call per file.",
+      "Pass arbitrary text as a string variable to -Text. Never evaluate it. Use -Replace only for an existing brief or review.",
+    ] : []),
+    ...example("brief", '{"objective":"Check elapsed time","limits":"Calendar only","acceptance":"Verify a 45 minute interval","integrator":"coordinator"}'),
+    `Publish a new file under ${paths.tasksDir} as \`NN-<agent>-<name>.md\`, e.g. \`${task}\`.`,
     "Use increasing numbers of at least two digits. Give each role a short name (lowercase letters, digits and hyphens, max 40).",
-    "Write once, using a hidden temporary file and a final rename. Keep the prompt self-contained. Never edit an admitted task.",
-    "```task",
-    "protocol: 2",
-    "model: default",
-    "effort: medium",
-    "objective: Reproduce the overnight interval",
-    "---",
-    "Read only. Compare next-day 23:30 to 00:15 with a same-day earlier finish. Show actual results and assumptions.",
-    "```",
+    "Without the Windows helper, write each file to a unique .publish-*.tmp in its destination folder, flush and close, then rename atomically.",
+    "Publish a complete, self-contained task once. Never overwrite it. A valid prefix can trigger dispatch. Only replies use a final marker.",
+    ...example("task", [
+      "protocol: 2",
+      "model: default",
+      "effort: medium",
+      "objective: Reproduce the overnight interval",
+      "---",
+      "Read only. Compare next-day 23:30 to 00:15 with a same-day earlier finish. Show actual results and assumptions.",
+    ].join("\n")),
     "Choose both model and effort (low|medium|high|xhigh|max). Use a cheap, fast model for routine checks and the strongest model available for difficult reasoning.",
     "Check availability in this account. A request is unconfirmed unless the provider reports it. Use default to keep its configuration.",
     ...[first, second, own].filter(kind => installed.includes(kind)).map(kind => choices[kind]),
@@ -2175,8 +2232,8 @@ function readmeDocument(input: ReadmeInput): string {
     "Workers publish Conclusion, Evidence, Files, Tests with outcomes, and Blockers. Protocol 2 needs the exact final marker supplied at dispatch.",
     "Legacy v1 replies are provisional. A late reply stays available for inspection. Neither unlocks dependencies or verification.",
     "An ATHENA notice, cancelled task, completed turn, delivery receipt or file alone proves nothing. Inspect evidence and run an independent check.",
-    "Write reviews/<full task filename>.json atomically using the exact attempt and result hash from status.md, for example",
-    '    {"attempt":"<attempt>","sha256":"<hash>","verdict":"accept","decision":"Use calendar dates","verification":"Independent run passed all four cases"}',
+    "For reviews/<full task filename>.json replace <attempt> and <hash> from status.md. Record your actual verdict, decision and independent check.",
+    ...example("review", '{"attempt":"<attempt>","sha256":"<hash>","verdict":"accept","decision":"Use both dates","verification":"Independent run measured 45 minutes"}'),
     "Use reject for an unsupported conclusion. If diagnoses conflict, record verdict conflict and request a test that distinguishes them.",
     "Resolve by recording accept or reject with discriminatingTest describing the observed difference. Give the next worker the decision and evidence.",
     "For an uncertain delivery inspect its pane before acting. Never duplicate a task. Retry only a confirmed pre-write failure in the board.",
