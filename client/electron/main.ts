@@ -355,8 +355,6 @@ if (singleInstanceLock) {
     // npm's documented default is used.
     void resolveNpmGlobalPrefix();
     await runDiskPreflight();
-    // The agents' athena-context-workspace skill is machine-wide and belongs to the official ATHENA this app lives
-    // next to, so nothing installs it from here (agent-skills.ts): it would replace that app's copy.
     installApplicationMenu();
     // Linux/macOS system shutdown; Windows uses the window's session-end.
     powerMonitor.on("shutdown", () => persistStateForSessionEnd("shutdown"));

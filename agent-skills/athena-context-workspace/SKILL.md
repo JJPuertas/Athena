@@ -57,7 +57,7 @@ Every live agent pane is addressable by a handle `<kind>#<n>`, numbered by creat
 
 If the `context_workspace_*` MCP tools are not registered in this session, that does not mean the capability is missing — use this HTTP route before concluding the pane is unreachable.
 
-Auth first: read `baseUrl` and `token` from `~/.context-workspace/electron-control.json` (overridable via `CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL` and `CONTEXT_WORKSPACE_ELECTRON_CONTROL_TOKEN`). Send `Authorization: Bearer <token>` on every endpoint except `/health`.
+Use the control URL and token supplied to the pane in `CONTEXT_WORKSPACE_ELECTRON_CONTROL_URL` and `CONTEXT_WORKSPACE_ELECTRON_CONTROL_TOKEN` when both are set. Otherwise read `baseUrl` and `token` from the file named by `CONTEXT_WORKSPACE_ELECTRON_CONTROL_STATE`. Outside a pane, the installed fork uses `~/.athena-fork/electron-control.json` and a development copy uses `~/.context-workspace-dev/electron-control.json`. Use the file for the intended instance. Send `Authorization: Bearer <token>` on every endpoint except `/health`. Keep the token private.
 
 1. `GET /terminals` — filter by workspace and `kind`.
 2. `POST /agent-messages/send` with `{"to": "<kind>#<n>", "text": ..., "project_dir": ..., "from_terminal_id": ...}`.
