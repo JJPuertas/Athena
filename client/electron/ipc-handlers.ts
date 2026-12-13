@@ -27,6 +27,7 @@ import {
 } from "./dialog-directory.js";
 import { localPathFromFileUrl, normalizeExternalUrl, resolveLocalPath } from "./external-links.js";
 import { hostStatePath } from "./host-runtime.js";
+import { checkDiskSpace } from "./disk-guard.js";
 import {
   clearGraphicsQuarantine,
   getGraphicsRuntimeStatus,
@@ -71,8 +72,8 @@ import { resolveVoiceLaunch, VoiceWorkerHost, type VoiceEvent } from "./voice-wo
 import {
   acknowledgeEmbeddedTerminalOutput,
   attachEmbeddedTerminalStream,
-  clearSavedEmbeddedTerminalRestores,
   forgetEmbeddedTerminalRestores,
+  getPendingAgentRestores,
   getEmbeddedTerminalBuffer,
   getPerformanceDiagnostics,
   initEmbeddedTerminals,
@@ -419,7 +420,9 @@ export function registerIpcHandlers(appRoot: string): void {
   handle("control:restart", (): Promise<ControlState> => restartControlServer());
   handle("launchState:get", (): AthenaLaunchState | null => readAthenaLaunchState());
   handle("launchState:clearTerminalRestorePause", (): AthenaLaunchState => {
-    clearSavedEmbeddedTerminalRestores();
+    if (checkDiskSpace({ userDataDir: app.getPath("userData") }).level === "critical") {
+      throw new Error("Free disk space before resuming. Your agents are still saved.");
+    }
     return clearTerminalRestorePause();
   });
   handle("workspace:toPath", (_event, workspace: string): WorkspacePath => toWorkspacePath(workspace));
@@ -443,8 +446,9 @@ export function registerIpcHandlers(appRoot: string): void {
     return getGraphicsRuntimeStatus(preference);
   });
   handle("embeddedTerminal:list", (): EmbeddedTerminalSession[] => listEmbeddedTerminals());
-  handle("embeddedTerminal:restore", (_event, allowedWorkspaces?: string[]): Promise<EmbeddedTerminalRestoreResult> =>
-    restoreEmbeddedTerminals(allowedWorkspaces),
+  handle("embeddedTerminal:pendingAgents", () => getPendingAgentRestores());
+  handle("embeddedTerminal:restore", (_event, allowedWorkspaces?: string[], previousSessionOnly?: boolean): Promise<EmbeddedTerminalRestoreResult> =>
+    restoreEmbeddedTerminals(allowedWorkspaces, previousSessionOnly === true),
   );
   // Saved panes the user chose to drop after they did not come back (the restore dialog's Forget).
   handle("embeddedTerminal:forgetRestores", (_event, ids: unknown): number =>

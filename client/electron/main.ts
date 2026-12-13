@@ -13,6 +13,7 @@ import { createClosedSessionsRecorder } from "./closed-sessions.js";
 import { installAttentionWindowHandlers } from "./attention-notifications.js";
 import { disposeVoiceWorker, flushIpcBreadcrumbs, registerIpcHandlers } from "./ipc-handlers.js";
 import {
+  beginEmbeddedTerminalShutdown,
   confirmEmbeddedTerminalRestoreShutdown,
   hasPendingEmbeddedTerminalRestoreAttempts,
   prepareEmbeddedTerminalRestoreForQuit,
@@ -266,6 +267,7 @@ async function createWindow(): Promise<void> {
 function persistStateForSessionEnd(reason: string): void {
   if (!singleInstanceLock) return;
   recordClosedSessions();
+  beginEmbeddedTerminalShutdown();
   markGraphicsLaunchClean();
   flushAgentMessages();
   flushIpcBreadcrumbs(reason);
@@ -456,7 +458,11 @@ app.on("before-quit", (event) => {
     viteProc = null;
   }
   const shutdown = Promise.all([
-    Promise.resolve(prepareEmbeddedTerminalRestoreForQuit()).then(() => true, () => false),
+    prepareEmbeddedTerminalRestoreForQuit().then(() => {
+      // A slow backend must not leave a crash-loop marker for healthy PTYs.
+      if (shouldConfirmEmbeddedTerminalRestoreShutdown(!shutdownComplete, true)) confirmEmbeddedTerminalRestoreShutdown();
+      return true;
+    }, () => false),
     stopBackend().catch(() => false),
     stopControlServer().catch(() => false),
   ]);
@@ -467,10 +473,6 @@ app.on("before-quit", (event) => {
       5_000,
     )),
   ]).then(({ completedBeforeDeadline, results }) => {
-    const ptyHostShutdownConfirmed = results?.[0] === true;
-    if (shouldConfirmEmbeddedTerminalRestoreShutdown(completedBeforeDeadline, ptyHostShutdownConfirmed)) {
-      confirmEmbeddedTerminalRestoreShutdown();
-    }
     const cleanShutdown = completedBeforeDeadline && Boolean(results?.every(Boolean));
     // Reaching this point proves the Electron/graphics process itself exited
     // normally, even if an owned helper failed its cleanup deadline.

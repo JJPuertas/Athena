@@ -1227,6 +1227,18 @@ input[type="range"] { accent-color: var(--accent); }
   animation: athenaPopIn var(--dur-2) var(--ease);
 }
 .dialogPanel.narrow { width: min(420px, 100%); }
+.startupRestore {
+  margin: auto;
+  width: min(430px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+}
+.startupRestore:not([open]) { display: none; }
+.startupRestore::backdrop { background: var(--scrim); }
+.startupRestore > strong { display: flex; align-items: center; gap: 10px; }
+.startupRestore > strong svg { color: var(--accent); }
+.startupRestore p { overflow-wrap: anywhere; }
+.startupRestore progress { width: 100%; height: 6px; margin-top: 12px; accent-color: var(--accent); }
 .dialogPanel > strong,
 .dialogTitle {
   padding-right: 28px;

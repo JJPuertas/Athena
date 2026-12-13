@@ -261,7 +261,8 @@ type WorkspaceApi = {
   setGraphicsPreference: (value: GraphicsPreference) => Promise<GraphicsRuntimeStatus>;
   toWorkspacePath: (workspace: string) => Promise<WorkspacePath>;
   listEmbeddedTerminals: () => Promise<EmbeddedTerminalSession[]>;
-  restoreEmbeddedTerminals: (allowedWorkspaces?: string[]) => Promise<EmbeddedTerminalRestoreResult>;
+  getPendingAgentRestores: () => Promise<{ workspace: string; count: number }[]>;
+  restoreEmbeddedTerminals: (allowedWorkspaces?: string[], previousSessionOnly?: boolean) => Promise<EmbeddedTerminalRestoreResult>;
   // Drops saved panes that did not come back; resolves with how many went.
   forgetEmbeddedTerminalRestores: (ids: string[]) => Promise<number>;
   spawnEmbeddedTerminal: (workspace: string, options?: EmbeddedTerminalSpawnOptions) => Promise<EmbeddedTerminalSession>;
@@ -388,6 +389,7 @@ const browserFallback: WorkspaceApi = {
   async setGraphicsPreference() { return this.getGraphicsStatus(); },
   async toWorkspacePath(workspace: string) { return toFallbackWorkspacePath(workspace); },
   async listEmbeddedTerminals() { return []; },
+  async getPendingAgentRestores() { return []; },
   async restoreEmbeddedTerminals(): Promise<EmbeddedTerminalRestoreResult> { return { sessions: [], unrestored: [], inProgress: false }; },
   async forgetEmbeddedTerminalRestores() { return 0; },
   async spawnEmbeddedTerminal(workspace: string, options = {}) {

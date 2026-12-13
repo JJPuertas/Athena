@@ -156,10 +156,14 @@ desktop.resizeEmbeddedTerminal = async (id) => panes.get(id)!;
 // The saved panes of that main process (embedded-terminals.json) and the folders that are not there right now (a
 // drive that is not plugged in). Opening a project restores its saved panes, or reports them as waiting for the folder
 // and keeps them saved; Forget drops them.
-type SavedPane = { id: string; kind: Session["kind"]; title: string; workspace: string };
+type SavedPane = { id: string; kind: Session["kind"]; title: string; workspace: string; atLastClose?: boolean };
 type Unrestored = Awaited<ReturnType<typeof desktop.restoreEmbeddedTerminals>>["unrestored"];
+const restoreSetup = JSON.parse(sessionStorage.getItem("appTest:restoreSetup") ?? "{}") as {
+  saved?: SavedPane[]; paused?: boolean;
+};
 const restore = {
-  saved: [] as SavedPane[],
+  saved: restoreSetup.saved ?? [],
+  paused: restoreSetup.paused ?? false,
   missingFolders: [] as string[],
   busyResponses: 0,
   // What the next restore reports instead of restoring anything (agents that did not start).
@@ -167,9 +171,30 @@ const restore = {
   calls: [] as string[],
   forgotten: [] as string[],
 };
-desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = []) => {
+if (restore.paused) {
+  const launch = { pid: 1, startedAt: new Date().toISOString(), cleanExit: false, previousCrashAt: null };
+  desktop.getLaunchState = async () => ({ ...launch, terminalRestorePaused: restore.paused });
+  desktop.clearTerminalRestorePause = async () => {
+    restore.paused = false;
+    return { ...launch, terminalRestorePaused: false };
+  };
+}
+// The main process freezes the last closure before the renderer mounts. A
+// project added later in the test cannot retroactively belong to that close.
+const lastClose = new Set(restore.saved.filter(pane => pane.atLastClose !== false && pane.kind !== "shell").map(pane => pane.id));
+const pendingAtStartup = (pane: SavedPane) => lastClose.has(pane.id) && !panes.has(pane.id);
+desktop.getPendingAgentRestores = async () => {
+  const counts = new Map<string, number>();
+  for (const pane of restore.saved) {
+    if (!pendingAtStartup(pane)) continue;
+    counts.set(pane.workspace, (counts.get(pane.workspace) ?? 0) + 1);
+  }
+  return Array.from(counts, ([workspace, count]) => ({ workspace, count }));
+};
+desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = [], agentsOnly = false) => {
   const workspace = allowedWorkspaces[0];
   restore.calls.push(workspace);
+  if (restore.paused) return { sessions: [], unrestored: [], inProgress: false };
   if (restore.busyResponses > 0) {
     restore.busyResponses--;
     return { sessions: [], unrestored: [], inProgress: true };
@@ -179,7 +204,7 @@ desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = []) => {
     restore.failNext = null;
     return { sessions: [], unrestored, inProgress: false };
   }
-  const mine = restore.saved.filter((pane) => pane.workspace === workspace);
+  const mine = restore.saved.filter((pane) => pane.workspace === workspace && (!agentsOnly || pendingAtStartup(pane)));
   if (restore.missingFolders.includes(workspace)) {
     return {
       sessions: [],
@@ -187,7 +212,7 @@ desktop.restoreEmbeddedTerminals = async (allowedWorkspaces = []) => {
       inProgress: false,
     };
   }
-  restore.saved = restore.saved.filter((pane) => pane.workspace !== workspace);
+  restore.saved = restore.saved.filter((pane) => !mine.includes(pane));
   const sessions: Session[] = [];
   for (const pane of mine) sessions.push(await desktop.spawnEmbeddedTerminal(workspace, { kind: pane.kind, title: pane.title }));
   return { sessions, unrestored: [], inProgress: false };

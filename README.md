@@ -78,6 +78,8 @@ AI coding tools often run as isolated terminals, each in its own window. Athena 
 
 ### Command Room
 
+- When ATHENA starts, **Restore all** reopens the agents that were running when you last closed the app, one project at a time. **Not now** keeps them saved for when you open each project. Shells and older saved panes stay out of the startup batch. If a folder or conversation is unavailable, you can retry it from its project.
+- **Settings → Workspace → Resume restore** lifts a safety pause without clearing saved panels. Closing an agent explicitly or choosing **Forget** removes its saved panel. Native conversations remain in the provider's history.
 - Use [Orchestrator mode](client/ORCHESTRATOR.md) on a Codex, Claude or Gemini pane to delegate tasks, inspect questions, pause dispatch and review evidence in the project board.
 - Launch embedded shell, Hermes, Codex, OpenCode, Claude, Grok, and Gemini panes. Gemini runs Google's Antigravity CLI (`agy`) with the model it is set to use.
 - Launch four-pane grids for parallel work; drag panes to reorder, resize, minimize, or maximize them (double-click a pane's title bar to maximize it).

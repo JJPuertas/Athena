@@ -12,7 +12,7 @@ type Terminal = {
 
 type SessionClosure = {
   closedAt: string;
-  sessions: { cli: string; kind: string; sessionId: string | null; workspace: string; title: string }[];
+  sessions: { paneId?: string; cli: string; kind: string; sessionId: string | null; workspace: string; title: string }[];
 };
 
 type ClosureHistory = { version: 1; closures: unknown[] };
@@ -26,9 +26,40 @@ export function buildSessionClosure(
   for (const { session: { kind, status, workspace, title }, restore } of terminals) {
     // CLI setup panes run as shells too.
     if (status !== "running" || kind === "shell" || !Object.hasOwn(registry, kind)) continue;
-    sessions.push({ cli: registry[kind].label, kind, sessionId: savedResumeSessionId(restore), workspace, title });
+    sessions.push({ ...(restore.id ? { paneId: restore.id } : {}), cli: registry[kind].label, kind, sessionId: savedResumeSessionId(restore), workspace, title });
   }
   return { closedAt, sessions };
+}
+
+// The history is a selection, never a launch specification. Only restore panes
+// still in the live profile. Older records lack paneId, so match their native
+// conversation within its own provider and project, never a title alone.
+export function lastClosedAgentIds(
+  entries: RestorableTerminal[],
+  previousCrashAt: string | null,
+  file = hostStatePath("closed-sessions.json"),
+): Set<string> {
+  const ids = new Set<string>();
+  let last: SessionClosure | undefined;
+  try {
+    const history = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    if (history?.version === 1 && Array.isArray(history.closures?.[0]?.sessions)) last = history.closures[0];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[Athena] Could not read the previous shutdown.", error);
+  }
+  const interrupted = previousCrashAt && (!last || Date.parse(previousCrashAt) > Date.parse(last.closedAt));
+  for (const entry of entries) {
+    if (entry.kind === "shell") continue;
+    const sessionId = savedResumeSessionId(entry);
+    if (last?.sessions.some(row => row?.kind === entry.kind && row.workspace === entry.workspace
+      && (row.paneId ? row.paneId === entry.id : sessionId && row.sessionId === sessionId))) {
+      ids.add(entry.id);
+    }
+    // A hard interruption can precede the shutdown hook. A pane written in
+    // that run is still recoverable even though it has no closure record.
+    if (interrupted && Date.parse(entry.createdAt) >= Date.parse(previousCrashAt)) ids.add(entry.id);
+  }
+  return ids;
 }
 
 const MAX_CLOSURES = 50;

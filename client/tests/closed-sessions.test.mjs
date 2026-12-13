@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildSessionClosure, createClosedSessionsRecorder } from "../dist-electron/closed-sessions.js";
+import { buildSessionClosure, createClosedSessionsRecorder, lastClosedAgentIds } from "../dist-electron/closed-sessions.js";
 
 const closedAt = "2026-12-05T14:03:11.512Z";
 const empty = { closedAt, sessions: [] };
@@ -36,6 +36,35 @@ test("the first shutdown creates a readable UTF-8 history even without sessions"
   const file = historyFile(t);
   record(file, empty);
   assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify({ version: 1, closures: [empty] }, null, 2) + "\n");
+});
+
+test("the last shutdown selects only its running agents, including a pane awaiting a native id", (t) => {
+  const file = historyFile(t);
+  const active = pane("claude");
+  active.restore.id = "active";
+  const closure = buildSessionClosure([active, pane("shell"), pane("claude", "exited")], closedAt, registry);
+  assert.equal(closure.sessions[0].paneId, "active");
+  const entries = ["dormant", "active"].map(id => ({ ...active.session, ...active.restore, id }));
+  record(file, closure);
+  assert.deepEqual([...lastClosedAgentIds(entries, null, file)], ["active"]);
+  record(file, empty);
+  assert.deepEqual([...lastClosedAgentIds(entries, null, file)], []);
+});
+
+test("legacy shutdown matches only the same native conversation, provider and project", t => {
+  const file = historyFile(t);
+  const active = pane("claude");
+  active.restore.providerSessionId = "native";
+  record(file, buildSessionClosure([active], closedAt, registry));
+  const entry = { ...active.session, ...active.restore, id: "original" };
+  const entries = [
+    { ...entry, id: "older", providerSessionId: "different" },
+    { ...entry, id: "another-folder", workspace: workspace + "-other" },
+    { ...entry, id: "other-kind", kind: "codex" },
+    entry,
+  ];
+  assert.deepEqual([...lastClosedAgentIds(entries, null, file)], ["original"]);
+  assert.deepEqual([...lastClosedAgentIds(entries.slice(0, -1), null, file)], []);
 });
 
 test("a later shutdown prepends its snapshot and preserves manual edits", (t) => {

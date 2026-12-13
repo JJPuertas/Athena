@@ -287,10 +287,10 @@ export function SettingsRoom({
               </SettingsGroup>
               <SettingsGroup title="Terminal restore">
                 <SettingsRow
-                  label="Restore terminals on launch"
+                  label="Restore saved terminals"
                   help={launchState?.terminalRestorePaused
-                    ? `Paused after the previous launch did not exit cleanly${launchState.previousCrashAt ? ` (${launchState.previousCrashAt})` : ""}. Enabling starts fresh.`
-                    : "Saved terminals come back when a workspace is opened or selected."}
+                    ? "Your agents are saved. Resume to retry the active project and restore the others when you open them."
+                    : "At startup you can restore all saved agents or open their projects individually."}
                 >
                   <div className="settingsControlCluster">
                     <StatusPill tone={launchState?.terminalRestorePaused ? "warn" : "ok"}>
@@ -298,7 +298,7 @@ export function SettingsRoom({
                     </StatusPill>
                     {launchState?.terminalRestorePaused && (
                       <button className="ghostButton" type="button" onClick={() => void onClearTerminalRestorePause()} disabled={busy}>
-                        <RefreshCw size={14} /> Enable restore
+                        <RefreshCw size={14} /> Resume restore
                       </button>
                     )}
                   </div>

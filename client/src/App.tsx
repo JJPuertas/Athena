@@ -48,6 +48,7 @@ import { UsageMeters } from "./components/UsageMeters";
 import { AgentGlyph } from "./components/AgentGlyph";
 import { ConfirmDialog, PromptDialog, type ConfirmRequest, type TextPromptRequest } from "./components/PromptDialog";
 import { RestoreDialog } from "./components/RestoreDialog";
+import { StartupRestoreDialog, startupGroups, type StartupGroup } from "./components/StartupRestoreDialog";
 import { backendStatusView, electronControlStatusView } from "./components/status";
 import { ToastStack, useToasts } from "./components/Toasts";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
@@ -304,6 +305,7 @@ export function App() {
   const [installingHermes, setInstallingHermes] = useState(false);
   const [performanceDiagnostics, setPerformanceDiagnostics] = useState<PerformanceDiagnostics | null>(null);
   const [launchState, setLaunchState] = useState<AthenaLaunchState | null>(null);
+  const [startupRestore, setStartupRestore] = useState<StartupGroup[]>([]);
   const [graphicsStatus, setGraphicsStatus] = useState<GraphicsRuntimeStatus | null>(null);
   const [restoreRequest, setRestoreRequest] = useState<{ workspace: WorkspacePath; nonce: number } | null>(null);
   // Saved agents of the project just opened that did not come back, while the restore dialog shows them. They stay
@@ -664,11 +666,15 @@ export function App() {
       // The first catalog is seeded from the workspaces already open, so nobody loses a folder.
       // Written back by the effect on `projects` once preferencesLoaded is set.
       const storedProjects = readProjectCatalogValue(preferences[projectCatalogStorageKey] ?? null) ?? readProjectCatalog();
-      setProjects(storedProjects ?? seedProjectCatalog(preferredTabs.length > 0 ? preferredTabs : fallbackTabs));
+      const catalog = storedProjects ?? seedProjectCatalog(preferredTabs.length > 0 ? preferredTabs : fallbackTabs);
+      setProjects(catalog);
       preferencesLoaded.current = true;
-      // No workspace is activated here: Athena opens on the projects screen, and a
-      // workspace's saved terminals come back when it is picked (activateWorkspace).
-    })();
+      // Only offer the last close. Getting counts must not start any provider.
+      const [status, pending] = await Promise.all([desktop.getLaunchState(), desktop.getPendingAgentRestores()]);
+      setLaunchState(status);
+      if (status?.terminalRestorePaused) setError("Your agents are saved. Resume restoration in Settings → Workspace.");
+      if (!activeWorkspaceRef.current) setStartupRestore(startupGroups(catalog, pending));
+    })().catch(err => setError(String(err)));
 
     desktop.getBackendState().then(setBackend).catch((err) => setError(String(err)));
     desktop
@@ -678,15 +684,6 @@ export function App() {
         if (status.running) void refreshElectronControl();
       })
       .catch((err) => setError(String(err)));
-    desktop
-      .getLaunchState()
-      .then((status) => {
-        setLaunchState(status);
-        if (status?.terminalRestorePaused) {
-          setError("Terminal restore is paused because the previous Athena launch did not exit cleanly. Open Settings to resume restore when ready.");
-        }
-      })
-      .catch(() => undefined);
     desktop.getGraphicsStatus().then(setGraphicsStatus).catch(() => undefined);
   }, [refreshElectronControl]);
 
@@ -939,10 +936,17 @@ export function App() {
     return runBusy(async () => setElectronControl(await desktop.restartControl()));
   }
 
+  async function resumeSavedAgents() {
+    setLaunchState(await desktop.clearTerminalRestorePause());
+    setError(null);
+  }
+
   async function clearTerminalRestorePause() {
     try {
-      setLaunchState(await desktop.clearTerminalRestorePause());
-      setError(null);
+      await resumeSavedAgents();
+      if (workspacePath && sameWorkspacePath(workspacePath.nativePath, activeWorkspaceRef.current)) {
+        setRestoreRequest({ workspace: workspacePath, nonce: Date.now() });
+      }
     } catch (err) {
       setError(String(err));
     }
@@ -1322,7 +1326,7 @@ export function App() {
   }
 
   const shortcutHandlers: Partial<Record<ShortcutId, () => void>> = {};
-  if (!promptRequest && !confirmRequest && !installPrompt) {
+  if (!promptRequest && !confirmRequest && !installPrompt && startupRestore.length === 0) {
     shortcutHandlers.palette = () => (palette.open ? closePalette() : openPalette());
     if (!palette.open) {
       shortcutHandlers.settings = () => (activeRoom === "settings" ? showCommandRoom() : openSettings());
@@ -1693,6 +1697,21 @@ export function App() {
         )}
         {confirmRequest && (
           <ConfirmDialog request={confirmRequest} onConfirm={() => closeConfirm(true)} onCancel={() => closeConfirm(false)} />
+        )}
+        {startupRestore.length > 0 && (
+          <StartupRestoreDialog
+            groups={startupRestore}
+            paused={Boolean(launchState?.terminalRestorePaused)}
+            onResume={resumeSavedAgents}
+            onOpened={project => {
+              setWorkspaceTabs(tabs => tabs.some(tab => workspaceKey(tab) === workspaceKey(project)) ? tabs : [...tabs, project]);
+              return refreshSessions();
+            }}
+            onClose={message => {
+              setStartupRestore([]);
+              if (message) toasts.show(message);
+            }}
+          />
         )}
         {restoreProblem && (
           <RestoreDialog

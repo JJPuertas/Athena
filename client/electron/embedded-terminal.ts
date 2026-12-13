@@ -80,6 +80,7 @@ import {
   openCodeSessionIdForWorkspace,
   readLeadingLines,
   restoreResumeSessionId,
+  savedResumeSessionId,
   selectDiscoveredSessionId,
   selectEmbeddedTerminalRestoreEntries,
   SESSION_DISCOVERY_GRACE_MS,
@@ -140,7 +141,7 @@ import {
   type AgentCliKind,
   type AgentSetupAction,
 } from "./agent-cli.js";
-import { buildSessionClosure } from "./closed-sessions.js";
+import { buildSessionClosure, lastClosedAgentIds } from "./closed-sessions.js";
 import {
   defaultPythonExecutable,
   resolveOpenCodeBaselineBinary,
@@ -231,6 +232,7 @@ export type EmbeddedTerminalRestoreResult = {
 };
 
 type ManagedTerminal = {
+  closeRequested?: boolean;
   submission?: PromptSubmission;
   submittedAt?: number;
   headerTimer?: NodeJS.Timeout;
@@ -252,19 +254,30 @@ let _appRoot: string | null = null;
 let appQuitting = false;
 let restoreInFlight = false;
 let ptyHostListenersInstalled = false;
+let previousAgentIds = new Set<string>();
 
 export function initEmbeddedTerminals(appRoot: string): void {
   _appRoot = appRoot;
   installPtyHostListeners();
   expireInFlightAgentMessages("Athena restarted before the message could be delivered.");
-  quarantinePendingRestoreAttemptsAfterCrash();
+  // beginAthenaLaunch has already applied the crash-loop pause. A failed
+  // attempt must never consume the saved panes that the user can retry.
+  previousAgentIds = lastClosedAgentIds(readRestoreEntries(), readAthenaLaunchState()?.previousCrashAt ?? null);
+  if (isTerminalRestorePaused()) {
+    for (const entry of readRestoreAttempts()?.entries ?? []) previousAgentIds.add(entry.id);
+  }
+  clearRestoreAttempts();
   startEventLoopMonitor();
 }
 
-export function prepareEmbeddedTerminalRestoreForQuit(): Promise<void> {
+export function beginEmbeddedTerminalShutdown(): void {
   appQuitting = true;
   // Quitting ends every pane; orchestrator mailboxes keep their state for the next launch.
   orchestrators.shutdown();
+}
+
+export function prepareEmbeddedTerminalRestoreForQuit(): Promise<void> {
+  beginEmbeddedTerminalShutdown();
   return ptyHost.shutdown();
 }
 
@@ -275,7 +288,7 @@ export function confirmEmbeddedTerminalRestoreShutdown(): void {
 
 /**
  * True while a restore attempt from this or a previous run has not yet been
- * confirmed stable. Read at launch (before the quarantine pass clears it) to
+ * confirmed stable. Read at launch (before initialization clears it) to
  * decide whether an unclean previous exit looks like a restore crash-loop.
  */
 export function hasPendingEmbeddedTerminalRestoreAttempts(): boolean {
@@ -570,7 +583,29 @@ export function findEmbeddedTerminal(target: string): EmbeddedTerminalSession | 
   }
 }
 
-export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Promise<EmbeddedTerminalRestoreResult> {
+function liveConversation(entry: RestorableTerminal): EmbeddedTerminalSession | undefined {
+  const saved = savedResumeSessionId(entry);
+  if (!saved) return undefined;
+  for (const { session } of terminals.values()) {
+    if (session.kind === entry.kind && session.providerSessionId === saved && session.workspace === entry.workspace) return session;
+  }
+}
+
+function previousAgents(entries: RestorableTerminal[]): RestorableTerminal[] {
+  return entries.filter(entry => previousAgentIds.has(entry.id) && entry.kind !== "shell"
+    && !terminals.has(entry.id) && !liveConversation(entry));
+}
+
+// Expose counts, never prompts or launch arguments, to the startup dialog.
+export function getPendingAgentRestores(): { workspace: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const { workspace } of previousAgents(readRestoreEntries())) {
+    counts.set(workspace, (counts.get(workspace) ?? 0) + 1);
+  }
+  return Array.from(counts, ([workspace, count]) => ({ workspace, count }));
+}
+
+export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[], previousSessionOnly = false): Promise<EmbeddedTerminalRestoreResult> {
   if (isTerminalRestorePaused()) {
     console.warn("[Athena] Terminal restore is paused because the previous launch did not exit cleanly.");
     return { sessions: listEmbeddedTerminals(), unrestored: [], inProgress: false };
@@ -580,7 +615,8 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
   try {
     const restored: EmbeddedTerminalSession[] = [];
     const entries = readRestoreEntries();
-    const plan = selectEmbeddedTerminalRestoreEntries(entries, allowedWorkspaces, terminals.keys(), workspaceAvailable);
+    const candidates = previousSessionOnly ? previousAgents(entries) : entries;
+    const plan = selectEmbeddedTerminalRestoreEntries(candidates, allowedWorkspaces, terminals.keys(), workspaceAvailable);
     // Keep every reservation visible until the successful spawn replaces its saved id.
     // A coordinator can start polling while later entries are still being restored.
     const unrestored: UnrestoredTerminal[] = plan.unavailable.map((entry) => unrestoredTerminal(entry, "workspace-unavailable"));
@@ -590,17 +626,17 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
     }
     let attemptedRestore = false;
     for (let index = 0; index < plan.restore.length; index += 1) {
+      if (appQuitting) break;
       const entry = plan.restore[index];
+      if (liveConversation(entry)) continue;
       if (!workspaceAvailable(entry.workspace)) {
         // Gone since the plan was made: the drive was unplugged while earlier panes were launching.
-        preserveDeferredRestoreEntries([entry]);
         unrestored.push(unrestoredTerminal(entry, "workspace-unavailable"));
         continue;
       }
       const admission = reserveLaunchAdmission({ source: "restore", kind: entry.kind, count: 1 });
       if (!admission.granted) {
         const deferred = plan.restore.slice(index);
-        preserveDeferredRestoreEntries(deferred);
         unrestored.push(...deferred.map((item) => unrestoredTerminal(item, "launch-deferred", admission.message)));
         console.warn(`[Athena] ${admission.message} Saved restore entries were preserved for a later retry.`);
         break;
@@ -610,12 +646,14 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
       let stopAfterAttempt = false;
       try {
         const resumeSessionId = await resolveRestoreResumeSessionId(entry, entries);
-        if (hasMissingSavedRestoreIdentity(entry, resumeSessionId)) {
+        if (appQuitting) break;
+        // A manual resume or Forget can win while a provider lookup is in flight.
+        if (liveConversation(entry) || !readRestoreEntries().some(saved => saved.id === entry.id)) continue;
+        if (hasMissingSavedRestoreIdentity(entry, resumeSessionId) || (previousSessionOnly && !resumeSessionId)) {
           // A known conversation disappearing from the provider store is not
           // permission to silently replace it with a fresh conversation. Keep
           // this entry for explicit user recovery while restoring independent
           // entries after it.
-          preserveDeferredRestoreEntries([entry]);
           unrestored.push(unrestoredTerminal(entry, "session-missing"));
           console.warn(
             `[Athena] Restore deferred for ${entry.title}: saved provider session identity is unavailable. `
@@ -648,9 +686,9 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
             launched = 1;
             restored.push(session);
             const settleMs = launchStaggerDelayMs(entry.kind, index + 1);
-            if (settleMs > 0 && index < plan.restore.length - 1) await delay(settleMs);
+            // Startup restores one project at a time, including single-pane projects.
+            if (settleMs > 0 && (previousSessionOnly || index < plan.restore.length - 1)) await delay(settleMs);
           } else {
-            preserveDeferredRestoreEntries(plan.restore.slice(index));
             unrestored.push(unrestoredTerminal(entry, "launch-failed", session.error));
             unrestored.push(...plan.restore.slice(index + 1).map((item) => unrestoredTerminal(item, "launch-deferred")));
             stopAfterAttempt = true;
@@ -661,7 +699,6 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
         // every entry after it. Preserve the unstarted plan and report it, so the
         // user can retry; the existing idempotency filter prevents a retry from
         // duplicating any terminal that did start.
-        preserveDeferredRestoreEntries(plan.restore.slice(index));
         console.warn(`[Athena] Restore of ${entry.title} failed:`, error);
         unrestored.push(unrestoredTerminal(entry, "launch-failed", error instanceof Error ? error.message : String(error)));
         unrestored.push(...plan.restore.slice(index + 1).map((item) => unrestoredTerminal(item, "launch-deferred")));
@@ -678,16 +715,6 @@ export async function restoreEmbeddedTerminals(allowedWorkspaces?: string[]): Pr
   }
 }
 
-function preserveDeferredRestoreEntries(entries: RestorableTerminal[]): void {
-  updateRestoreEntries((saved) => {
-    const byId = new Map(entries.map((entry) => [entry.id, entry]));
-    for (const entry of saved) {
-      if (!byId.has(entry.id)) byId.set(entry.id, entry);
-    }
-    return Array.from(byId.values());
-  });
-}
-
 /**
  * The user chose to drop these saved panes (they did not come back and will not be waited for). Only saved panes
  * that are not running go; returns how many did.
@@ -698,7 +725,7 @@ export function forgetEmbeddedTerminalRestores(ids: readonly string[]): number {
   const entries = readRestoreEntries(true);
   const kept = entries.filter((entry) => !forget.has(entry.id));
   if (kept.length === entries.length) return 0;
-  writeProfileJson(restoreFilePath(), kept);
+  writeRestoreEntries(kept);
   return entries.length - kept.length;
 }
 
@@ -759,14 +786,6 @@ async function claudeSessionFileExists(workspace: string, sessionId: string): Pr
     }
   }
   return false;
-}
-
-export function clearSavedEmbeddedTerminalRestores(): number {
-  const entries = readRestoreEntries(true);
-  if (entries.length === 0) return 0;
-  archiveRestoreEntries(entries);
-  writeProfileJson(restoreFilePath(), []);
-  return entries.length;
 }
 
 export async function getPerformanceDiagnostics(): Promise<PerformanceDiagnostics> {
@@ -960,6 +979,27 @@ export async function spawnEmbeddedTerminal(
 
   const setup = normalizeSetupRequest(options.setup);
   const kind = setup ? "shell" : options.kind ?? "shell";
+  // A user can reopen a conversation from History while automatic restore
+  // is paused. Adopt its unambiguous reservation so closing the new pane
+  // cannot leave an older copy waiting to reopen.
+  if (!restored.previousId && options.resumeSessionId && !options.task && !options.repliesPath
+      && (options.controlSource ?? "ui") === "ui" && isAgentKind(kind)) {
+    const matches = readRestoreEntries().filter(item => item.kind === kind && item.workspace === cwd
+      && savedResumeSessionId(item) === options.resumeSessionId && !terminals.has(item.id));
+    if (matches.length === 1 && !liveConversation(matches[0])) {
+      const saved = matches[0];
+      const settings = saved.launchSettings;
+      restored = {
+        previousId: saved.id, header: saved.header, orchestrator: saved.orchestrator,
+        binding: settings?.binding, restoredFrom: settings?.restoredFrom ?? saved.id,
+      };
+      options = {
+        ...options, title: saved.title, sessionLabel: saved.sessionLabel ?? options.sessionLabel,
+        model: settings?.model ?? options.model, effort: settings?.effort ?? options.effort,
+        repliesPath: settings?.repliesPath, contextMode: "none",
+      };
+    }
+  }
   if (options.effort !== undefined && !isAgentEffort(options.effort)) throw new Error(`Unknown effort level: ${String(options.effort)}`);
   // Agents without an effort setting ignore it.
   const effort = options.effort && (kind === "claude" || kind === "codex" || kind === "gemini") ? options.effort : null;
@@ -1324,8 +1364,19 @@ async function spawnOrchestratorWorker(workspace: string, launch: OrchestratorWo
 
 // Only the PTY exit event retires a worker and removes its restore entry.
 async function closeOrchestratorWorker(id: string): Promise<void> {
-  if (!terminals.get(id)?.restore.launchSettings?.repliesPath) throw new Error("Worker is no longer available.");
-  await closeWorkerProcess(ptyHost, id);
+  const entry = terminals.get(id);
+  if (!entry?.restore.launchSettings?.repliesPath) throw new Error("Worker is no longer available.");
+  // An accepted signal can be followed by a late exit after the wait times out.
+  // A rejected one must not turn a future crash into a deliberate close.
+  await closeWorkerProcess({
+    on: ptyHost.on.bind(ptyHost),
+    removeListener: ptyHost.removeListener.bind(ptyHost),
+    async kill(target) {
+      entry.closeRequested = true;
+      try { await ptyHost.kill(target); }
+      catch (error) { entry.closeRequested = false; throw error; }
+    },
+  }, id);
 }
 
 // A worker's pane keeps, with its launch settings, the replies folder of the mailbox it was opened for: that names
@@ -1570,6 +1621,8 @@ export async function resizeEmbeddedTerminal(id: string, cols: number, rows: num
 }
 
 export async function killEmbeddedTerminal(id: string): Promise<EmbeddedTerminalSession> {
+  // The user may close an already exited pane before the UI removes it.
+  if (!terminals.has(id) && forgetEmbeddedTerminalRestores([id])) return missingSession(id);
   const entry = requireTerminal(id);
   if (entry.restore.launchSettings?.repliesPath) {
     await closeOrchestratorWorker(id);
@@ -1634,7 +1687,9 @@ function installPtyHostListeners(): void {
     terminals.delete(id);
     terminalFlow.forget(id);
     clearTerminalActivity(id);
-    forgetRestoreEntryAfterExit(id, entry.session.workspace);
+    if (entry.closeRequested || (entry.session.kind === "shell" && shouldForgetRestoreEntryOnExit({
+      appQuitting, workspaceAvailable: !appQuitting && workspaceAvailable(entry.session.workspace),
+    }))) removeRestoreEntry(id);
     scheduleTerminalOutputStateCleanup(id);
     noteOrchestratorPaneExit(id);
   });
@@ -1684,19 +1739,11 @@ function installPtyHostListeners(): void {
       terminals.delete(id);
       terminalFlow.forget(id);
       clearTerminalActivity(id);
-      forgetRestoreEntryAfterExit(id, entry.session.workspace);
+      // The host died. Every pane is still reserved for the next restore.
       scheduleTerminalOutputStateCleanup(id);
       noteOrchestratorPaneExit(id);
     }
   });
-}
-
-// A pane that ended on its own is done, so it is not restored next time; unless Athena is quitting, or its folder
-// is gone (its drive was unplugged under it), in which case it comes back with the folder.
-function forgetRestoreEntryAfterExit(id: string, workspace: string): void {
-  if (shouldForgetRestoreEntryOnExit({ appQuitting, workspaceAvailable: !appQuitting && workspaceAvailable(workspace) })) {
-    removeRestoreEntry(id);
-  }
 }
 
 function clearTerminalOutputState(id: string): void {
@@ -1786,10 +1833,22 @@ function restoreAttemptsFilePath(): string {
 }
 
 function readRestoreEntries(forUpdate = false): RestorableTerminal[] {
-  const parsed = readProfileJson(restoreFilePath(), forUpdate, (value) =>
-    Array.isArray(value) && value.every((item) => restorableTerminalFromJson(item) !== null),
-  );
-  return Array.isArray(parsed) ? restorableTerminals(parsed) : [];
+  const valid = (value: unknown) => Array.isArray(value) && value.every(item => restorableTerminalFromJson(item) !== null);
+  const parsed = readProfileJson(restoreFilePath(), forUpdate, valid);
+  // An empty array is an intentional state. Never merge historical backups
+  // into it or a later launch could revive panels the user explicitly closed.
+  if (Array.isArray(parsed)) return restorableTerminals(parsed);
+  const backup = readProfileJson(hostStatePath("embedded-terminals.snapshot.json"), forUpdate, valid);
+  return Array.isArray(backup) ? restorableTerminals(backup) : [];
+}
+
+function writeRestoreEntries(entries: RestorableTerminal[]): void {
+  writeProfileJson(restoreFilePath(), entries);
+  try {
+    writeProfileJson(hostStatePath("embedded-terminals.snapshot.json"), entries);
+  } catch (error) {
+    console.warn("[Athena] Could not update the recovery copy of the saved terminals.", error);
+  }
 }
 
 function readRestoreAttempts(): RestoreAttemptState | null {
@@ -1836,7 +1895,7 @@ function clearRestoreAttempts(): void {
 // Attempt state exists to catch restores that crash the app right back down
 // (the SIGBUS loop). Once restored terminals have survived this long, the
 // restore itself is proven safe, so the attempt record is cleared; a later
-// crash then neither quarantines those terminals nor pauses future restores.
+// crash then does not pause future restores.
 const RESTORE_ATTEMPT_STABILITY_MS = 120_000;
 let restoreAttemptClearTimer: NodeJS.Timeout | null = null;
 
@@ -1849,32 +1908,12 @@ function scheduleRestoreAttemptClear(): void {
   restoreAttemptClearTimer.unref?.();
 }
 
-function quarantinePendingRestoreAttemptsAfterCrash(): void {
-  const launchState = readAthenaLaunchState();
-  if (!launchState?.terminalRestorePaused && launchState?.cleanExit !== false) return;
-  const attempts = readRestoreAttempts();
-  if (!attempts) return;
-
-  const attemptedIds = new Set(attempts.entries.map((entry) => entry.id));
-  const updated = updateRestoreEntries((currentEntries) => {
-    const quarantined = currentEntries.filter((entry) => attemptedIds.has(entry.id));
-    if (!quarantined.length) return null;
-    archiveRestoreEntries(quarantined, "quarantine", {
-      reason: "Previous launch ended before restored terminals exited cleanly.",
-      attemptedAt: attempts.startedAt,
-      quarantinedAt: new Date().toISOString(),
-    });
-    return currentEntries.filter((entry) => !attemptedIds.has(entry.id));
-  });
-  if (updated) clearRestoreAttempts();
-}
-
 // A reservation belongs to its project until it is restored or forgotten. A
 // launch limit should defer work, never evict another project's saved panes.
 function updateRestoreEntries(update: (saved: RestorableTerminal[]) => RestorableTerminal[] | null): boolean {
   try {
     const next = update(readRestoreEntries(true));
-    if (next) writeProfileJson(restoreFilePath(), next);
+    if (next) writeRestoreEntries(next);
     return true;
   } catch (error) {
     // A storage failure must not make a running PTY look like a failed spawn.
@@ -1883,14 +1922,15 @@ function updateRestoreEntries(update: (saved: RestorableTerminal[]) => Restorabl
   }
 }
 
-function archiveRestoreEntries(entries: RestorableTerminal[], suffix = "bak", metadata?: Record<string, unknown>): void {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const archivePath = `${restoreFilePath()}.${stamp}.${suffix}`;
-  writeProfileJson(archivePath, metadata ? { ...metadata, entries } : entries);
-}
-
 function upsertRestoreEntry(entry: RestorableTerminal, previousId?: string): void {
-  updateRestoreEntries((saved) => [entry, ...saved.filter((item) => item.id !== entry.id && item.id !== previousId)]);
+  const updated = updateRestoreEntries((saved) => {
+    // Replace in place so repeated restores and title changes keep the layout.
+    const index = saved.findIndex(item => item.id === entry.id || item.id === previousId);
+    if (index < 0) saved.push(entry);
+    else saved[index] = entry;
+    return saved;
+  });
+  if (updated && previousId && previousAgentIds.delete(previousId)) previousAgentIds.add(entry.id);
 }
 
 function removeRestoreEntry(id: string): void {

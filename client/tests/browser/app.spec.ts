@@ -449,16 +449,137 @@ test("the sidebar folds to a narrow rail and back, and stays as it was left", as
   await expect(sidebar(page).getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
 });
 
-// Saved agents of a project on a drive that is not plugged in (app-harness's `restore`).
+// Saved panes in the simulated main process (app-harness's `restore`).
 const portal = "/srv/work/client-portal";
 const savedAgents = [
   { id: "saved-codex", kind: "codex", title: "Codex Builder", workspace: portal },
   { id: "saved-claude", kind: "claude", title: "Claude Resume", workspace: portal },
 ];
+const forkAgent = { id: "saved-gemini", kind: "gemini", title: "Gemini Builder", workspace: "/srv/work/athena-fork" };
+const savedShell = { id: "saved-shell", kind: "shell", title: "Shell", workspace: portal };
 const restoreState = (page: Page) => page.evaluate(() => {
   const { restore, paneIds } = (window as any).appTest;
   return { saved: restore.saved.map((pane: any) => pane.id), calls: restore.calls.length, forgotten: restore.forgotten, panes: paneIds().length };
 });
+const startupPrompt = (page: Page, count: number) => page.getByRole("dialog", {
+  name: `Restore ${count} agent${count === 1 ? "" : "s"}?`, exact: true,
+});
+async function restartWithSavedPanes(page: Page, saved: typeof savedAgents, paused = false) {
+  await page.evaluate(setup => sessionStorage.setItem("appTest:restoreSetup", JSON.stringify(setup)), { saved, paused });
+  await page.reload();
+}
+
+for (const paused of [false, true]) {
+  test(`startup restore opens only project agents from the last close and stays on Projects${paused ? " after a pause" : ""}`, async ({ page }) => {
+    const outside = { ...forkAgent, id: "uncatalogued", workspace: "/srv/work/old" };
+    const older = { ...forkAgent, id: "older-pane", title: "Older agent", atLastClose: false };
+    const saved = [forkAgent, ...savedAgents, savedShell, outside, older];
+    await restartWithSavedPanes(page, saved, paused);
+    const prompt = startupPrompt(page, 3);
+    await expect(prompt).toContainText("2 projects");
+    expect(await restoreState(page)).toEqual({ saved: saved.map(pane => pane.id), calls: 0, forgotten: [], panes: 0 });
+    await prompt.getByRole("button", { name: "Restore all", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Projects", level: 2 })).toBeVisible();
+    await expect(sidebar(page).locator("[aria-current=true]")).toHaveCount(0);
+    await expect(sidebar(page).getByRole("list", { name: "Panes in client-portal" }).getByRole("button")).toHaveCount(2);
+    await expect(sidebar(page).getByRole("list", { name: "Panes in athena-fork" }).getByRole("button")).toHaveCount(1);
+    expect(await restoreState(page)).toEqual({ saved: [savedShell.id, outside.id, older.id], calls: 2, forgotten: [], panes: 3 });
+    expect(await page.evaluate(() => (window as any).appTest.restore.paused)).toBe(false);
+    // Selecting the workspace later adds just its shell, keeping the same agents.
+    await page.getByRole("button", { name: "Open client-portal" }).click();
+    await expect(paneNamed(page, "Shell")).toBeVisible();
+    await expect(page.locator("[data-pane-id]")).toHaveCount(3);
+    expect(await restoreState(page)).toMatchObject({ saved: [outside.id, older.id], forgotten: [], panes: 4 });
+  });
+}
+
+for (const choice of ["Not now", "Escape"]) {
+  test(`startup restore keeps the saved agent for manual opening after ${choice}`, async ({ page }) => {
+    await restartWithSavedPanes(page, [forkAgent]);
+    const prompt = startupPrompt(page, 1);
+    await expect(prompt).toBeVisible();
+    if (choice === "Escape") await page.keyboard.press("Escape");
+    else await prompt.getByRole("button", { name: choice }).click();
+    await expect(prompt).toHaveCount(0);
+    expect(await restoreState(page)).toEqual({ saved: [forkAgent.id], calls: 0, forgotten: [], panes: 0 });
+    await page.getByRole("button", { name: "Open athena-fork" }).click();
+    await expect(paneNamed(page, forkAgent.title)).toBeVisible();
+    expect(await restoreState(page)).toEqual({ saved: [], calls: 1, forgotten: [], panes: 1 });
+  });
+}
+
+test("startup restore keeps an unavailable project's agent and continues with the next project", async ({ page }) => {
+  await restartWithSavedPanes(page, [forkAgent, ...savedAgents]);
+  await page.evaluate(folder => { (window as any).appTest.restore.missingFolders = [folder]; }, forkAgent.workspace);
+  await startupPrompt(page, 3).getByRole("button", { name: "Restore all", exact: true }).click();
+  const result = page.getByRole("dialog");
+  await expect(result).toContainText("still saved");
+  expect(await restoreState(page)).toEqual({ saved: [forkAgent.id], calls: 2, forgotten: [], panes: 2 });
+  await result.getByRole("button", { name: "Done" }).click();
+  await expect(result).toHaveCount(0);
+  await page.evaluate(() => { (window as any).appTest.restore.missingFolders = []; });
+  await page.getByRole("button", { name: "Open athena-fork" }).click();
+  await expect(paneNamed(page, forkAgent.title)).toBeVisible();
+  expect(await restoreState(page)).toMatchObject({ saved: [], forgotten: [], panes: 3 });
+});
+
+test("startup restore skips the question when only a shell is saved", async ({ page }) => {
+  await restartWithSavedPanes(page, [savedShell]);
+  await expect(cards(page)).toHaveCount(2);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await expect(paneNamed(page, "Shell")).toBeVisible();
+});
+
+test("startup restore retries temporarily deferred launches without duplicating a project", async ({ page }) => {
+  await restartWithSavedPanes(page, [forkAgent]);
+  await page.evaluate(pane => {
+    (window as any).appTest.restore.failNext = [{ ...pane, problem: "launch-deferred", detail: "memory" }];
+  }, forkAgent);
+  await startupPrompt(page, 1).getByRole("button", { name: "Restore all" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Waiting for memory");
+  await expect(page.getByRole("dialog")).toHaveCount(0, { timeout: 8000 });
+  expect(await restoreState(page)).toEqual({ saved: [], calls: 2, forgotten: [], panes: 1 });
+});
+
+test("stopping an ongoing restore keeps unstarted agents saved", async ({ page }) => {
+  await restartWithSavedPanes(page, [forkAgent, ...savedAgents]);
+  await page.evaluate(() => { (window as any).appTest.restore.busyResponses = 4; });
+  await startupPrompt(page, 3).getByRole("button", { name: "Restore all" }).click();
+  await page.getByRole("button", { name: "Stop after this project" }).click();
+  await expect(page.getByRole("dialog")).toContainText("3 agents are still saved");
+  expect(await restoreState(page)).toMatchObject({ forgotten: [], panes: 0 });
+});
+
+test("resuming a paused restore retries only the active project and keeps the other project's agents", async ({ page }) => {
+  const saved = [...savedAgents, forkAgent];
+  await restartWithSavedPanes(page, saved, true);
+  await startupPrompt(page, 3).getByRole("button", { name: "Not now" }).click();
+  expect(await page.evaluate(() => (window as any).appTest.restore.paused)).toBe(true);
+  await page.getByRole("button", { name: "Open client-portal" }).click();
+  await expect(row(page, "client-portal")).toHaveAttribute("aria-current", "true");
+  const rooms = page.getByRole("navigation", { name: "Rooms" });
+  await rooms.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Workspace" }).click();
+  const resume = page.getByRole("button", { name: "Resume restore" });
+  await expect(resume).toBeVisible();
+  expect(await restoreState(page)).toMatchObject({ saved: saved.map(pane => pane.id), forgotten: [], panes: 0 });
+
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  await expect.poll(() => restoreState(page)).toMatchObject({ saved: ["saved-gemini"], forgotten: [], panes: 2 });
+  await rooms.getByRole("button", { name: "Command Room" }).click();
+  const originalIds = await Promise.all(savedAgents.map(pane => paneId(page, pane.title)));
+  await row(page, "athena-fork").click();
+  await expect(paneNamed(page, "Gemini Builder")).toBeVisible();
+  await row(page, "client-portal").click();
+  for (const [index, pane] of savedAgents.entries()) {
+    await expect(paneNamed(page, pane.title)).toHaveAttribute("data-pane-id", originalIds[index]!);
+  }
+  expect(await restoreState(page)).toMatchObject({ saved: [], forgotten: [], panes: 3 });
+});
+
 test("a busy restore retries the selected project without duplicating its panes", async ({ page }) => {
   await page.evaluate(saved => {
     Object.assign((window as any).appTest.restore, { saved, busyResponses: 2 });
